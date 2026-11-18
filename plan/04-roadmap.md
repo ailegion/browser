@@ -2142,6 +2142,54 @@ remaining lists as they stand.
           has to hold it.
         - [ ] 19a-3. `innerText`, `outerText`: the getter reads
           computed style (`display`, `visibility`, `white-space`).
+      - [x] 19b-1 (built 2026-11-18): `a`, `area`, `img`, `Image`,
+        `Option`. `crates/script/src/media.rs`: on `HTMLAnchorElement`
+        and `HTMLAreaElement`, `href` (the URL against the document
+        base URL; as written when it does not parse; empty without the
+        attribute) and its parts `origin`, `protocol`, `username`,
+        `password`, `host`, `hostname`, `port`, `pathname`, `search`,
+        `hash` (the `url` crate's WHATWG getters and setters; a write
+        sets `href` to the changed URL, and does nothing when the
+        `href` does not parse), `toString()`, `target`, `download`,
+        `ping`, `rel`, `referrerPolicy`, `coords`, `shape`; on `a`
+        `hreflang`, `type`, `text`, `name`, `rev`, `charset`; on `area`
+        `alt`, `noHref`. On `HTMLImageElement`: `src`, `lowsrc`,
+        `longDesc` (URLs), `srcset`, `sizes`, `alt`, `useMap`, `name`,
+        `align`, `border`, `isMap`, `crossOrigin`, `decoding`,
+        `loading`, `fetchPriority`, `referrerPolicy`, `hspace`,
+        `vspace`; `width`/`height` (the rendered content box when it
+        has a box, `view::rendered_boxes`, else the density-corrected
+        natural size, else 0; a write sets the attribute),
+        `naturalWidth`/`naturalHeight` (the current request's decoded
+        size over its density), `complete` (HTML's four cases), `x`,
+        `y`, `decode()` (resolved when completely available, rejected
+        with `EncodingError` when broken or without an image, else
+        settled by the element's `load` or `error`). `Image(width,
+        height)` and `Option(text, value, defaultSelected, selected)`:
+        constructors on `window` whose `prototype` is the interface's;
+        an `Image` loads without being in the document. Tests: script
+        `links_and_images_reflect_and_the_legacy_constructors_make_elements`,
+        tab `image_members_read_the_loaded_image_and_new_image_loads`
+        (a served SVG: natural and rendered sizes with padding and
+        border, position, `complete`, both outcomes of `decode()`, a
+        `new Image()`'s `load`). Full runs: dom 27, style 92, script 38,
+        tab 114, layout 119, paint 27 passing; clippy: none in the
+        changed code. SKIPPED: `relList` (the token list serves
+        `classList` only); `Audio` (no media); a percentage padding of
+        an `img` is taken against its parent's box width for `width`/
+        `height`; `decode()` waits through the element's
+        `addEventListener` as the page sees it. Timing (release probe,
+        live, two runs against line 19s's two): slower: Wikipedia Main
+        Page full restyle 48.8–51.2 ms (44.4–44.9), load 816 ms
+        (791–808), iana.org load 905–964 ms (874–935), relayout
+        351–545 µs (349–460), not attributed (nothing in this block
+        runs in a restyle; the same 4230 nodes); Wikipedia relayout
+        1.69–1.89 ms (1.72–1.98), iana.org full restyle 2.39–2.66 ms
+        (2.44–2.63). The sites after: cloudflare's `Image is not
+        defined` and google's inline "cannot convert 'null' or
+        'undefined' to object" are gone; google's main script now
+        stops at "superclass must be a constructor" (a class extending
+        something the engine lacks, not identified).
       - [ ] 19b. The reflected attributes and members of each element
         interface: `a` (`href` and the URL parts, `target`, `rel`,
         `relList`, `download`), `img` (`src`, `srcset`, `sizes`, `alt`,

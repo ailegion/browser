@@ -44,6 +44,7 @@ mod fetch;
 mod fonts;
 mod forms;
 mod history;
+mod media;
 mod observers;
 mod perf;
 mod reflect;
@@ -1087,6 +1088,7 @@ fn register_window(context: &mut Context) -> JsResult<()> {
     attrs::register(context)?;
     reflect::register(context)?;
     scripts::register(context)?;
+    media::register(context)?;
     fonts::register(context)?;
     urlapi::register(context)?;
     perf::register(context)?;
@@ -3750,6 +3752,91 @@ mod tests {
             ),
             "https://example.test/app/b.js?x=1,true,b.js?x=1,false,true,false,false,true,false,false,true,false,module,utf-8,null,anonymous,use-credentials,false,\
              origin,true,auto,high,sha256-x,w,e,a = 1;b = 2;,1,c = 3;,true,true,false,true,false"
+        );
+        assert_eq!(lines(&mut h), Vec::<String>::new());
+    }
+
+    /// `a` and `area` (the hyperlink's URL and its parts), `img`'s
+    /// reflecting members, `Image` and `Option` (HTML §4.6.3, §4.8.3).
+    #[test]
+    fn links_and_images_reflect_and_the_legacy_constructors_make_elements() {
+        let mut h = host();
+        let doc = browser_dom::parse_html(
+            b"<!DOCTYPE html><body><a id=a href='../x/y.html?q=1#top' target=_blank rel='noopener nofollow' download=f.txt>Link <b>text</b></a>\
+              <a id=none></a><a id=bad href='http://[bad'></a><map><area id=ar href=/area alt=Area shape=rect coords='0,0,1,1'></map>\
+              <img id=i src=pic.png alt=Alt srcset='a.png 2x' sizes=100vw usemap=#m ismap crossorigin loading=LAZY width=40></body>",
+        );
+        h.lend_document(doc, false, Default::default());
+        h.run_script("var $ = id => document.getElementById(id), name = f => { try { f(); return 'no' } catch (e) { return e.name } };");
+        // The hyperlink: its URL against the base, and each part.
+        assert_eq!(
+            eval(
+                &mut h,
+                "var a = $('a'); [a.href, a.origin, a.protocol, a.host, a.hostname, a.port === '', a.pathname, a.search, a.hash, a.username === '', a.password === '', \
+                  String(a), a + '' === a.href, a.target, a.rel, a.download, a.text, a.getAttribute('href')].join()"
+            ),
+            "https://example.test/x/y.html?q=1#top,https://example.test,https:,example.test,example.test,true,/x/y.html,?q=1,#top,true,true,\
+             https://example.test/x/y.html?q=1#top,true,_blank,noopener nofollow,f.txt,Link text,../x/y.html?q=1#top"
+        );
+        // Without an href, and with one that does not parse.
+        assert_eq!(
+            eval(
+                &mut h,
+                "var n = $('none'), b = $('bad'); [n.href === '', n.protocol, n.host === '', n.pathname === '', n.origin === '', (n.hash = '#x', n.hasAttribute('href')), \
+                  b.href, b.protocol, b.hostname === '', (b.search = '?z', b.getAttribute('href'))].join()"
+            ),
+            "true,:,true,true,true,false,http://[bad,:,true,http://[bad"
+        );
+        // Writing a part rewrites the href; writing href keeps what is given.
+        assert_eq!(
+            eval(
+                &mut h,
+                "a.hash = 'frag'; var w = [a.getAttribute('href')]; a.search = 'a=b c'; a.pathname = '/p q'; a.port = '8443'; a.hostname = 'other.test'; a.protocol = 'http'; \
+                 w.push(a.href); a.host = 'h.test:81'; a.username = 'u'; a.password = 'p'; w.push(a.href, a.origin); a.origin = 'https://no.test'; w.push(a.origin); \
+                 a.href = 'rel.html'; w.push(a.getAttribute('href'), a.href); a.text = 'new'; a.target = 't'; a.rel = 'r'; a.hreflang = 'de'; a.type = 'text/html'; \
+                 a.referrerPolicy = 'ORIGIN'; w.concat([a.childNodes.length, a.textContent, a.getAttribute('target'), a.getAttribute('rel'), a.hreflang, a.type, \
+                   a.referrerPolicy, a.getAttribute('referrerpolicy'), 'href' in HTMLAnchorElement.prototype, 'href' in HTMLElement.prototype]).join()"
+            ),
+            "https://example.test/x/y.html?q=1#frag,http://other.test:8443/p%20q?a=b%20c#frag,http://u:p@h.test:81/p%20q?a=b%20c#frag,http://h.test:81,http://h.test:81,\
+             rel.html,https://example.test/app/rel.html,1,new,t,r,de,text/html,origin,ORIGIN,true,false"
+        );
+        assert_eq!(
+            eval(&mut h, "var ar = $('ar'); [ar.href, ar.pathname, ar.alt, ar.shape, ar.coords, ar.noHref, String(ar), 'text' in ar, name(() => HTMLAnchorElement.prototype.__lookupGetter__('href').call(ar) && 'no')].join()"),
+            "https://example.test/area,/area,Area,rect,0,0,1,1,false,https://example.test/area,false,no"
+        );
+        // img: what reflects an attribute; with no image and no layout,
+        // sizes are 0 and it is not complete.
+        assert_eq!(
+            eval(
+                &mut h,
+                "var i = $('i'); [i.src, i.getAttribute('src'), i.alt, i.srcset, i.sizes, i.useMap, i.isMap, i.crossOrigin, i.loading, i.decoding, i.fetchPriority, \
+                  i.referrerPolicy === '', i.naturalWidth, i.naturalHeight, typeof i.complete, i.x, i.y, i.hspace, (i.hspace = 7, i.getAttribute('hspace')), \
+                  (i.width = 55.9, i.getAttribute('width')), (i.height = '12', i.getAttribute('height')), (i.src = 'q.png', i.getAttribute('src')), i.src, \
+                  (i.alt = 'B', i.getAttribute('alt')), (i.loading = 'eager', i.loading), (i.crossOrigin = null, i.hasAttribute('crossorigin')), String(i.crossOrigin), \
+                  (i.isMap = false, i.hasAttribute('ismap')), typeof i.decode, i.currentSrc === '' || typeof i.currentSrc].join()"
+            ),
+            "https://example.test/app/pic.png,pic.png,Alt,a.png 2x,100vw,#m,true,anonymous,lazy,auto,auto,true,0,0,boolean,0,0,0,7,55,12,q.png,https://example.test/app/q.png,\
+             B,eager,false,null,false,function,true"
+        );
+        // Image and Option.
+        assert_eq!(
+            eval(
+                &mut h,
+                "var im = new Image(), sized = new Image(30, 20), blank = document.createElement('img'); \
+                 [im instanceof HTMLImageElement, im instanceof Image, im.localName, im.getAttributeNames().length, sized.getAttribute('width'), sized.getAttribute('height'), \
+                  Image.prototype === HTMLImageElement.prototype, Image.name, Image.length, name(() => Image()), blank.complete, im.complete, im.src === '', \
+                  (im.src = '/z.png', im.src), Object.keys(window).includes('Image')].join()"
+            ),
+            "true,true,img,0,30,20,true,Image,0,TypeError,true,true,true,https://example.test/z.png,false"
+        );
+        assert_eq!(
+            eval(
+                &mut h,
+                "var o = new Option('Text', 'v', true, false), plain = new Option(), sel = new Option('s', undefined, false, true); \
+                 [o instanceof HTMLOptionElement, o.textContent, o.getAttribute('value'), o.hasAttribute('selected'), o.selected, plain.childNodes.length, plain.hasAttribute('value'), \
+                  sel.selected, sel.hasAttribute('selected'), Option.prototype === HTMLOptionElement.prototype, name(() => Option())].join()"
+            ),
+            "true,Text,v,true,false,0,false,true,false,true,TypeError"
         );
         assert_eq!(lines(&mut h), Vec::<String>::new());
     }

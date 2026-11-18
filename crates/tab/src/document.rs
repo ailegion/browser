@@ -8695,6 +8695,32 @@ mod tests {
         data_url(&format!("<title>{title}</title>"), None)
     }
 
+    /// An `<img>`'s sizes and state as script reads them, and an image
+    /// made by `new Image()` loading without being in the document.
+    #[test]
+    fn image_members_read_the_loaded_image_and_new_image_loads() {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='30' height='20'><rect width='30' height='20'/></svg>";
+        let page = "<!DOCTYPE html><title>Images</title><body style='margin:0'>\
+            <img id=i src=/p.svg style='width:60px;padding:5px;border:2px solid;margin:10px'><img id=missing src=/none.svg><img id=empty>\
+            <script>var made = new Image(); made.onload = () => console.log('made:' + [made.naturalWidth, made.naturalHeight, made.width, made.complete, made.isConnected].join());\
+            made.src = '/p.svg';</script>";
+        let server = Server::start(&[("/page", "text/html", page), ("/p.svg", "image/svg+xml", svg)], &[]);
+        let mut h = Harness::load_url(server.url("/page"));
+        h.pump_until(|h| console_texts(h).iter().any(|t| t.starts_with("made:")) && !h.state.is_loading());
+        assert!(console_texts(&h).iter().any(|t| t == "made:30,20,30,true,false"), "{:?}", console_texts(&h));
+        assert_eq!(
+            run_js(
+                &mut h,
+                "var i = document.getElementById('i'), m = document.getElementById('missing'), e = document.getElementById('empty'); \
+                 [i.naturalWidth, i.naturalHeight, i.width, i.height, i.complete, i.x, i.y, m.naturalWidth, m.complete, e.complete, e.width].join()"
+            )
+            .trim_matches('"'),
+            "30,20,60,40,true,10,10,0,true,true,0"
+        );
+        run_js(&mut h, "i.decode().then(() => console.log('decoded'), () => console.log('not decoded')); m.decode().catch(err => console.log('missing:' + err.name)); ''");
+        h.pump_until(|h| console_texts(h).iter().any(|t| t == "decoded") && console_texts(h).iter().any(|t| t == "missing:EncodingError"));
+    }
+
     /// Scripts a script inserts (HTML §4.12.1): an inline one runs in the
     /// insertion, external ones as they arrive or, after `async = false`,
     /// in the order inserted; each external one's element gets `load` or

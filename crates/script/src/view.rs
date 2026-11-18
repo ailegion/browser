@@ -965,6 +965,35 @@ pub(crate) fn rect_of_value(value: &JsValue, context: &mut Context) -> JsResult<
 
 /// Run `f` with the document's layout current, the view and the document
 /// borrowed apart. `None` when no view is lent (nothing runs then).
+/// An element's border box and content box as layout placed them, when
+/// it has a box: what `img.width`, `height`, `x` and `y` read. A
+/// percentage padding is taken against the parent's box width.
+pub(crate) fn rendered_boxes(id: NodeId, context: &mut Context) -> JsResult<Option<(Rect, Rect)>> {
+    let found = with_layout(context, |view, doc, _| {
+        if view.own_rect(id).is_none() && view.rects_of(doc, id).is_empty() {
+            return None;
+        }
+        let rect = view.layout_bounding(doc, id);
+        let basis = doc.parent(id).map_or(rect.width, |p| view.layout_bounding(doc, p).width);
+        let style = view.styles.get(id)?;
+        let (b, p) = (&style.border_width, &style.padding);
+        let (left, right, top, bottom) = (p.left.resolve(basis), p.right.resolve(basis), p.top.resolve(basis), p.bottom.resolve(basis));
+        let content = Rect::new(
+            rect.x + b.left + left,
+            rect.y + b.top + top,
+            (rect.width - b.left - b.right - left - right).max(0.0),
+            (rect.height - b.top - b.bottom - top - bottom).max(0.0),
+        );
+        Some((rect, content))
+    })?;
+    Ok(found.flatten())
+}
+
+/// The natural size, in image pixels, of the decoded image at `url`.
+pub(crate) fn natural_size(url: &Url, context: &mut Context) -> JsResult<Option<(f32, f32)>> {
+    Ok(dom(context)?.borrow().view.as_ref().and_then(|v| v.images.0.get(url).copied()))
+}
+
 pub(crate) fn with_layout<T>(
     context: &mut Context,
     f: impl FnOnce(&mut View, &Document, bool) -> T,
