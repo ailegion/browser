@@ -445,6 +445,21 @@ fn final_mime(state: &State) -> String {
         .unwrap_or_else(|| "text/xml".to_owned())
 }
 
+/// The final MIME type serialized, as a `blob` response's `type` has it:
+/// the override, else what Fetch extracts from the response's
+/// `Content-Type`, else `text/xml`.
+fn final_mime_serialized(state: &State) -> String {
+    if let Some(mime) = &state.override_mime {
+        return crate::mime::parse(mime).map_or_else(|| "application/octet-stream".to_owned(), |m| m.serialize());
+    }
+    state
+        .response
+        .as_ref()
+        .and_then(|r| header_value(&r.headers, "content-type"))
+        .and_then(|v| crate::mime::extract(Some(&v)))
+        .map_or_else(|| "text/xml".to_owned(), |m| m.serialize())
+}
+
 fn is_xml_mime(essence: &str) -> bool {
     essence == "text/xml" || essence == "application/xml" || essence.ends_with("+xml")
 }
@@ -564,15 +579,18 @@ fn xhr_get(this: &JsValue, _: &[JsValue], prop: &Prop, context: &mut Context) ->
             if let Some(object) = cached {
                 return Ok(object);
             }
-            let (bytes, has_response) = with(&xhr, |x| (x.state.received.clone(), x.state.response.is_some()))?;
+            let (bytes, has_response, mime) =
+                with(&xhr, |x| (x.state.received.clone(), x.state.response.is_some(), final_mime_serialized(&x.state)))?;
             if !has_response {
                 return Ok(JsValue::null());
             }
             let made: Option<JsValue> = match kind {
                 ResponseType::ArrayBuffer => crate::fetch::array_buffer(&bytes, context).ok(),
                 ResponseType::Json => crate::fetch::json_parse(&crate::fetch::utf8_decode(&bytes), context).ok(),
-                // Blob and document responses: no `Blob`, no second
-                // document.
+                // A blob of the received bytes whose type is the final
+                // MIME type, serialized.
+                ResponseType::Blob => crate::blob::new_blob(bytes, mime, context).ok().map(JsValue::from),
+                // A document response: no second document.
                 _ => None,
             };
             with(&xhr, |x| match &made {
@@ -815,10 +833,10 @@ fn xhr_send(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
                 is_text = true;
             }
             None => {
-                let (bytes, content_type) = crate::fetch::extract_body(body_arg, context)?;
-                is_text = content_type.is_some();
-                extracted_type = content_type.map(str::to_owned);
-                body = Some(bytes);
+                let extracted = crate::fetch::extract_body(body_arg, context)?;
+                is_text = extracted.is_text;
+                extracted_type = extracted.content_type;
+                body = Some(extracted.bytes);
             }
         }
     }

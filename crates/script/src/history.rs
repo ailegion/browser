@@ -24,7 +24,7 @@ use std::rc::Rc;
 
 use boa_engine::class::{Class, ClassBuilder};
 use boa_engine::object::FunctionObjectBuilder;
-use boa_engine::object::builtins::JsArray;
+use boa_engine::object::builtins::{JsArray, JsArrayBuffer};
 use boa_engine::property::{Attribute, PropertyDescriptor, PropertyKey};
 use boa_engine::{Context, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction, Source, js_string};
 use boa_gc::{Finalize, Trace};
@@ -309,6 +309,64 @@ fn is_ordinary(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsVal
 /// other APIs that keep a copy (`performance.mark`'s `detail`). `method`
 /// names the call in a `DataCloneError` ("mark' on 'Performance").
 pub(crate) fn structured_clone(value: &JsValue, method: &str, context: &mut Context) -> JsResult<JsValue> {
+    structured_clone_with(value, None, method, context)
+}
+
+/// `structuredClone(value, { transfer })`.
+fn structured_clone_global(_: &JsValue, args: &[JsValue], to_list: &JsObject, context: &mut Context) -> JsResult<JsValue> {
+    const WHAT: &str = "Failed to execute 'structuredClone' on 'Window'";
+    if args.is_empty() {
+        return Err(JsNativeError::typ().with_message(format!("{WHAT}: 1 argument required, but only 0 present.")).into());
+    }
+    let transfer = match args.get_or_undefined(1) {
+        v if v.is_null_or_undefined() => None,
+        v => {
+            let options = v
+                .as_object()
+                .ok_or_else(|| JsNativeError::typ().with_message(format!("{WHAT}: The provided value is not of type 'StructuredSerializeOptions'.")))?;
+            let list = options.get(js_string!("transfer"), context)?;
+            if list.is_undefined() { None } else { Some(to_list.call(&JsValue::undefined(), &[list, js_str(WHAT)], context)?) }
+        }
+    };
+    structured_clone_with(&args[0], transfer, "structuredClone' on 'Window", context)
+}
+
+/// Whether the object is a `Blob`, as a node of the serialization: for a
+/// clone within the realm a copy of the object sharing its bytes, for
+/// storage its type, bytes, name and time. Null for anything else.
+fn clone_blob_out(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    match args.get_or_undefined(0).as_object() {
+        Some(object) => crate::blob::clone_node(&object, args.get_or_undefined(1).to_boolean(), context),
+        None => Ok(JsValue::null()),
+    }
+}
+
+fn clone_blob_in(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    crate::blob::from_clone_node(args, context)
+}
+
+fn array_buffer_arg(args: &[JsValue]) -> JsResult<JsArrayBuffer> {
+    args.get_or_undefined(0)
+        .as_object()
+        .and_then(|o| JsArrayBuffer::from_object(o).ok())
+        .ok_or_else(illegal_invocation)
+}
+
+/// A transfer: a new `ArrayBuffer` holding the bytes, the old one
+/// detached.
+fn clone_take_buffer(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let buffer = array_buffer_arg(args)?;
+    let bytes = buffer.detach(&JsValue::undefined())?;
+    Ok(JsArrayBuffer::from_byte_block(bytes, context)?.into())
+}
+
+fn clone_is_detached(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    Ok(array_buffer_arg(args)?.data().is_none().into())
+}
+
+/// The clone within the realm: `transfer` is the list of objects to
+/// transfer (an array), none when `None`.
+fn structured_clone_with(value: &JsValue, transfer: Option<JsValue>, method: &str, context: &mut Context) -> JsResult<JsValue> {
     let (serialize, deserialize) = {
         let shared = history(context)?;
         let s = shared.borrow();
@@ -321,11 +379,16 @@ pub(crate) fn structured_clone(value: &JsValue, method: &str, context: &mut Cont
         NativeFunction::from_copy_closure_with_captures(clone_error_named, JsString::from(method)),
     )
     .build();
-    let text = serialize.call(&JsValue::undefined(), &[value.clone(), ordinary.into(), fail.into()], context)?;
-    let Some(text) = text.as_string() else {
+    let transfer = match transfer {
+        Some(list) => list,
+        None => JsArray::from_iter(std::iter::empty::<JsValue>(), context).into(),
+    };
+    let made = serialize.call(&JsValue::undefined(), &[value.clone(), ordinary.into(), fail.into(), transfer], context)?;
+    let Some(made) = made.as_object() else {
         return Err(dom_exception("DataCloneError", &format!("Failed to execute '{}': the value could not be cloned.", method), context));
     };
-    deserialize.call(&JsValue::undefined(), &[text.into()], context)
+    let (nodes, moved, root) = (made.get(0, context)?, made.get(1, context)?, made.get(2, context)?);
+    deserialize.call(&JsValue::undefined(), &[nodes, moved, root], context)
 }
 
 fn clone_error_named(_: &JsValue, args: &[JsValue], method: &JsString, context: &mut Context) -> JsResult<JsValue> {
@@ -488,9 +551,18 @@ pub(crate) fn fire_hashchange(old: &Url, new: &Url, context: &mut Context) -> Js
     Ok(())
 }
 
-/// The structured clone functions, made once: `serialize(value, ordinary,
-/// fail)` gives the value as text, `deserialize(text)` the value again.
-const CLONE_SOURCE: &str = r#"(function () {
+/// The structured clone functions, made once by calling this with the
+/// native helpers for platform objects and transfers: `serialize(value,
+/// ordinary, fail)` gives the value as text (for storage) and
+/// `deserialize(text)` the value again; `serialize(value, ordinary, fail,
+/// transfer)` with a list of objects to transfer gives `[nodes, moved,
+/// root]` for `deserialize(nodes, moved, root)` (a clone within the realm:
+/// nothing becomes text, a `Blob` shares its bytes, a transferred
+/// `ArrayBuffer` is detached and its bytes moved); `toList(value, what)`
+/// is WebIDL's `sequence<object>` conversion.
+const CLONE_SOURCE: &str = r#"(function (blobOut, blobIn, takeBuffer, isDetached) {
+    const TE = TypeError, iteratorSymbol = Symbol.iterator;
+    const isObject = function (v) { return v !== null && (typeof v === 'object' || typeof v === 'function'); };
     const apply = Reflect.apply, keysOf = Object.keys, isArray = Array.isArray, is = Object.is;
     const describe = Object.getOwnPropertyDescriptor, define = Object.defineProperty, protoOf = Object.getPrototypeOf;
     const getterOf = function (proto, name) { return describe(proto, name).get; };
@@ -521,10 +593,39 @@ const CLONE_SOURCE: &str = r#"(function () {
     function num(n) { return is(n, -0) ? '-0' : '' + n; }
     function describeValue(v) { try { return apply(objectToString, v, []); } catch (e) { return 'The object'; } }
 
-    function serialize(value, ordinary, fail) {
+    function toList(sequence, what) {
+        if (!isObject(sequence)) throw new TE(what + ': The provided value cannot be converted to a sequence.');
+        const method = sequence[iteratorSymbol];
+        if (method === undefined || method === null) throw new TE(what + ': The provided value cannot be converted to a sequence.');
+        const it = apply(method, sequence, []);
+        if (!isObject(it)) throw new TE(what + ': The iterator is not an object.');
+        const next = it.next;
+        const out = [];
+        for (;;) {
+            const step = apply(next, it, []);
+            if (!isObject(step)) throw new TE(what + ': The iterator result is not an object.');
+            if (step.done) return out;
+            const item = step.value;
+            if (!isObject(item)) throw new TE(what + ': Value at index ' + out.length + ' is not an object.');
+            out[out.length] = item;
+        }
+    }
+
+    function serialize(value, ordinary, fail, transfer) {
+        const raw = transfer !== undefined;
         const memory = new M();
         const nodes = [];
         function add(node) { nodes[nodes.length] = node; return nodes.length - 1; }
+        if (raw) {
+            // What is transferred is in the memory before the value is
+            // walked: a reference to it is a reference to what it becomes.
+            for (let i = 0; i < transfer.length; i++) {
+                const t = transfer[i];
+                if (!brand(abLength, t)) fail(describeValue(t));
+                if (apply(mapHas, memory, [t])) fail(describeValue(t));
+                apply(mapSet, memory, [t, add(['x', i])]);
+            }
+        }
         function properties(v) {
             const keys = keysOf(v);
             const out = [];
@@ -551,6 +652,7 @@ const CLONE_SOURCE: &str = r#"(function () {
             const index = add(null);
             apply(mapSet, memory, [v, index]);
             let b;
+            if ((b = blobOut(v, raw)) !== null) { nodes[index] = b; return index; }
             if ((b = brand(boolValue, v))) { nodes[index] = ['B', b[0]]; return index; }
             if ((b = brand(numValue, v))) { nodes[index] = ['N', num(b[0])]; return index; }
             if ((b = brand(bigValue, v))) { nodes[index] = ['I', apply(bigString, b[0], [])]; return index; }
@@ -562,6 +664,8 @@ const CLONE_SOURCE: &str = r#"(function () {
             }
             if (hasShared && brand(sabLength, v)) fail(describeValue(v));
             if ((b = brand(abLength, v))) {
+                if (isDetached(v)) fail('An ArrayBuffer that is detached');
+                if (raw) { nodes[index] = ['F', new U8(new U8(v)).buffer]; return index; }
                 const bytes = new U8(v);
                 let text = '';
                 for (let i = 0; i < bytes.length; i++) text += fromCharCode(bytes[i]);
@@ -611,24 +715,36 @@ const CLONE_SOURCE: &str = r#"(function () {
             nodes[index] = ['o', properties(v)];
             return index;
         }
-        walk(value);
-        return stringify(nodes);
+        const root = walk(value);
+        if (!raw) return stringify(nodes);
+        // The value serialized, the transfers happen: each buffer's bytes
+        // move to a new buffer and the old one is detached.
+        const moved = [];
+        for (let i = 0; i < transfer.length; i++) {
+            if (isDetached(transfer[i])) fail('An ArrayBuffer that is detached');
+            moved[i] = takeBuffer(transfer[i]);
+        }
+        return [nodes, moved, root];
     }
 
     function data(o, key, value) {
         define(o, key, { value: value, writable: true, enumerable: true, configurable: true });
     }
 
-    function deserialize(text) {
-        const nodes = parse(text);
+    function deserialize(text, moved, root) {
+        const nodes = typeof text === 'string' ? parse(text) : text;
         const out = [];
         // The buffers first (views are made over them), then the rest.
         for (let pass = 0; pass < 2; pass++) {
             for (let i = 0; i < nodes.length; i++) {
                 const n = nodes[i];
-                const isBuffer = n[0] === 'f';
+                const isBuffer = n[0] === 'f' || n[0] === 'x' || n[0] === 'F';
                 if ((pass === 0) !== isBuffer) continue;
                 switch (n[0]) {
+                    case 'x': out[i] = moved[n[1]]; break;
+                    case 'F': out[i] = n[1]; break;
+                    case 'K': out[i] = n[1]; break;
+                    case 'k': out[i] = blobIn(n[1], n[2], n[3], n[4]); break;
                     case 'u': out[i] = undefined; break;
                     case '0': out[i] = null; break;
                     case 'b': out[i] = n[1]; break;
@@ -678,10 +794,10 @@ const CLONE_SOURCE: &str = r#"(function () {
                 for (let j = 0; j < n[1].length; j += 2) data(out[i], n[1][j], out[n[1][j + 1]]);
             }
         }
-        return out[0];
+        return out[root === undefined ? 0 : root];
     }
-    return [serialize, deserialize];
-})()"#;
+    return [serialize, deserialize, toList];
+})"#;
 
 /// Register `history`, `PopStateEvent` and `HashChangeEvent`.
 pub(crate) fn register(context: &mut Context) -> JsResult<()> {
@@ -695,7 +811,18 @@ pub(crate) fn register(context: &mut Context) -> JsResult<()> {
     context.register_global_class::<HashChangeEventClass>()?;
     crate::events::inherit::<PopStateEventClass, crate::events::EventData>(context);
     crate::events::inherit::<HashChangeEventClass, crate::events::EventData>(context);
-    let made = context.eval(Source::from_bytes(CLONE_SOURCE.as_bytes()))?;
+    let factory = context.eval(Source::from_bytes(CLONE_SOURCE.as_bytes()))?;
+    let factory = factory.as_object().ok_or_else(|| JsNativeError::error().with_message("clone helpers"))?;
+    let natives: Vec<JsValue> = [
+        NativeFunction::from_fn_ptr(clone_blob_out),
+        NativeFunction::from_fn_ptr(clone_blob_in),
+        NativeFunction::from_fn_ptr(clone_take_buffer),
+        NativeFunction::from_fn_ptr(clone_is_detached),
+    ]
+    .into_iter()
+    .map(|f| FunctionObjectBuilder::new(context.realm(), f).build().into())
+    .collect();
+    let made = factory.call(&JsValue::undefined(), &natives, context)?;
     let made = made.as_object().ok_or_else(|| JsNativeError::error().with_message("clone helpers"))?;
     let function = |index: u32, context: &mut Context| -> JsResult<JsObject> {
         made.get(index, context)?
@@ -704,6 +831,18 @@ pub(crate) fn register(context: &mut Context) -> JsResult<()> {
     };
     let serialize = function(0, context)?;
     let deserialize = function(1, context)?;
+    let to_list = function(2, context)?;
+    // `structuredClone` (HTML §8.7): ours in place of the engine
+    // runtime's, which knows no platform object.
+    let clone = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_copy_closure_with_captures(structured_clone_global, to_list))
+        .name(js_string!("structuredClone"))
+        .length(1)
+        .build();
+    context.global_object().define_property_or_throw(
+        PropertyKey::from(js_string!("structuredClone")),
+        PropertyDescriptor::builder().value(clone).writable(true).enumerable(true).configurable(true).build(),
+        context,
+    )?;
     let proto = event_prototype::<HistoryClass>(context)?;
     let object = JsObject::from_proto_and_data(proto, HistoryData);
     {

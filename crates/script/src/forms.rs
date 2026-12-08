@@ -608,12 +608,12 @@ pub(crate) fn construct_entry_list(
     let entries = shared.borrow().doc.construct_entry_list(form, submitter, encoding, coordinate);
     let result = (|| -> JsResult<Vec<Entry>> {
         let proto = prototype_of::<FormData>(context)?;
+        let entries = script_entries(entries, context)?;
         let data = JsObject::from_proto_and_data(proto, FormData { entries });
         let event_proto = prototype_of::<FormDataEventClass>(context)?;
         let event = crate::events::trusted_event_with_value_flags("formdata", true, false, event_proto, data.clone().into(), context)?;
         dispatch(&event, EventTargetRef::Node(form), None, context)?;
-        let entries = data.downcast_ref::<FormData>().map(|f| f.entries.clone()).unwrap_or_default();
-        Ok(entries)
+        Ok(form_data_entries(&data).unwrap_or_default())
     })();
     shared.borrow_mut().forms.constructing.remove(&form);
     result.map(Some)
@@ -801,11 +801,63 @@ fn event_slot(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValu
 
 // ----- FormData (XHR §5) -----
 
+/// An entry of a `FormData`: a name and a string or a `File` object (the
+/// one `get()` hands out, every time).
+#[derive(Debug, Clone, Trace, Finalize)]
+pub(crate) struct ScriptEntry {
+    #[unsafe_ignore_trace]
+    name: String,
+    value: ScriptEntryValue,
+}
+
+#[derive(Debug, Clone, Trace, Finalize)]
+enum ScriptEntryValue {
+    Text(#[unsafe_ignore_trace] String),
+    File(JsObject),
+}
+
 /// A `FormData`: an entry list.
 #[derive(Debug, Trace, Finalize, JsData)]
 pub(crate) struct FormData {
-    #[unsafe_ignore_trace]
-    pub(crate) entries: Vec<Entry>,
+    pub(crate) entries: Vec<ScriptEntry>,
+}
+
+/// A form's entry list as a `FormData` holds it: each file entry a `File`.
+fn script_entries(entries: Vec<Entry>, context: &mut Context) -> JsResult<Vec<ScriptEntry>> {
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        let value = match e.value {
+            EntryValue::Text(t) => ScriptEntryValue::Text(t),
+            EntryValue::File { name, mime, bytes } => ScriptEntryValue::File(crate::blob::new_file(bytes, name, mime, context)?),
+        };
+        out.push(ScriptEntry { name: e.name, value });
+    }
+    Ok(out)
+}
+
+/// A `FormData`'s entry list as a submission or a body encodes it; `None`
+/// for any other object.
+pub(crate) fn form_data_entries(object: &JsObject) -> Option<Vec<Entry>> {
+    let data = object.downcast_ref::<FormData>()?;
+    Some(
+        data.entries
+            .iter()
+            .map(|e| Entry {
+                name: e.name.clone(),
+                value: match &e.value {
+                    ScriptEntryValue::Text(t) => EntryValue::Text(t.clone()),
+                    ScriptEntryValue::File(file) => {
+                        let (bytes, mime) = crate::blob::blob_contents(file).unwrap_or_default();
+                        EntryValue::File {
+                            name: crate::blob::file_name(file).unwrap_or_default(),
+                            mime,
+                            bytes,
+                        }
+                    }
+                },
+            })
+            .collect(),
+    )
 }
 
 impl Class for FormData {
@@ -863,7 +915,9 @@ impl Class for FormData {
         };
         let encoding = encoding_rs::UTF_8;
         match construct_entry_list(form, submitter, encoding, (0, 0), context)? {
-            Some(entries) => Ok(FormData { entries }),
+            Some(entries) => Ok(FormData {
+                entries: script_entries(entries, context)?,
+            }),
             None => Err(dom_exception("InvalidStateError", "the form is already constructing its entry list", context)),
         }
     }
@@ -883,13 +937,11 @@ enum FdOp {
     ForEach,
 }
 
-/// An entry's value as script sees it: its string. A file entry (an empty
-/// file input's) is a `File`, which does not exist yet (`Blob` and `File`
-/// are Phase 3 item 3.3.5's): it reads as `null`.
-fn entry_value(e: &Entry) -> JsValue {
+/// An entry's value as script sees it: its string or its `File`.
+fn entry_value(e: &ScriptEntry) -> JsValue {
     match &e.value {
-        EntryValue::Text(t) => js_str(t),
-        EntryValue::File { .. } => JsValue::null(),
+        ScriptEntryValue::Text(t) => js_str(t),
+        ScriptEntryValue::File(file) => file.clone().into(),
     }
 }
 
@@ -903,21 +955,40 @@ fn form_data_call(this: &JsValue, args: &[JsValue], op: &FdOp, context: &mut Con
         if args.is_empty() {
             return Err(JsNativeError::typ().with_message("FormData: 1 argument required").into());
         }
-        Ok(args.get_or_undefined(0).to_string(context)?.to_std_string_escaped())
+        // A `USVString`: a lone surrogate becomes U+FFFD.
+        Ok(args.get_or_undefined(0).to_string(context)?.to_std_string_lossy())
     };
     match op {
         FdOp::Append | FdOp::Set => {
             if args.len() < 2 {
                 return Err(JsNativeError::typ().with_message("FormData: 2 arguments required").into());
             }
-            if args.len() > 2 {
-                // The three-argument form takes a `Blob`, which does not
-                // exist yet.
+            // Two overloads: a string value, or a `Blob` with an optional
+            // file name (the only one that takes three arguments).
+            let blob = args.get_or_undefined(1).as_object().filter(crate::blob::is_blob);
+            if args.len() > 2 && blob.is_none() {
                 return Err(JsNativeError::typ().with_message("FormData: parameter 2 is not of type 'Blob'").into());
             }
             let name = name_arg(context)?;
-            let value = args.get_or_undefined(1).to_string(context)?.to_std_string_escaped();
-            let entry = Entry { name: name.clone(), value: EntryValue::Text(value) };
+            // HTML's "create an entry": a `Blob` that is no `File` becomes
+            // a `File` named "blob"; a file name given makes a new `File`
+            // under it; a `File` with none is kept as it is.
+            let value = match blob {
+                None => ScriptEntryValue::Text(args.get_or_undefined(1).to_string(context)?.to_std_string_lossy()),
+                Some(blob) => {
+                    let filename = match args.get(2).filter(|v| !v.is_undefined()) {
+                        Some(v) => Some(v.to_string(context)?.to_std_string_lossy()),
+                        None => None,
+                    };
+                    let file = match filename {
+                        None if crate::blob::is_file(&blob) => blob,
+                        filename => crate::blob::file_from_blob(&blob, filename.unwrap_or_else(|| "blob".to_owned()), context)?
+                            .ok_or_else(illegal_invocation)?,
+                    };
+                    ScriptEntryValue::File(file)
+                }
+            };
+            let entry = ScriptEntry { name: name.clone(), value };
             let mut data = object.downcast_mut::<FormData>().ok_or_else(illegal_invocation)?;
             if matches!(op, FdOp::Set) && let Some(first) = data.entries.iter().position(|e| e.name == name) {
                 data.entries[first] = entry;

@@ -11539,6 +11539,56 @@ mod tests {
         assert_eq!(referer("/n5"), None, "referrer: ''");
     }
 
+    /// "Working sites first" line 19f-1: a `Blob` and a `FormData` with a
+    /// file go out as request bodies with their content types, and a
+    /// response comes back as a `Blob` of its `Content-Type`.
+    #[test]
+    fn blobs_travel_as_request_bodies_and_come_back_from_responses() {
+        let server = Server::start(
+            &[
+                ("/p", "text/html", "<title>P</title>"),
+                ("/echo", "Text/CSS; Charset=utf-8", "resp"),
+                ("/form", "application/octet-stream", "bin"),
+            ],
+            &[],
+        );
+        let mut h = Harness::load_url(server.url("/p"));
+        h.pump_until(|h| !h.state.is_loading());
+        run_js(
+            &mut h,
+            "window.got = ''; window.got2 = ''; \
+             fetch('/echo', {method: 'POST', body: new Blob(['hel', 'lo'], {type: 'x/blob'})}).then(r => r.blob()) \
+               .then(b => b.text().then(t => { window.got = [b instanceof Blob, b.type, b.size, t].join(':'); })); \
+             var fd = new FormData(); fd.append('k', 'v'); fd.append('f', new File(['file bytes'], 'a.txt', {type: 'text/plain'})); \
+             var x = new XMLHttpRequest(); x.responseType = 'blob'; x.open('POST', '/form'); \
+             x.onload = () => x.response.text().then(t => { window.got2 = [x.response instanceof Blob, x.response.type, x.response.size, t].join(':'); }); x.send(fd);",
+        );
+        h.pump_until(|_| !server.requests("/echo").is_empty() && !server.requests("/form").is_empty());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while js(&mut h, "window.got !== '' && window.got2 !== ''") != "true" {
+            assert!(std::time::Instant::now() < deadline, "the answers never came");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.pump();
+        }
+        assert_eq!(js(&mut h, "window.got"), "\"true:text/css;charset=utf-8:4:resp\"");
+        assert_eq!(js(&mut h, "window.got2"), "\"true:application/octet-stream:3:bin\"");
+        let echo = &server.requests("/echo")[0];
+        assert!(echo.starts_with("POST /echo HTTP/1.1"), "{echo}");
+        assert_eq!(header_of(echo, "content-type").as_deref(), Some("x/blob"));
+        assert_eq!(body_of(echo), "hello");
+        let form = &server.requests("/form")[0];
+        let ct = header_of(form, "content-type").expect("content type");
+        let boundary = ct.strip_prefix("multipart/form-data; boundary=").expect("boundary").to_owned();
+        assert_eq!(
+            body_of(form),
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nv\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nfile bytes\r\n\
+                 --{boundary}--\r\n"
+            )
+        );
+    }
+
     #[test]
     fn forms_scripts_and_new_tabs_carry_the_referrer() {
         let page = "<!DOCTYPE html><title>P</title><form id=f action=/r><button id=b>go</button></form>\

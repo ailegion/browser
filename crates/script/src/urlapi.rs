@@ -387,6 +387,12 @@ fn list_of(object: &JsObject) -> JsResult<Vec<(String, String)>> {
     Ok(object.downcast_ref::<ParamsData>().ok_or_else(illegal_invocation)?.list.clone())
 }
 
+/// The serialization of a `URLSearchParams`' list (what it is as a
+/// request or response body); `None` for any other object.
+pub(crate) fn params_text(object: &JsObject) -> Option<String> {
+    object.downcast_ref::<ParamsData>().map(|p| serialize_pairs(&p.list))
+}
+
 fn params_size(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
     Ok((list_of(&this_params(this)?)?.len() as u32).into())
 }

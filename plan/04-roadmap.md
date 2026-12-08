@@ -2293,7 +2293,180 @@ remaining lists as they stand.
         `NodeIterator`, `NodeFilter`, the `Text` members (`splitText`,
         `wholeText`, the data methods), `DOMParser`, `XMLSerializer`.
       - [ ] 19f. `Blob`, `File`, `FileReader`, streams, `Response.body`
-        and `blob()`/`formData()` (line 7's "Later").
+        and `blob()`/`formData()` (line 7's "Later"). In blocks (the
+        implementer's split, 2026-12-08; the owner left the decisions
+        of this session to the implementer, each recorded here):
+        - [ ] 19f-1 (built 2026-12-08, record below; not ticked,
+          SKIPPED parts). `Blob` and `File` and what takes or returns
+          them among the things that exist: bodies of `fetch`,
+          `Request`, `Response`, `XMLHttpRequest.send` and
+          `sendBeacon`; `blob()`; `XMLHttpRequest`'s `blob` response;
+          `FormData`'s file entries.
+          Script, `crates/script/src/blob.rs`: one native type for both
+          (`BlobData`: shared bytes, a span, a type, and for a `File`
+          its name and time); `File.prototype` under `Blob.prototype`,
+          members enumerable, tagged. `new Blob(parts, options)`:
+          WebIDL's sequence conversion step by step through the
+          iteration protocol (a helper made from source once; not
+          `for…of`, which would call the iterator's `return` when a
+          part's conversion throws), each part converted as its turn
+          comes (a blob's bytes; a copy of an `ArrayBuffer`'s, a typed
+          array's or a `DataView`'s own bytes; anything else its
+          string, lone surrogates U+FFFD; a `SharedArrayBuffer` and a
+          view on one a TypeError), then `endings` (an enum, a bad
+          value a TypeError; `native` turns CR LF, CR and LF into the
+          platform's line ending, CR LF on Windows) and `type` (lower
+          case; empty when a character is outside U+0020 to U+007E).
+          `size`, `type`, `slice(start, end, contentType)` (`[Clamp]
+          long long`: NaN 0, ties to even, negative from the end; the
+          bytes shared; always a `Blob`), `text()` (UTF-8 decode: a
+          byte order mark dropped), `arrayBuffer()`, `bytes()` (a wrong
+          receiver a rejected promise). `new File(bits, name,
+          options)`: two arguments required, `lastModified` a `long
+          long` (now by default), `name`, `lastModified`,
+          `webkitRelativePath` (empty).
+          `crates/script/src/mime.rs`: MIME Sniffing's parse and
+          serialize, Fetch's "extract a MIME type" (values split at
+          commas outside quoted strings, the last that parses and is
+          not `*/*`, an earlier charset of the same essence kept).
+          `fetch.rs`: `extract_body` now returns the bytes, the type
+          and whether the value was a string, and takes a `Blob` (its
+          type when it has one), a `FormData` (`multipart/form-data`
+          under a new boundary, the DOM crate's encoder in UTF-8) and
+          a `URLSearchParams` (`application/x-www-form-urlencoded;
+          charset=UTF-8`); `blob()` on `Request` and `Response` (the
+          type: the headers' MIME type serialized, else empty).
+          `xhr.rs`: a `blob` response is a `Blob` of the received
+          bytes typed with the final MIME type serialized (the
+          override, else what Fetch extracts from `Content-Type`, else
+          `text/xml`), the same object on every read. `forms.rs`: a
+          `FormData` holds each file entry as the `File` object it
+          hands out (`ScriptEntry`); `append`/`set` take a `Blob` and
+          an optional file name (a `Blob` becomes a `File` named
+          "blob", a file name makes a new `File` over the same bytes
+          keeping type and time, a `File` with none stays the same
+          object); a form's empty file input is an empty `File` named
+          "" of type `application/octet-stream`.
+          Behaviour of existing features changed: a `URLSearchParams`
+          body's content type was `text/plain;charset=UTF-8`; a
+          `FormData` body was the text "[object FormData]"; an
+          `XMLHttpRequest` no longer rewrites the charset of an
+          author `Content-Type` for a `URLSearchParams` body (it was
+          taken as a string; the standard does it for strings and
+          documents only); a `blob` response read as `null`; a
+          `FormData` file entry read as `null`, the three-argument
+          `append`/`set` threw.
+          Tests: script `mime::tests::mime_types_parse_serialize_and_come_out_of_headers`,
+          `blobs_and_files_hold_bytes_and_types`,
+          `blobs_are_bodies_and_form_data_values`,
+          `a_forms_file_entry_is_a_file`; tab
+          `blobs_travel_as_request_bodies_and_come_back_from_responses`
+          (a loopback server: a blob posted by `fetch`, a `FormData`
+          with a file posted by XHR, both answers read as blobs). Full
+          runs: dom 27, style 92, script 42, tab 115, layout 119, paint
+          25 and its 2 snapshot tests passing, none of the known flaky
+          ones failed; clippy: none in the changed code.
+          Second part, built 2026-12-09 on the owner's word ("since
+          streams have their own block don't do streams, do the
+          rest"). `history.rs`: the structured clone the history
+          state already used now carries a `Blob` and a `File` (for
+          storage as type, bytes, name and time; within the realm as
+          a new object of the same interface over the same bytes) and
+          serves the global `structuredClone(value, { transfer })`,
+          ours in place of the engine runtime's (which copied a
+          `Blob` into an empty object, threw a plain `Error` and had
+          length 0): a clone within the realm makes no text,
+          `transfer` is a `sequence<object>` of `ArrayBuffer`s (each
+          detached after the value is serialized, its bytes moved to
+          the clone's buffer; anything else, the same buffer twice
+          and a detached one a DataCloneError; a failed clone
+          transfers nothing), a detached `ArrayBuffer` in the value a
+          DataCloneError. `performance.mark`'s `detail` goes the same
+          way. `forms.rs`: `FormData`'s names and string values are
+          scalar value strings (a lone surrogate U+FFFD) in every
+          method. Behaviour of existing features changed:
+          `structuredClone`'s errors are DataCloneErrors by name and
+          it refuses what the standard refuses (it is the serializer
+          `pushState` had); `FormData` kept lone surrogates escaped.
+          Test: script
+          `structured_clone_copies_blobs_and_transfers_buffers`. Full
+          runs: dom 27, style 92, script 43, tab 115, layout 119
+          passing; paint: the unit tests' process ended with the
+          access violation in the first run and the snapshot test
+          failed in the second (both the known ones, line 7's
+          record), 25 and 2 passing in the third; the paint crate is
+          not changed; clippy: none in the changed code. Timing (two
+          more runs, against the same baseline): none slower:
+          Wikipedia load 739–767 ms (748–901), full restyle
+          43.2–45.4 ms (47.4–48.9), relayout 1.54–1.70 ms
+          (1.59–1.92); iana.org load 819–909 ms (908–2180), full
+          restyle 2.25–2.46 ms (2.34–2.65), relayout 287–414 µs
+          (284–480). The sites were not probed again (nothing they
+          logged names these).
+          SKIPPED: `Blob.prototype.stream()` (19f-5, by the owner's
+          word above: with streams). Found, not changed: the
+          serializer makes a resizable `ArrayBuffer`'s clone a fixed
+          one. Not verified
+          against Chrome and Firefox (no WPT run here, the standards'
+          text only): the error messages' texts; a `File` that
+          `FormData` makes of a `Blob` being last modified "now"; a
+          `File`'s name keeping `/`. Found, not changed:
+          `XMLHttpRequest`'s text decoding takes its charset from the
+          joined `Content-Type` value (`final_mime`), not from Fetch's
+          "extract a MIME type", so two `Content-Type` headers give
+          `text/xml` there; `fetch.rs` and `urlapi.rs` convert their
+          sequences with `for…of` (the iterator's `return` is called
+          when an element's conversion throws; WebIDL does not);
+          `extract_body` and `FontFace` take a view on a
+          `SharedArrayBuffer` as empty bytes where WebIDL throws.
+          Timing (release probe, live, two runs before the block and
+          two after, the same evening on a machine doing nothing
+          else): slower: Wikipedia Main Page relayout 1.69–1.95 ms
+          (1.59–1.92), inside the spread of the runs, nothing in this
+          block runs in a relayout; Wikipedia load 746–791 ms
+          (748–901), full restyle 42.7–48.1 ms (47.4–48.9; three of
+          the four reads after were 42.7–43.3 and one 48.1, so the
+          41–45 against 48–51 swing of line 19b-1's record shows
+          inside one run of the same build: it is the machine, not
+          the style crate); iana.org load 856–887 ms (908–2180, the
+          2180 a slow answer from Google's search element), full
+          restyle 2.35–2.65 ms (2.34–2.65), relayout 279–409 µs
+          (284–480). Heaps unchanged (Wikipedia 45.1–45.9 MiB,
+          iana.org 23.3 MiB).
+          The sites after: reddit's `Blob is not defined` is gone;
+          its module shim (`es-module-shims`) now stops one step
+          later at "not a callable function" (line 2589, not read;
+          the shim loads modules from blob URLs, so
+          `URL.createObjectURL`, 19f-3, is the suspect), a module
+          from a `data:` URL is refused, and the webcomponents
+          polyfill's "not a callable function" and the "is not loaded
+          yet" dynamic import are still there (cloudflare's astro
+          islands fail on the same "is not loaded yet", 18 lines).
+          youtube, google, github, bbc, stackoverflow: the lines
+          listed at the top of this session, unchanged. amazon this
+          run got past its challenge page and stops at `ResizeObserver
+          is not defined` (three times) and two "not a callable
+          function". New since the last session and there before this
+          block too (the baseline runs show it): Wikipedia Main Page
+          logs "Exception in module-execute in module jquery:
+          TypeError: cannot convert 'null' or 'undefined' to object".
+          react.dev logs none.
+        - [ ] 19f-2. `FileReader` (`readAsText`, `readAsArrayBuffer`,
+          `readAsDataURL`, `readAsBinaryString`, its events and
+          `abort`), `FileList`, `input.files`.
+        - [ ] 19f-3. Blob URLs: `URL.createObjectURL`,
+          `revokeObjectURL`, and the tab fetching a `blob:` URL
+          wherever a URL is fetched (`fetch`, XHR, `img`, `script`,
+          `link`, a navigation).
+        - [ ] 19f-4. `formData()` on `Request` and `Response` (the
+          `multipart/form-data` parser and the form encoding's).
+        - [ ] 19f-5. Streams (`ReadableStream`, `WritableStream`,
+          `TransformStream`, the queuing strategies), `Response.body`,
+          `Request.body`, `Blob.stream()`, a stream as a body.
+        - [x] 19f-6. Structured clone of `Blob` and `File`
+          (`structuredClone`, `history.pushState`): built 2026-12-09
+          with 19f-1, recorded there. 19d's `postMessage` uses the
+          same serializer.
       - [ ] 19g. `ResizeObserver`, the animation and transition events,
         `Element.animate`, `checkVisibility`, `DOMMatrix`, `DOMPoint`,
         the CSSOM interface objects (`CSSStyleSheet`, `CSSRule`, ...).

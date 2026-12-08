@@ -33,6 +33,7 @@
 #![forbid(unsafe_code)]
 
 mod attrs;
+mod blob;
 mod crypto;
 mod cssns;
 mod custom;
@@ -45,6 +46,7 @@ mod fonts;
 mod forms;
 mod history;
 mod media;
+mod mime;
 mod observers;
 mod perf;
 mod reflect;
@@ -1094,6 +1096,7 @@ fn register_window(context: &mut Context) -> JsResult<()> {
     perf::register(context)?;
     cssns::register(context)?;
     crypto::register(context)?;
+    blob::register(context)?;
     fetch::register(context)?;
     xhr::register(context)?;
     storage::register(context)?;
@@ -3138,6 +3141,342 @@ mod tests {
                           var threw = ''; var bad = new XMLHttpRequest(); bad.open('GET', '/fail', false); try { bad.send() } catch (err) { threw = err.name } \
                           [log.join(' '), sy.status, sy.responseText, threw, bad.readyState].join('|')"),
             "rs1 rs4 load|200|PUT /sync|NetworkError|4"
+        );
+        assert_eq!(lines(&mut h), Vec::<String>::new());
+    }
+
+    // ----- "Working sites first" line 19f-1 -----
+
+    #[test]
+    fn blobs_and_files_hold_bytes_and_types() {
+        let mut h = host();
+        // The parts: strings, views (only their own bytes), buffers,
+        // blobs, anything else by its string.
+        assert_eq!(
+            eval(&mut h, "var b = new Blob(['ab', new Uint8Array([99, 100]), new Blob(['ef']), 12, {toString() { return 'x'; }}, new Uint8Array([1, 2, 3, 4]).buffer, \
+                          new DataView(new Uint8Array([71, 72, 73]).buffer, 1, 1), new Uint16Array([0x4a4b, 0x4c4d]).subarray(1)], {type: 'Text/Plain'}); \
+                          [b.size, b.type, b instanceof Blob, Object.prototype.toString.call(b), Blob.length, File.length, Object.getPrototypeOf(File.prototype) === Blob.prototype, \
+                           Object.getPrototypeOf(File) === Blob, Object.keys(Blob.prototype).join(), Object.keys(File.prototype).join(), typeof Blob.prototype.stream].join('|')"),
+            "16|text/plain|true|[object Blob]|0|2|true|true|size,type,slice,text,arrayBuffer,bytes|name,lastModified,webkitRelativePath|undefined"
+        );
+        // What is no sequence, a bad dictionary, a bad enum value, a call
+        // without `new`, a part that has no string, too few arguments.
+        assert_eq!(
+            eval(&mut h, "var errs = []; for (var f of [() => new Blob('abc'), () => new Blob(null), () => new Blob(5), () => new Blob({}), () => Blob(), () => new Blob([], 5), \
+                          () => new Blob([], {endings: 'bogus'}), () => new Blob([Symbol()]), () => new File([]), () => new File(), () => File([], 'a'), () => new File('a', 'b'), \
+                          () => new File([], 'a', {endings: 'x'}), () => Object.getOwnPropertyDescriptor(Blob.prototype, 'size').get.call({}), \
+                          () => Object.getOwnPropertyDescriptor(File.prototype, 'name').get.call(new Blob()), () => Blob.prototype.slice.call({})]) \
+                          { try { f(); errs.push('ok') } catch (e) { errs.push(e.name) } } errs.join(',')"),
+            "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError"
+        );
+        // No parts, no options; any iterable is a sequence (a typed
+        // array's numbers become their strings).
+        assert_eq!(
+            eval(&mut h, "[new Blob().size, new Blob(undefined).size, new Blob([], null).size, new Blob([], undefined).type === '', new Blob(new Uint8Array([1, 23])).size, \
+                          new Blob(new Set(['a', 'bc'])).size, new Blob([null, undefined, true]).size, new Blob(['\\ud800']).size, new Blob(['é€']).size].join('|')"),
+            "0|0|0|true|3|3|17|3|5"
+        );
+        // The type: lower case, or nothing when any character is outside
+        // U+0020 to U+007E.
+        assert_eq!(
+            eval(&mut h, "[new Blob([], {type: 'A/B;C=D'}).type, new Blob([], {type: 't\\u00e9xt/x'}).type === '', new Blob([], {type: 'a\\tb'}).type === '', new Blob([], {type: null}).type, \
+                          new Blob([], {type: undefined}).type === '', new Blob([], {type: ' x '}).type].join('|')"),
+            "a/b;c=d|true|true|null|true| x "
+        );
+        // The arguments are converted left to right, the dictionary's
+        // members in order; a part is converted when the iteration reaches it.
+        assert_eq!(
+            eval(&mut h, "var seen = []; var opts = { get type() { seen.push('type'); return ''; }, get endings() { seen.push('endings'); return 'transparent'; }, get lastModified() { seen.push('lastModified'); return 1; } }; \
+                          new Blob([{toString() { seen.push('part'); return 'a'; }}], opts); seen.push('/'); \
+                          new File([{toString() { seen.push('part'); return 'a'; }}], {toString() { seen.push('name'); return 'n'; }}, opts); seen.join()"),
+            "part,endings,type,/,part,name,endings,type,lastModified"
+        );
+        assert_eq!(
+            eval(&mut h, "var arr = ['a', {toString() { arr.push('late'); return 'b'; }}]; var buf = new Uint8Array([65, 66]); \
+                          var grown = new Blob(arr); var copy = new Blob([buf, {toString() { buf[0] = 90; return ''; }}]); buf[1] = 90; \
+                          var out = []; grown.text().then(t => out.push(t)); copy.text().then(t => out.push(t)); grown.size"),
+            "6"
+        );
+        assert_eq!(eval(&mut h, "out.join()"), "ablate,AB", "the array as it grew; the buffer as it was when its turn came");
+        // The iteration protocol itself: a conversion that throws does not
+        // close the iterator; a generator; a constructor inside a part's
+        // conversion; iterators that are none; shared memory is refused.
+        assert_eq!(
+            eval(&mut h, "var calls = []; var iter = { [Symbol.iterator]() { return { next() { calls.push('next'); return {done: false, value: {toString() { throw new RangeError('boom'); }}}; }, return() { calls.push('return'); return {}; } }; } }; \
+                          var thrown = ''; try { new Blob(iter) } catch (e) { thrown = e.name } \
+                          var gen = new Blob((function* () { yield 'a'; yield new Blob(['b', new Blob(['c'])]); })()); \
+                          var nested = new Blob(['x', {toString() { return String(new Blob(['inner']).size); }}, 'yz']); \
+                          var names = fs => fs.map(f => { try { f(); return 'ok' } catch (e) { return e.name } }).join(); \
+                          var shared = typeof SharedArrayBuffer === 'undefined' ? 'TypeError,TypeError,TypeError' : names([() => new Blob([new SharedArrayBuffer(2)]), () => new Blob([new Uint8Array(new SharedArrayBuffer(2))]), () => new File([new DataView(new SharedArrayBuffer(2))], 'n')]); \
+                          [thrown, calls.join(), gen.size, nested.size, shared, names([() => new Blob({[Symbol.iterator]: 5}), () => new Blob({[Symbol.iterator]() { return 5; }}), () => new Blob({[Symbol.iterator]() { return { next() { return 5; } }; }}), \
+                           () => new Blob({[Symbol.iterator]() { return {}; }}), () => new Blob({[Symbol.iterator]: null})])].join('|')"),
+            "RangeError|next|3|4|TypeError,TypeError,TypeError|TypeError,TypeError,TypeError,TypeError,TypeError"
+        );
+        // Line endings: as given, or the platform's.
+        let native = if cfg!(windows) { "10" } else { "7" };
+        assert_eq!(
+            eval(&mut h, "[new Blob(['a\\nb\\r\\nc\\rd']).size, new Blob(['a\\nb\\r\\nc\\rd'], {endings: 'transparent'}).size, new Blob(['a\\nb\\r\\nc\\rd', new Uint8Array([10])], {endings: 'native'}).size - 1].join('|')"),
+            format!("8|8|{native}")
+        );
+        // slice(): clamped, negative from the end, rounded to even, the
+        // type its own; a slice of a slice; a file's slice is a Blob.
+        h.run_script(
+            "var s = new Blob(['0123456789'], {type: 'a/b'}); var texts = []; \
+             var cuts = [s.slice(2, 5), s.slice(-3), s.slice(4, -4), s.slice(8, 2), s.slice(), s.slice(1.5, 3.5), s.slice(2.5), s.slice(NaN, null), s.slice(0, 100), s.slice('3', '5'), \
+                         s.slice(2, 8).slice(1, 3), s.slice(-100, 1), s.slice(undefined, 2), s.slice(-Infinity, Infinity), s.slice(2, 8).slice(-2)]; \
+             Promise.all(cuts.map(c => c.text())).then(all => texts = all);",
+        );
+        assert_eq!(
+            eval(&mut h, "texts.map(t => '[' + t + ']').join('')"),
+            "[234][789][45][][0123456789][23][23456789][][0123456789][34][34][0][01][0123456789][67]"
+        );
+        assert_eq!(
+            eval(&mut h, "var fl = new File(['abc'], 'n'); [s.slice(0, 1).type === '', s.slice(0, 1, 'X/Y').type, s.slice(0, 1, '\\u00e9').type === '', s.slice(0, 1, undefined).type === '', \
+                          s.slice(0, 1, null).type, cuts[0].size, cuts[3].size, fl.slice(1) instanceof File, fl.slice(1) instanceof Blob, s.size, s.type].join('|')"),
+            "true|x/y|true|true|null|3|0|false|true|10|a/b"
+        );
+        // The reads: text (a byte order mark dropped, bad bytes replaced),
+        // an ArrayBuffer, a Uint8Array; each a fresh copy; a wrong
+        // receiver rejects.
+        h.run_script(
+            "var reads = []; var bom = new Blob([new Uint8Array([0xEF, 0xBB, 0xBF, 0x61, 0xFF, 0x62])]); \
+             bom.text().then(t => reads.push('text:' + t.length + ':' + t.charCodeAt(1).toString(16))); \
+             bom.arrayBuffer().then(a => reads.push('buffer:' + (a instanceof ArrayBuffer) + ':' + a.byteLength)); \
+             bom.bytes().then(u => reads.push('bytes:' + (u instanceof Uint8Array) + ':' + u.length + ':' + u[0])); \
+             s.slice(1, 3).arrayBuffer().then(a => reads.push('cut:' + new Uint8Array(a).join())); \
+             Promise.all([s.bytes(), s.bytes()]).then(([x, y]) => { x[0] = 1; reads.push('fresh:' + (x !== y) + ':' + y[0]); }); \
+             Blob.prototype.text.call({}).catch(e => reads.push('wrong:' + e.name)); \
+             var p = s.text(); reads.push('promise:' + (p instanceof Promise));",
+        );
+        assert_eq!(
+            eval(&mut h, "reads.sort().join('|')"),
+            "buffer:true:6|bytes:true:6:239|cut:49,50|fresh:true:48|promise:true|text:3:fffd|wrong:TypeError"
+        );
+        // File: a name, a time, a blob's everything; subclasses.
+        assert_eq!(
+            eval(&mut h, "var f = new File(['abc', new Blob(['d'])], 'a/b.txt', {type: 'Text/X', lastModified: 1234.9}); \
+                          class Mine extends Blob { get twice() { return this.size * 2; } } class MyFile extends File {} var m = new Mine(['abc']); var mf = new MyFile(['a'], 'mf'); \
+                          [f.name, f.size, f.type, f.lastModified, f.webkitRelativePath === '', f instanceof Blob, f instanceof File, Object.prototype.toString.call(f), \
+                           Math.abs(new File([], 'x').lastModified - Date.now()) < 60000, new File([], 'x', {lastModified: -5}).lastModified, new File([], 'x', {lastModified: NaN}).lastModified, \
+                           new File([], 'x', {lastModified: '77'}).lastModified, new File([], 'x', {lastModified: undefined}).lastModified > 0, new File([], '\\ud800').name === '\\ufffd', new File([], 5).name, \
+                           m instanceof Mine, m.twice, mf instanceof MyFile && mf instanceof File, mf.name, b instanceof File].join('|')"),
+            "a/b.txt|4|text/x|1234|true|true|true|[object File]|true|-5|0|77|true|true|5|true|6|true|mf|false"
+        );
+        assert_eq!(lines(&mut h), Vec::<String>::new());
+    }
+
+    #[test]
+    fn blobs_are_bodies_and_form_data_values() {
+        let mut h = host();
+        // A body's content type: a blob's type when it has one, the form
+        // encoding for URLSearchParams, multipart for FormData; an
+        // author's header stands.
+        assert_eq!(
+            eval(&mut h, "var typed = new Blob(['hi'], {type: 'a/b'}); var plain = new Blob(['hi']); var post = body => new Request('/u', {method: 'POST', body}); \
+                          [post(typed).headers.get('content-type'), String(post(plain).headers.get('content-type')), new Response(typed).headers.get('content-type'), \
+                           String(new Response(plain).headers.get('content-type')), new Response(new URLSearchParams({a: '1 2'})).headers.get('content-type'), \
+                           new Request('/u', {method: 'POST', body: typed, headers: {'Content-Type': 'x/y'}}).headers.get('content-type'), \
+                           new Response(new File(['x'], 'n', {type: 'text/css'})).headers.get('content-type')].join('|')"),
+            "a/b|null|a/b|null|application/x-www-form-urlencoded;charset=UTF-8|x/y|text/css"
+        );
+        // FormData: a blob becomes a File named "blob", a file name makes
+        // a new File, a File with none stays the same object.
+        assert_eq!(
+            eval(&mut h, "var fd = new FormData(); var bl = new Blob(['abc'], {type: 't/x'}); var fl = new File(['de'], 'orig.txt', {type: 't/y', lastModified: 5}); \
+                          fd.append('a', bl); fd.append('b', fl); fd.append('c', fl, 'other.txt'); fd.set('d', bl, 'named.bin'); fd.append('e', 'text'); fd.append('g', bl, undefined); \
+                          var a = fd.get('a'), c = fd.get('c'); \
+                          [a instanceof File, a.name, a.type, a.size, a !== bl, fd.get('a') === a, fd.get('b') === fl, c !== fl, c instanceof File, c.name, c.lastModified, c.type, c.size, fd.get('d').name, \
+                           typeof fd.get('e'), fd.get('g').name, [...fd.values()].map(v => typeof v === 'string' ? v : v.name).join(), fd.getAll('b')[0] === fl, [...fd].length, \
+                           Object.prototype.toString.call([...fd.entries()][0][1])].join('|')"),
+            "true|blob|t/x|3|true|true|true|true|true|other.txt|5|t/y|2|named.bin|string|blob|blob,orig.txt,other.txt,named.bin,text,blob|true|6|[object File]"
+        );
+        assert_eq!(
+            eval(&mut h, "var errs = []; for (var f of [() => fd.append('x', 'str', 'name'), () => fd.append('x', {}, 'n'), () => fd.set('x', 'str', undefined), () => fd.append('x')]) \
+                          { try { f(); errs.push('ok') } catch (e) { errs.push(e.name) } } var seen = []; fd.forEach((v, k) => seen.push(k + ':' + (v instanceof File))); \
+                          fd.set('a', 'now text'); fd.delete('g'); [errs.join(), seen.join(), fd.get('a'), fd.has('g'), fd.has('x')].join('|')"),
+            "TypeError,TypeError,TypeError,TypeError|a:true,b:true,c:true,d:true,e:false,g:true|now text|false|false"
+        );
+        // The reads of a body as a blob: its type is the MIME type of the
+        // headers, serialized; the body is used.
+        h.run_script(
+            "var out = []; var show = (tag, blob) => out.push(tag + ':' + (blob instanceof Blob) + ':' + (blob instanceof File) + ':' + blob.size + ':[' + blob.type + ']'); \
+             var html = new Response('abc', {headers: {'Content-Type': 'Text/HTML; Charset=\"utf-8\"'}}); \
+             html.blob().then(x => { show('1html', x); return html.blob(); }).catch(e => out.push('1used:' + e.name + ':' + html.bodyUsed)); \
+             new Response('abc').blob().then(x => show('2text', x)); \
+             new Response(new Uint8Array(2)).blob().then(x => show('3bytes', x)); \
+             new Response().blob().then(x => show('4none', x)); \
+             new Response(typed).blob().then(x => { show('5blob', x); return x.text(); }).then(t => out.push('5text:' + t)); \
+             new Response('x', {headers: [['Content-Type', 'text/plain;charset=gbk'], ['Content-Type', 'text/plain']]}).blob().then(x => show('6two', x)); \
+             new Response('x', {headers: {'Content-Type': 'bogus'}}).blob().then(x => show('7bad', x)); \
+             post(new Blob(['rq'], {type: 'R/Q'})).blob().then(x => show('8request', x)); \
+             new Response(new URLSearchParams([['a', '1 2'], ['b', 'é']])).text().then(t => out.push('9params:' + t)); \
+             Response.prototype.blob.call({}).catch(e => out.push('wrong:' + e.name)); \
+             var multi = new Response(fd); var ct = multi.headers.get('content-type'); multi.text().then(t => out.push('form:' + (t === expected(ct.split('boundary=')[1])))); \
+             function expected(bd) { return ['--' + bd, 'Content-Disposition: form-data; name=\"a\"', '', 'now text', \
+               '--' + bd, 'Content-Disposition: form-data; name=\"b\"; filename=\"orig.txt\"', 'Content-Type: t/y', '', 'de', \
+               '--' + bd, 'Content-Disposition: form-data; name=\"c\"; filename=\"other.txt\"', 'Content-Type: t/y', '', 'de', \
+               '--' + bd, 'Content-Disposition: form-data; name=\"d\"; filename=\"named.bin\"', 'Content-Type: t/x', '', 'abc', \
+               '--' + bd, 'Content-Disposition: form-data; name=\"e\"', '', 'text', '--' + bd + '--', ''].join('\\r\\n'); }",
+        );
+        assert_eq!(
+            eval(&mut h, "out.sort().join('|')"),
+            "1html:true:false:3:[text/html;charset=utf-8]|1used:TypeError:true|2text:true:false:3:[text/plain;charset=UTF-8]|3bytes:true:false:2:[]|4none:true:false:0:[]|\
+             5blob:true:false:2:[a/b]|5text:hi|6two:true:false:1:[text/plain;charset=gbk]|7bad:true:false:1:[]|8request:true:false:2:[r/q]|9params:a=1+2&b=%C3%A9|form:true|wrong:TypeError"
+        );
+        assert_eq!(eval(&mut h, "ct.startsWith('multipart/form-data; boundary=----WebKitFormBoundary')"), "true");
+        // fetch(): a blob's bytes and type go out; the answer read as a
+        // blob waits for the body's end.
+        h.run_script(
+            "out = []; fetch('/up', {method: 'POST', body: new Blob(['a', 'bc'], {type: 'up/load'})}).then(r => r.blob()).then(x => { show('fetched', x); return x.text(); }).then(t => out.push(t)); \
+             fetch('/form', {method: 'POST', body: fd}); fetch('/params', {method: 'POST', body: new URLSearchParams('q=1')});",
+        );
+        let ops = h.take_net_ops();
+        let requests: Vec<&NetRequest> = ops.iter().filter_map(|op| if let NetOp::Start(r) = op { Some(r) } else { None }).collect();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].body.as_deref(), Some(&b"abc"[..]));
+        assert_eq!(requests[0].headers, vec![("Content-Type".to_owned(), "up/load".to_owned())]);
+        let multipart = String::from_utf8(requests[1].body.clone().expect("a body")).expect("utf-8");
+        let boundary = requests[1].headers[0].1.strip_prefix("multipart/form-data; boundary=").expect("multipart").to_owned();
+        assert!(multipart.starts_with(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nnow text\r\n")), "{multipart}");
+        assert!(multipart.ends_with(&format!("--{boundary}--\r\n")), "{multipart}");
+        assert_eq!(requests[2].body.as_deref(), Some(&b"q=1"[..]));
+        assert_eq!(requests[2].headers, vec![("Content-Type".to_owned(), "application/x-www-form-urlencoded;charset=UTF-8".to_owned())]);
+        let id = requests[0].id;
+        h.net_response(id, head(200, &[("content-type", "image/PNG")], "https://example.test/up"));
+        h.net_data(id, b"12".to_vec());
+        assert_eq!(eval(&mut h, "out.length"), "0");
+        h.net_data(id, b"A".to_vec());
+        h.net_done(id);
+        assert_eq!(eval(&mut h, "out.join('|')"), "fetched:true:false:3:[image/png]|12A");
+        // A beacon carries a blob with its type; a type that is not
+        // CORS-safelisted makes the request a CORS one.
+        assert_eq!(
+            eval(&mut h, "[navigator.sendBeacon('/b1', new Blob(['{}'], {type: 'application/json'})), navigator.sendBeacon('/b2', new Blob(['p'], {type: 'text/plain'})), navigator.sendBeacon('/b3', new Blob(['n'])), \
+                          navigator.sendBeacon('/b4', fd), navigator.sendBeacon('/b5', new URLSearchParams('z=1'))].join()"),
+            "true,true,true,true,true"
+        );
+        let ops = h.take_net_ops();
+        let beacons: Vec<&NetRequest> = ops.iter().filter_map(|op| if let NetOp::Start(r) = op { Some(r) } else { None }).collect();
+        assert_eq!(
+            beacons.iter().map(|b| (b.mode, b.headers.first().map(|(_, v)| v.split(';').next().unwrap_or("").to_owned()))).collect::<Vec<_>>(),
+            vec![
+                (RequestMode::Cors, Some("application/json".to_owned())),
+                (RequestMode::NoCors, Some("text/plain".to_owned())),
+                (RequestMode::NoCors, None),
+                (RequestMode::NoCors, Some("multipart/form-data".to_owned())),
+                (RequestMode::NoCors, Some("application/x-www-form-urlencoded".to_owned())),
+            ]
+        );
+        // XMLHttpRequest: a blob goes out with its type (an author's
+        // charset is left alone for a body that is no string); a `blob`
+        // response is a Blob of the final MIME type, the same object on
+        // every read.
+        h.run_script(
+            "var x1 = new XMLHttpRequest(); x1.responseType = 'blob'; x1.open('POST', '/x1'); x1.send(new Blob(['q'], {type: 'a/b'})); \
+             var x2 = new XMLHttpRequest(); x2.responseType = 'blob'; x2.open('POST', '/x2'); x2.setRequestHeader('Content-Type', 'text/plain;charset=latin1'); x2.send(new Blob(['q'], {type: 'a/b'})); \
+             var x3 = new XMLHttpRequest(); x3.responseType = 'blob'; x3.open('POST', '/x3'); x3.overrideMimeType('Text/Weird; A=B'); x3.send(new Blob(['q'])); \
+             var x4 = new XMLHttpRequest(); x4.responseType = 'blob'; x4.open('POST', '/x4'); x4.send(fd); \
+             var x5 = new XMLHttpRequest(); x5.responseType = 'blob'; x5.open('POST', '/x5'); x5.send(new URLSearchParams('k=v'));",
+        );
+        let ops = h.take_net_ops();
+        let sent: Vec<&NetRequest> = ops.iter().filter_map(|op| if let NetOp::Start(r) = op { Some(r) } else { None }).collect();
+        assert_eq!(sent.len(), 5);
+        assert_eq!(sent[0].headers, vec![("Content-Type".to_owned(), "a/b".to_owned())]);
+        assert_eq!(sent[1].headers, vec![("Content-Type".to_owned(), "text/plain;charset=latin1".to_owned())]);
+        assert_eq!(sent[2].headers, Vec::<(String, String)>::new());
+        assert!(sent[3].headers[0].1.starts_with("multipart/form-data; boundary=----WebKitFormBoundary"));
+        assert_eq!(sent[4].headers, vec![("Content-Type".to_owned(), "application/x-www-form-urlencoded;charset=UTF-8".to_owned())]);
+        assert_eq!(sent[4].body.as_deref(), Some(&b"k=v"[..]));
+        assert_eq!(eval(&mut h, "String(x1.response)"), "null", "nothing before the end");
+        let answers: [&[(&str, &str)]; 5] = [&[("content-type", "Text/Plain; Charset=\"x-y\"")], &[], &[("content-type", "text/html")], &[("content-type", "bogus")], &[("content-type", "a/b, c/d")]];
+        for (request, headers) in sent.iter().zip(answers) {
+            h.net_response(request.id, head(200, headers, "https://example.test/x"));
+            h.net_data(request.id, b"resp".to_vec());
+            h.net_done(request.id);
+        }
+        assert_eq!(
+            eval(&mut h, "[x1.response instanceof Blob, x1.response instanceof File, x1.response === x1.response, x1.response.size, x1.response.type, x2.response.type, x3.response.type, x4.response.type, x5.response.type].join('|')"),
+            "true|false|true|4|text/plain;charset=x-y|text/xml|text/weird;a=B|text/xml|c/d"
+        );
+        h.run_script("out = []; x1.response.text().then(t => out.push(t));");
+        assert_eq!(eval(&mut h, "out.join()"), "resp");
+        assert_eq!(lines(&mut h), Vec::<String>::new());
+    }
+
+    #[test]
+    fn structured_clone_copies_blobs_and_transfers_buffers() {
+        let mut h = host();
+        // A Blob and a File are cloned as what they are, one clone per
+        // object however often it is referenced.
+        assert_eq!(
+            eval(&mut h, "var b = new Blob(['abc'], {type: 't/x'}); var f = new File(['de'], 'n.txt', {type: 't/y', lastModified: 7}); \
+                          var c = structuredClone({b, f, again: b, arr: [f], cut: b.slice(1)}); \
+                          [c.b instanceof Blob, c.b instanceof File, c.b !== b, c.b.size, c.b.type, c.again === c.b, c.f instanceof File, c.f !== f, c.f.name, c.f.lastModified, c.f.type, c.f.size, \
+                           c.arr[0] === c.f, c.cut.size, structuredClone.length, structuredClone.name, Object.prototype.toString.call(structuredClone(f)), Object.keys(c).join()].join('|')"),
+            "true|false|true|3|t/x|true|true|true|n.txt|7|t/y|2|true|2|1|structuredClone|[object File]|b,f,again,arr,cut"
+        );
+        h.run_script("var texts = []; Promise.all([c.b.text(), c.f.text(), c.cut.text()]).then(all => texts = all);");
+        assert_eq!(eval(&mut h, "texts.join()"), "abc,de,bc");
+        // The language's own values as before: cycles, maps, dates, views.
+        assert_eq!(
+            eval(&mut h, "var o = {n: -0, u: undefined, d: new Date(5), re: /a/gi, big: 5n}; o.self = o; var m = structuredClone(new Map([[o, new Set([o])]])); var k = [...m.keys()][0]; \
+                          var ab2 = new Uint8Array([9, 8]).buffer; var u = structuredClone({ab2, v: new Uint16Array(ab2)}); \
+                          [k !== o, k.self === k, Object.is(k.n, -0), 'u' in k, k.d.getTime(), String(k.re), k.big === 5n, [...m.get(k)][0] === k, ab2.byteLength, u.ab2 !== ab2, u.v.buffer === u.ab2, u.v[0], \
+                           structuredClone(undefined) === undefined, structuredClone(5, null), structuredClone('s', {}), structuredClone(null, undefined) === null].join('|')"),
+            "true|true|true|true|5|/a/gi|true|true|2|true|true|2057|true|5|s|true"
+        );
+        // A transfer: the buffer's bytes move, the old one is detached,
+        // a view over it follows.
+        assert_eq!(
+            eval(&mut h, "var ab = new Uint8Array([1, 2, 3]).buffer; var view = new Uint8Array(ab, 1); var t = structuredClone({ab, view}, {transfer: [ab]}); \
+                          var alone = new ArrayBuffer(4); var kept = structuredClone(1, {transfer: new Set([alone])}); \
+                          [ab.byteLength, view.length, t.ab.byteLength, t.ab !== ab, t.view.buffer === t.ab, t.view.length, t.view[0], alone.byteLength, kept].join('|')"),
+            "0|0|3|true|true|2|2|0|1"
+        );
+        // What cannot be cloned or transferred; a failed clone transfers
+        // nothing.
+        assert_eq!(
+            eval(&mut h, "var keep = new ArrayBuffer(2); var gone = new ArrayBuffer(2); structuredClone(0, {transfer: [gone]}); var twice = new ArrayBuffer(1); \
+                          var names = fs => fs.map(f => { try { f(); return 'ok' } catch (e) { return e.name } }).join(); \
+                          [names([() => structuredClone(), () => structuredClone(1, 5), () => structuredClone(1, {transfer: 5}), () => structuredClone(1, {transfer: [1]})]), \
+                           names([() => structuredClone(1, {transfer: [{}]}), () => structuredClone(1, {transfer: [b]}), () => structuredClone(1, {transfer: [twice, twice]}), () => structuredClone(1, {transfer: [gone]}), \
+                                  () => structuredClone(gone), () => structuredClone(() => 1, {transfer: [keep]}), () => structuredClone(Symbol()), () => structuredClone({p: Promise.resolve()})]), \
+                           keep.byteLength, twice.byteLength].join('|')"),
+            "TypeError,TypeError,TypeError,TypeError|DataCloneError,DataCloneError,DataCloneError,DataCloneError,DataCloneError,DataCloneError,DataCloneError,DataCloneError|2|1"
+        );
+        // A history state keeps a Blob and a File.
+        assert_eq!(
+            eval(&mut h, "history.pushState({b: new Blob(['hist'], {type: 'h/t'}), f, list: [b.slice(2)]}, ''); var s = history.state; \
+                          [s.b instanceof Blob, s.b instanceof File, s.b.type, s.b.size, s.f instanceof File, s.f !== f, s.f.name, s.f.lastModified, s.f.type, s.list[0].size, history.state === s].join('|')"),
+            "true|false|h/t|4|true|true|n.txt|7|t/y|1|true"
+        );
+        h.run_script("texts = []; Promise.all([s.b.text(), s.f.text(), s.list[0].text()]).then(all => texts = all);");
+        assert_eq!(eval(&mut h, "texts.join()"), "hist,de,c");
+        // FormData's names and values are scalar value strings.
+        assert_eq!(
+            eval(&mut h, "var fd = new FormData(); fd.append('\\ud800', 'a\\udc00'); fd.set('s\\udfff', 'v'); \
+                          [[...fd.keys()][0] === '\\ufffd', fd.get('\\ufffd') === 'a\\ufffd', fd.has('\\ud800'), fd.getAll('\\ud801').length, fd.has('s\\ufffd')].join('|')"),
+            "true|true|true|1|true"
+        );
+        assert_eq!(lines(&mut h), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_forms_file_entry_is_a_file() {
+        let mut h = host();
+        let doc = browser_dom::parse_html(
+            b"<!DOCTYPE html><html><body><form id=f><input name=t value=v><input type=file name=up></form></body></html>",
+        );
+        h.lend_document(doc, false, Default::default());
+        // No file is selected: an empty File with no name (HTML's
+        // "construct the entry list"); the `formdata` event sees it and
+        // what a listener appends goes on.
+        assert_eq!(
+            eval(&mut h, "var form = document.getElementById('f'); var seen = []; \
+                          form.addEventListener('formdata', e => { var u = e.formData.get('up'); seen.push(u instanceof File, u.size); e.formData.append('more', new Blob(['xyz'], {type: 'm/n'}), 'm.bin'); }); \
+                          var fd = new FormData(form); var up = fd.get('up'); var more = fd.get('more'); \
+                          [fd.get('t'), up instanceof File, up.name === '', up.type, up.size, fd.get('up') === up, more.name, more.type, more.size, seen.join(), [...fd.keys()].join()].join('|')"),
+            "v|true|true|application/octet-stream|0|true|m.bin|m/n|3|true,0|t,up,more"
         );
         assert_eq!(lines(&mut h), Vec::<String>::new());
     }

@@ -772,6 +772,7 @@ enum Consume {
     Bytes,
     Text,
     Json,
+    Blob,
 }
 
 /// The bytes of a body: complete for a body a script made, arriving for
@@ -779,7 +780,9 @@ enum Consume {
 pub(crate) struct BodySource {
     bytes: Vec<u8>,
     state: BodyState,
-    waiters: Vec<(Consume, ResolvingFunctions)>,
+    /// Who waits for the end: how each reads the body, and the type a
+    /// `Blob` made of it gets.
+    waiters: Vec<(Consume, String, ResolvingFunctions)>,
 }
 
 pub(crate) type SharedBody = Rc<RefCell<BodySource>>;
@@ -792,15 +795,58 @@ fn done_body(bytes: Vec<u8>) -> SharedBody {
     }))
 }
 
-/// A `BodyInit` value's bytes and the content type it implies.
-pub(crate) fn extract_body(value: &JsValue, context: &mut Context) -> JsResult<(Vec<u8>, Option<&'static str>)> {
-    if let Some(object) = value.as_object()
-        && let Some(bytes) = crate::fonts::buffer_bytes(&object, context)?
-    {
-        return Ok((bytes, None));
+/// What Fetch's "extract a body" makes of a `BodyInit` value.
+pub(crate) struct Extracted {
+    pub(crate) bytes: Vec<u8>,
+    /// The content type the value implies.
+    pub(crate) content_type: Option<String>,
+    /// The value was taken as a string (`XMLHttpRequest` sets the charset
+    /// of an author `Content-Type` for those only).
+    pub(crate) is_text: bool,
+}
+
+/// A `BodyInit` value's bytes and the content type it implies: a `Blob`
+/// (its type when it has one), a buffer or a view (none), a `FormData`
+/// (`multipart/form-data` under a new boundary), a `URLSearchParams`
+/// (the form encoding), anything else its string (`text/plain`).
+pub(crate) fn extract_body(value: &JsValue, context: &mut Context) -> JsResult<Extracted> {
+    if let Some(object) = value.as_object() {
+        if let Some((bytes, mime)) = crate::blob::blob_contents(&object) {
+            return Ok(Extracted {
+                bytes,
+                content_type: (!mime.is_empty()).then_some(mime),
+                is_text: false,
+            });
+        }
+        if let Some(bytes) = crate::fonts::buffer_bytes(&object, context)? {
+            return Ok(Extracted {
+                bytes,
+                content_type: None,
+                is_text: false,
+            });
+        }
+        if let Some(entries) = crate::forms::form_data_entries(&object) {
+            let boundary = browser_dom::forms::new_boundary();
+            return Ok(Extracted {
+                bytes: browser_dom::forms::multipart(&entries, encoding_rs::UTF_8, &boundary),
+                content_type: Some(format!("multipart/form-data; boundary={boundary}")),
+                is_text: false,
+            });
+        }
+        if let Some(text) = crate::urlapi::params_text(&object) {
+            return Ok(Extracted {
+                bytes: text.into_bytes(),
+                content_type: Some("application/x-www-form-urlencoded;charset=UTF-8".to_owned()),
+                is_text: false,
+            });
+        }
     }
     let text = value.to_string(context)?;
-    Ok((utf8_encode(&text), Some("text/plain;charset=UTF-8")))
+    Ok(Extracted {
+        bytes: utf8_encode(&text),
+        content_type: Some("text/plain;charset=UTF-8".to_owned()),
+        is_text: true,
+    })
 }
 
 /// UTF-8 of a JavaScript string, lone surrogates as U+FFFD.
@@ -820,8 +866,9 @@ pub(crate) fn array_buffer(bytes: &[u8], context: &mut Context) -> JsResult<JsVa
     JsUint8Array::from_iter(bytes.iter().copied(), context)?.buffer(context)
 }
 
-fn convert_body(bytes: &[u8], how: Consume, context: &mut Context) -> JsResult<JsValue> {
+fn convert_body(bytes: &[u8], how: Consume, mime: &str, context: &mut Context) -> JsResult<JsValue> {
     match how {
+        Consume::Blob => Ok(crate::blob::new_blob(bytes.to_vec(), mime.to_owned(), context)?.into()),
         Consume::ArrayBuffer => array_buffer(bytes, context),
         Consume::Bytes => {
             Ok(JsUint8Array::from_iter(bytes.iter().copied(), context)?.into())
@@ -834,7 +881,7 @@ fn convert_body(bytes: &[u8], how: Consume, context: &mut Context) -> JsResult<J
     }
 }
 
-fn settle(resolvers: &ResolvingFunctions, result: JsResult<JsValue>, context: &mut Context) -> JsResult<()> {
+pub(crate) fn settle(resolvers: &ResolvingFunctions, result: JsResult<JsValue>, context: &mut Context) -> JsResult<()> {
     match result {
         Ok(value) => resolvers.resolve.call(&JsValue::undefined(), &[value], context)?,
         Err(err) => {
@@ -846,24 +893,24 @@ fn settle(resolvers: &ResolvingFunctions, result: JsResult<JsValue>, context: &m
 }
 
 /// The body methods' work (Fetch's "consume body"): a promise for the
-/// whole body read as `how`.
-fn consume(body: Option<SharedBody>, already_used: bool, how: Consume, context: &mut Context) -> JsResult<JsValue> {
+/// whole body read as `how`; `mime` is the type of a `Blob` made of it.
+fn consume(body: Option<SharedBody>, already_used: bool, how: Consume, mime: String, context: &mut Context) -> JsResult<JsValue> {
     let (promise, resolvers) = JsPromise::new_pending(context);
     if already_used {
         settle(&resolvers, Err(type_error("body stream already read")), context)?;
         return Ok(promise.into());
     }
     let Some(body) = body else {
-        let result = convert_body(&[], how, context);
+        let result = convert_body(&[], how, &mime, context);
         settle(&resolvers, result, context)?;
         return Ok(promise.into());
     };
     let state = body.borrow().state;
     match state {
-        BodyState::Loading => body.borrow_mut().waiters.push((how, resolvers)),
+        BodyState::Loading => body.borrow_mut().waiters.push((how, mime, resolvers)),
         BodyState::Done => {
             let bytes = body.borrow().bytes.clone();
-            let result = convert_body(&bytes, how, context);
+            let result = convert_body(&bytes, how, &mime, context);
             settle(&resolvers, result, context)?;
         }
         BodyState::Errored => settle(&resolvers, Err(type_error("Failed to fetch")), context)?,
@@ -882,8 +929,8 @@ fn finish_body(body: &SharedBody, ok: bool, context: &mut Context) -> JsResult<(
         return Ok(());
     }
     let bytes = body.borrow().bytes.clone();
-    for (how, resolvers) in waiters {
-        let result = if ok { convert_body(&bytes, how, context) } else { Err(type_error("Failed to fetch")) };
+    for (how, mime, resolvers) in waiters {
+        let result = if ok { convert_body(&bytes, how, &mime, context) } else { Err(type_error("Failed to fetch")) };
         settle(&resolvers, result, context)?;
     }
     Ok(())
@@ -1214,13 +1261,13 @@ fn make_request(input: &JsValue, init: &JsValue, context: &mut Context) -> JsRes
     }
     match init_body {
         Some(value) => {
-            let (bytes, content_type) = extract_body(&value, context)?;
-            if let Some(content_type) = content_type
+            let extracted = extract_body(&value, context)?;
+            if let Some(content_type) = &extracted.content_type
                 && !headers.list.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
             {
                 headers_append_to(&mut headers, "Content-Type", content_type)?;
             }
-            request.body = Some(done_body(bytes));
+            request.body = Some(done_body(extracted.bytes));
         }
         None => {
             if let Some((body, used)) = input_body {
@@ -1417,7 +1464,7 @@ fn init_response(
     data: &mut ResponseData,
     headers: &mut HeadersData,
     init: &JsValue,
-    body: Option<(Vec<u8>, Option<&'static str>)>,
+    body: Option<(Vec<u8>, Option<String>)>,
     what: &str,
     context: &mut Context,
 ) -> JsResult<()> {
@@ -1454,7 +1501,7 @@ fn init_response(
         if let Some(content_type) = content_type
             && !headers.list.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
         {
-            headers.list.push(("content-type".to_owned(), content_type.to_owned()));
+            headers.list.push(("content-type".to_owned(), content_type));
         }
         data.body = Some(done_body(bytes));
     }
@@ -1512,7 +1559,10 @@ impl Class for ResponseData {
         }
         let body = match args.get_or_undefined(0) {
             v if v.is_null_or_undefined() => None,
-            v => Some(extract_body(v, context)?),
+            v => {
+                let extracted = extract_body(v, context)?;
+                Some((extracted.bytes, extracted.content_type))
+            }
         };
         let mut data = blank_response(ResponseType::Default, 200, context)?;
         let mut headers = HeadersData {
@@ -1637,7 +1687,7 @@ fn response_json(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
         list: Vec::new(),
         guard: Guard::Response,
     };
-    init_response(&mut data, &mut headers, args.get_or_undefined(1), Some((bytes, Some("application/json"))), WHAT, context)?;
+    init_response(&mut data, &mut headers, args.get_or_undefined(1), Some((bytes, Some("application/json".to_owned()))), WHAT, context)?;
     data.headers = new_headers(std::mem::take(&mut headers.list), Guard::Response, context)?;
     let proto = prototype::<ResponseData>(context)?;
     Ok(JsObject::from_proto_and_data(proto, data).into())
@@ -1651,6 +1701,7 @@ fn add_body_methods(class: &mut ClassBuilder<'_>) {
         ("bytes", Consume::Bytes),
         ("text", Consume::Text),
         ("json", Consume::Json),
+        ("blob", Consume::Blob),
     ] {
         class.method(JsString::from(name), 0, NativeFunction::from_copy_closure_with_captures(body_method, how as u8));
     }
@@ -1661,24 +1712,35 @@ fn body_method(this: &JsValue, _: &[JsValue], how: &u8, context: &mut Context) -
         0 => Consume::ArrayBuffer,
         1 => Consume::Bytes,
         2 => Consume::Text,
-        _ => Consume::Json,
+        3 => Consume::Json,
+        _ => Consume::Blob,
     };
     // A wrong receiver rejects, as every promise-returning operation.
     let taken = this.as_object().and_then(|object| {
         if let Some(mut data) = object.downcast_mut::<ResponseData>() {
             let used = data.used;
             data.used |= data.body.is_some();
-            return Some((data.body.clone(), used));
+            return Some((data.body.clone(), used, data.headers.clone()));
         }
         if let Some(mut data) = object.downcast_mut::<RequestData>() {
             let used = data.used;
             data.used |= data.body.is_some();
-            return Some((data.body.clone(), used));
+            return Some((data.body.clone(), used, data.headers.clone()));
         }
         None
     });
     match taken {
-        Some((body, used)) => consume(body, used, how, context),
+        Some((body, used, headers)) => {
+            // A blob's type: Fetch's "get the MIME type" of the object's
+            // headers, serialized; none, the empty string.
+            let mime = if how == Consume::Blob {
+                let content_type = header_get(&headers_list(&headers), "content-type");
+                crate::mime::extract(content_type.as_deref()).map_or_else(String::new, |m| m.serialize())
+            } else {
+                String::new()
+            };
+            consume(body, used, how, mime, context)
+        }
         None => {
             let (promise, resolvers) = JsPromise::new_pending(context);
             settle(&resolvers, Err(illegal_invocation()), context)?;
@@ -1764,17 +1826,17 @@ fn send_beacon(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
     let mut mode = RequestMode::NoCors;
     let data = args.get_or_undefined(1);
     if !data.is_null_or_undefined() {
-        let (bytes, content_type) = extract_body(data, context)?;
-        if bytes.len() > BEACON_LIMIT {
+        let extracted = extract_body(data, context)?;
+        if extracted.bytes.len() > BEACON_LIMIT {
             return Ok(false.into());
         }
-        if let Some(content_type) = content_type {
-            if !is_cors_safelisted_request_header("content-type", content_type) {
+        if let Some(content_type) = extracted.content_type {
+            if !is_cors_safelisted_request_header("content-type", &content_type) {
                 mode = RequestMode::Cors;
             }
-            headers.push(("Content-Type".to_owned(), content_type.to_owned()));
+            headers.push(("Content-Type".to_owned(), content_type));
         }
-        body = Some(bytes);
+        body = Some(extracted.bytes);
     }
     let shared = net(context)?;
     let mut state = shared.borrow_mut();
