@@ -2473,6 +2473,127 @@ remaining lists as they stand.
       - [ ] 19h. `navigator`'s members (`userAgentData`, `clipboard`,
         `maxTouchPoints`, `deviceMemory`, `plugins`, `mimeTypes`,
         `permissions`, ...).
+      - [ ] 19i. A dynamic `import()` that waits for its module. Built
+        2026-12-09; not ticked: one SKIP, below, decided with the owner
+        ("go" on the stand-in design after the blocker was raised).
+        What it does now: `import()` of a module that is not in the
+        map, or whose graph is not all in the map, stays pending while
+        the tab fetches the module and every static import under it,
+        then links and runs the graph and resolves with the module's
+        namespace. Rejections: a specifier that does not resolve, at
+        once, `TypeError`; a failed fetch (network, HTTP status, MIME
+        type, unsupported scheme) of the module or of one of its
+        imports, a new `TypeError` per call; a module or import that
+        does not parse, its `SyntaxError`, the same object for every
+        importer; a link error; a throw while running, the thrown
+        value, the same each time. The module runs once and every
+        importer gets one namespace object. A module with a `then`
+        export is a thenable as for any import. An unhandled rejection
+        is reported once. A module already in the map with its graph
+        is given to the engine itself (a loading round runs inside the
+        loader), with no wait.
+        How (decisions): Boa 0.22's loader hook returns a future that
+        borrows the context, so it cannot stay pending past one
+        job-queue run without unsafe code. For a module that is not
+        ready the loader gives the engine a stand-in synthetic module
+        whose only export is `then`; the engine resolves the
+        `import()` promise with the stand-in's namespace, which calls
+        `then` with the promise's resolving functions; those are kept
+        (`ImportWaiter`) and called once the real graph has loaded
+        (`ModuleMap::dynamic_import`, `settle_import`,
+        `advance_imports`, `finish_import` in `crates/script/src/
+        lib.rs`). The executor's checkpoint settles waiters after an
+        answer (`module_fetched` bumps a generation; a waiter is tried
+        once per generation). `load_graph` is the one loading round
+        for static scripts and imports alike: it runs only the load's
+        own async jobs with `static_phase` set, so the loader knows a
+        static import (fails for now when missing) from a dynamic one
+        (never fails for missing). The tab: `settle_imports` after
+        every `module_fetched` and after a module answered on the
+        spot, followed by `after_script`; no change to its flow.
+        SKIPPED: exact microtask timing of a repeated `import()` - the
+        engine records the module it was given per importing script
+        and specifier and asserts it never changes, so a call site
+        that got a stand-in keeps it, and its later imports of that
+        specifier settle one microtask later than in Chrome and
+        Firefox (measured by the script test: exactly one). The exact
+        ways need unsafe code, a self-referential holder around the
+        context with every `ScriptHost` context access rewritten, or
+        a patched Boa; removable when Boa's loader hook can wait.
+        Behaviour changes outside `import()`: a static import of a
+        module that does not parse now fails its graph with the
+        `SyntaxError` itself ("Uncaught SyntaxError: ... (in <url>)",
+        before "Uncaught TypeError: SyntaxError: ... (in <url>)").
+        Not verified against Chrome/Firefox: the engine's own
+        microtask count for an `import()` of a loaded module.
+        Found, not changed: import attributes (`with { type: 'json'
+        }`) are ignored by the loader, static and dynamic; an
+        `import()` with no script of its own (an event handler
+        attribute) after the document base URL changed maps one
+        specifier to two modules for the engine's record; an external
+        module script still being fetched and imported dynamically at
+        the same time is fetched twice (the second answer is
+        dropped); `run_timers` reports no unhandled rejections.
+        Found on the sites, not changed: Boa's `Array.prototype.sort`
+        panics the tab when a page's comparator is not a total order
+        (Rust's `sort_by` check); cloudflare.com reaches it in the
+        probe's "scroll far" step now that its astro modules run.
+        Tests: `dynamic_imports_wait_for_their_modules` (script),
+        `a_dynamic_import_waits_for_its_module_and_its_graph` (tab,
+        loopback server holding the module back). Counts: dom 27,
+        style 92, script 44, tab 116, layout 119, paint 25 + 2.
+        Timings (release, two runs each, previous build in brackets):
+        Wikipedia Main Page load 744-758 ms (739-767), restyle
+        42.7-43.9 ms (43.2-45.4), relayout 1.67-2.23 ms (1.54-1.70),
+        heap 46.0 MiB; iana.org load 793-909 ms (819-909), restyle
+        2.37-2.91 ms (2.25-2.46), relayout 354-434 us (287-414), heap
+        23.3 MiB. Style and layout were not touched.
+        Sites after: no "is not loaded yet" line on cloudflare (18
+        before) or reddit. cloudflare now stops at "not a callable
+        function" in three astro modules and the sort panic above;
+        reddit served its challenge page this run: 1228 lines of "not
+        a callable function" from its own
+        `replacePlaceholderWithTemplate`, plus the es-module-shims
+        and webcomponents lines as before.
+      - [x] 19j. Sorting that cannot panic the tab. Built 2026-12-09.
+        Boa 0.22's `Array.prototype.sort`, `Array.prototype.toSorted`,
+        `%TypedArray%.prototype.sort` and `toSorted` sort with Rust's
+        `sort_by` and the page's comparator; Rust panics on a
+        comparator that is not a total order (all four did in a
+        probe, and the default sort did with a `toString` that
+        changes). `crates/script/src/sort.rs` replaces the four,
+        following ECMAScript's steps (sort, SortIndexedProperties,
+        CompareArrayElements, toSorted, the typed arrays' two,
+        CompareTypedArrayElements; read from the spec 2026-12-09)
+        with a merge sort of our own: stable, and some permutation
+        for an inconsistent comparator (the order is then
+        implementation-defined by the spec, and differs between
+        browsers too). Decisions: `undefined` is set aside before
+        sorting (CompareArrayElements never calls the comparator for
+        it); a primitive's string is made once, an object's at each
+        comparison; a typed array with no comparator uses the
+        standard sort (a total order, no script); the typed methods
+        validate the receiver with the engine's own `at` and read
+        its length and kind with the engine's getters, all taken at
+        registration; `toSorted` on a typed array builds with the
+        intrinsic constructor of the receiver's kind.
+        Not verified against Chrome/Firefox: the order of comparator
+        calls (implementation-defined).
+        Test: `sorting_follows_the_steps_and_survives_any_comparator`.
+        Counts: dom 27, style 92, script 45, tab 116, layout 119,
+        paint 25 + 2 (the snapshot test failed once and passed on
+        the rerun, as in earlier sessions; paint not touched).
+        Timings (release, three runs; 19i's build in brackets):
+        Wikipedia Main Page load 774-785 ms (744-758), restyle
+        45.0-46.0 ms (42.7-43.9), relayout 1.48-1.83 ms (1.67-2.23),
+        heap 45.1-46.0 MiB; iana.org load 851-927 ms (793-909),
+        restyle 2.37-2.72 ms (2.37-2.91), relayout 305-524 us
+        (354-434), heap 23.3 MiB. Wikipedia's load and restyle read
+        slower on all three runs; cause not found (the style crate
+        was not touched; the same restyle swing was seen within one
+        build before).
+        Sites after: cloudflare.com runs the probe to the end, twice
+        (load 2.17-2.48 s, heap 132-137 MiB), no panic.
       Not here because they have lines or are out of scope: shadow DOM
       (after line 17), canvas, media, workers, `WebSocket`,
       `indexedDB`, `WebAssembly`, `crypto.subtle`, navigation and

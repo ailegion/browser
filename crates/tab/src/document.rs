@@ -3438,6 +3438,7 @@ impl TabState {
                         if let Some(host) = &mut self.script {
                             host.module_fetched(url.clone(), Err(format!("Failed to load module script {url}: {error}")));
                         }
+                        self.settle_imports();
                         self.run_ready_scripts();
                     }
                     PendingKind::Font { url } => {
@@ -3920,6 +3921,7 @@ impl TabState {
                 if let Some(host) = &mut self.script {
                     host.module_fetched(url, result);
                 }
+                self.settle_imports();
                 self.run_ready_scripts();
             }
         }
@@ -4605,7 +4607,21 @@ impl TabState {
         for m in to_fetch {
             settled |= self.fetch_module_source(m);
         }
+        if settled {
+            self.settle_imports();
+        }
         settled
+    }
+
+    /// The module map was answered: the `import()` calls that waited for
+    /// the module settle, as a task (their modules run here).
+    fn settle_imports(&mut self) {
+        if !self.script.as_ref().is_some_and(ScriptHost::has_waiting_imports) {
+            return;
+        }
+        self.sync_document_info();
+        self.with_script(ScriptHost::poll_imports);
+        self.after_script();
     }
 
     /// Fetch a module for the module map, once per URL. Returns true when
@@ -4742,11 +4758,12 @@ impl TabState {
         for line in lines {
             self.console_line(line);
         }
-        // A dynamic `import()` of a module not in the map rejects for now
-        // and is fetched here, so the map has it the next time (known
-        // limitation until fetch, Phase 3 item 3.5, makes imports wait).
+        // A dynamic `import()` of a module not in the map waits for it:
+        // it is fetched here and the import settles when it arrives
+        // (`settle_imports`), or now if it cannot be fetched at all.
+        let mut answered = false;
         for m in requests {
-            self.fetch_module_source(m);
+            answered |= self.fetch_module_source(m);
         }
         if mutated {
             self.dom_changed(&changes);
@@ -4762,6 +4779,9 @@ impl TabState {
         // The images the script created or changed: their fetches and
         // tasks (the script ran the algorithms; what it left undone runs).
         self.drive_images();
+        if answered {
+            self.settle_imports();
+        }
     }
 
     /// A script changed the tree: restyle what the changes reach (the
@@ -8982,6 +9002,43 @@ mod tests {
             self.held.0.lock().expect("lock").remove(path);
             self.held.1.notify_all();
         }
+    }
+
+    #[test]
+    fn a_dynamic_import_waits_for_its_module_and_its_graph() {
+        let page = "<title>Dyn</title><div id=out></div><script>\
+                    import('./lazy.js').then(m => console.log('lazy', m.value, document.getElementById('out').textContent), e => console.log('lazy failed', String(e)));\
+                    import('./missing.js').catch(e => console.log('missing', e.name));\
+                    import('./text.js').catch(e => console.log('text', e.name));\
+                    import('blob:nothing').catch(e => console.log('blob', e.name));\
+                    console.log('script end');</script>";
+        let server = Server::start(
+            &[
+                ("/app/page", "text/html; charset=utf-8", page),
+                ("/app/lazy.js", "text/javascript", "import { dep } from './dep.js'; document.getElementById('out').textContent = 'filled'; export const value = dep * 2;"),
+                ("/app/dep.js", "text/javascript", "export const dep = 21;"),
+                ("/app/text.js", "text/plain", "export const no = 1;"),
+            ],
+            &["/app/lazy.js"],
+        );
+        let mut h = Harness::load_url(server.url("/app/page"));
+        let has = |h: &Harness, text: &str| console_texts(h).iter().any(|l| l == text);
+        // The ones that cannot load reject; the held one stays pending.
+        h.pump_until(|h| has(h, "missing TypeError") && has(h, "text TypeError") && has(h, "blob TypeError"));
+        let t = console_texts(&h);
+        assert_eq!(t[0], "script end", "{t:?}");
+        assert!(!t.iter().any(|l| l.starts_with("lazy") || l.contains("not loaded yet")), "{t:?}");
+        server.release("/app/lazy.js");
+        h.pump_until(|h| console_texts(h).iter().any(|l| l.starts_with("lazy")));
+        let t = console_texts(&h);
+        // The module ran against the document, after its own import.
+        assert!(has(&h, "lazy 42 filled"), "{t:?}");
+        assert!(!t.iter().any(|l| l.contains("Uncaught")), "{t:?}");
+        let log = server.log.lock().expect("lock").clone();
+        let head = |path: &str| log.iter().find(|r| r.starts_with(&format!("GET {path} "))).unwrap_or_else(|| panic!("no {path} in {log:?}")).to_ascii_lowercase();
+        assert!(head("/app/lazy.js").contains("/app/page"), "the page is the import's referrer");
+        assert!(head("/app/dep.js").contains("/app/lazy.js"), "the module is its import's referrer");
+        assert_eq!(log.iter().filter(|r| r.starts_with("GET /app/lazy.js ")).count(), 1);
     }
 
     #[test]

@@ -29,6 +29,7 @@
 //! can be linked and evaluated. Boa's loader hook is `async`, but its
 //! future cannot outlive one job-queue run without unsafe code, so the
 //! hook answers at once from the map and the waiting happens in the tab.
+//! A dynamic `import()` waits too: see `ModuleMap::dynamic_import`.
 
 #![forbid(unsafe_code)]
 
@@ -51,6 +52,7 @@ mod observers;
 mod perf;
 mod reflect;
 mod scripts;
+mod sort;
 mod storage;
 mod urlapi;
 mod view;
@@ -76,7 +78,7 @@ use std::time::{Duration, Instant};
 use boa_engine::builtins::promise::PromiseState;
 use boa_engine::context::ContextBuilder;
 use boa_engine::job::{GenericJob, IntervalJob, Job, JobExecutor, NativeAsyncJob, PromiseJob, TimeoutJob};
-use boa_engine::module::{ModuleLoader, ModuleRequest, Referrer};
+use boa_engine::module::{ModuleLoader, ModuleRequest, Referrer, SyntheticModuleInitializer};
 use boa_engine::object::builtins::{JsArray, JsFunction};
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
@@ -257,6 +259,9 @@ struct WebExecutor {
     seq: Cell<u64>,
     /// Errors thrown by jobs, for the console.
     errors: RefCell<Vec<String>>,
+    /// The module map, for the dynamic imports that wait on a fetch: a
+    /// checkpoint settles those whose module has arrived.
+    imports: RefCell<std::rc::Weak<ModuleMap>>,
 }
 
 /// How many times a native async job is polled before it is given up on.
@@ -303,6 +308,11 @@ impl WebExecutor {
                 continue;
             }
             if ran_async {
+                continue;
+            }
+            // Settling a waiting `import()` enqueues its reactions.
+            let imports = self.imports.borrow().upgrade();
+            if imports.is_some_and(|map| map.advance_imports(context)) {
                 continue;
             }
             break;
@@ -444,16 +454,34 @@ fn cancel_animation_frame(_: &JsValue, args: &[JsValue], context: &mut Context) 
 
 /// The document's module map: every module script fetched for the
 /// document, by URL, and the ones that failed to fetch or parse. Boa asks
-/// it for imports; an import of a URL in neither map is recorded as
-/// missing and fails for now, and the tab fetches it (see
-/// `ScriptHost::poll_module`).
+/// it for imports. A static import of a URL in neither map is recorded
+/// as missing and fails for now, and the tab fetches it (see
+/// `ScriptHost::poll_module`). A dynamic `import()` of a module whose
+/// graph is not all in the map waits: see `ModuleMap::dynamic_import`.
 #[derive(Default)]
 struct ModuleMap {
     /// The document's URL: the base for imports from a classic script
     /// that has no URL of its own.
     base: Option<Url>,
     modules: RefCell<HashMap<Url, Module>>,
-    failed: RefCell<HashMap<Url, String>>,
+    failed: RefCell<HashMap<Url, Failure>>,
+    /// Set while the host loads a graph (`load_graph`): the loader is
+    /// then asked for static imports only, and outside it for dynamic
+    /// ones only.
+    static_phase: Cell<bool>,
+    /// The modules whose whole graph is in the map: loading one again
+    /// asks the loader nothing.
+    loaded: RefCell<HashSet<Url>>,
+    /// The `import()` calls waiting for a fetch.
+    waiters: ImportWaiters,
+    /// The stand-in module each call site (importer and specifier) was
+    /// given when its module was not ready (`dynamic_import`).
+    stand_ins: RefCell<Vec<(ImportSite, JsString, Module)>>,
+    /// Counts the answers the map got (`module_fetched`): a waiter is
+    /// tried again only after a new one.
+    generation: Cell<u64>,
+    executor: Rc<WebExecutor>,
+    rejections: Rc<RejectionTracker>,
     /// Modules asked for that are in neither map, since last taken.
     missing: RefCell<Vec<ModuleFetch>>,
     /// Each fetched module's fetch options' referrer policy, by URL (the
@@ -545,25 +573,386 @@ impl ModuleLoader for ModuleMap {
                 ))
                 .into()),
             Some(url) => {
-                if let Some(module) = self.modules.borrow().get(&url) {
-                    Ok(module.clone())
-                } else if let Some(why) = self.failed.borrow().get(&url) {
-                    Err(JsNativeError::typ().with_message(why.clone()).into())
+                let fetch = ModuleFetch {
+                    url,
+                    referrer: referrer_url,
+                    policy,
+                };
+                if self.static_phase.get() {
+                    self.static_import(fetch)
                 } else {
-                    self.policies.borrow_mut().entry(url.clone()).or_insert(policy);
-                    self.missing.borrow_mut().push(ModuleFetch {
-                        url: url.clone(),
-                        referrer: referrer_url,
-                        policy,
-                    });
-                    Err(JsNativeError::typ()
-                        .with_message(format!("module {url} is not loaded yet"))
-                        .into())
+                    let site = match &referrer {
+                        Referrer::Module(m) => ImportSite::Module(m.clone()),
+                        Referrer::Script(s) => s.codeblock(&mut context.borrow_mut()).map_or(ImportSite::Realm, ImportSite::Script),
+                        Referrer::Realm(_) => ImportSite::Realm,
+                    };
+                    self.dynamic_import(fetch, site, request.specifier().clone(), &mut context.borrow_mut())
                 }
             }
         };
         std::future::ready(result)
     }
+}
+
+/// Why a URL has no module and never will: the fetch failed (the text
+/// of a `TypeError`), or the source did not parse (its `SyntaxError`,
+/// the same object for every importer).
+#[derive(Clone)]
+enum Failure {
+    Fetch(String),
+    Parse(JsValue),
+}
+
+impl Failure {
+    fn error(&self) -> JsError {
+        match self {
+            Failure::Fetch(why) => JsNativeError::typ().with_message(why.clone()).into(),
+            Failure::Parse(error) => JsError::from_opaque(error.clone()),
+        }
+    }
+}
+
+/// An `import()` whose module was not ready: the functions that settle
+/// its promise, held until the module's graph is in the map.
+struct ImportWaiter {
+    url: Url,
+    resolve: JsFunction,
+    reject: JsFunction,
+    /// The map's generation when the module was last looked for.
+    tried: Option<u64>,
+}
+
+type ImportWaiters = RefCell<Vec<ImportWaiter>>;
+
+/// Who called `import()`: a module, a classic script (known by its code
+/// block) or code with no script of its own.
+enum ImportSite {
+    Module(Module),
+    Script(Gc<CodeBlock>),
+    Realm,
+}
+
+impl ImportSite {
+    fn is(&self, other: &ImportSite) -> bool {
+        match (self, other) {
+            (ImportSite::Module(a), ImportSite::Module(b)) => a == b,
+            (ImportSite::Script(a), ImportSite::Script(b)) => Gc::ptr_eq(a, b),
+            (ImportSite::Realm, ImportSite::Realm) => true,
+            _ => false,
+        }
+    }
+}
+
+/// How a module's graph stands after a loading round.
+enum GraphLoad {
+    /// Every module of the graph is in the map.
+    Ready,
+    /// These are not; the round failed for now.
+    Fetch(Vec<ModuleFetch>),
+    /// The graph cannot load: the reason the load was rejected with.
+    Failed(JsError),
+}
+
+/// Where an `import()`'s module stands.
+enum ImportState {
+    Ready(Module),
+    Waiting,
+    Failed(JsError),
+}
+
+impl ModuleMap {
+    /// A static import, asked for during a loading round: the module
+    /// from the map, or an error. A URL not answered yet is recorded as
+    /// missing; the round fails and is run again once it is fetched.
+    fn static_import(&self, fetch: ModuleFetch) -> JsResult<Module> {
+        if let Some(module) = self.modules.borrow().get(&fetch.url) {
+            return Ok(module.clone());
+        }
+        if let Some(failure) = self.failed.borrow().get(&fetch.url) {
+            return Err(failure.error());
+        }
+        let message = format!("module {} is not loaded yet", fetch.url);
+        self.want(fetch);
+        Err(JsNativeError::typ().with_message(message).into())
+    }
+
+    /// Record a module to fetch; its fetch options' policy is its first
+    /// importer's.
+    fn want(&self, fetch: ModuleFetch) {
+        self.policies.borrow_mut().entry(fetch.url.clone()).or_insert(fetch.policy);
+        self.missing.borrow_mut().push(fetch);
+    }
+
+    /// A dynamic `import()`. The engine is given the module only when
+    /// its whole graph is in the map, so the load it then runs asks for
+    /// nothing. Otherwise the promise must stay pending while the tab
+    /// fetches, and the engine's loader hook cannot wait (its future
+    /// borrows the context, so it cannot outlive a job-queue run without
+    /// unsafe code). The engine gets a stand-in module instead, whose
+    /// only export is `then`: resolving the `import()` promise with the
+    /// stand-in's namespace calls that `then` with the promise's
+    /// resolving functions, which are kept (`ImportWaiter`) and called
+    /// with the real module's namespace, or its error, once the graph
+    /// has loaded and run (`settle_import`, `advance_imports`). The
+    /// stand-in is never seen by script.
+    ///
+    /// The engine records the module it was given for a specifier of an
+    /// importing script and requires the same one every time, so a call
+    /// site that got a stand-in keeps it (`stand_ins`): its later
+    /// imports settle through `then` too, one microtask later than an
+    /// import that is given the module itself.
+    fn dynamic_import(&self, fetch: ModuleFetch, site: ImportSite, specifier: JsString, context: &mut Context) -> JsResult<Module> {
+        let kept = self.stand_ins.borrow().iter().find(|(s, text, _)| s.is(&site) && *text == specifier).map(|(_, _, m)| m.clone());
+        if let Some(stand_in) = kept {
+            return Ok(stand_in);
+        }
+        match self.import_state(&fetch.url, context) {
+            ImportState::Ready(module) => Ok(module),
+            ImportState::Failed(error) => Err(error),
+            ImportState::Waiting => {
+                let url = fetch.url.clone();
+                if !self.modules.borrow().contains_key(&url) {
+                    self.want(fetch);
+                }
+                let stand_in = stand_in_module(&url, context);
+                self.stand_ins.borrow_mut().push((site, specifier, stand_in.clone()));
+                Ok(stand_in)
+            }
+        }
+    }
+
+    /// A stand-in's `then` was called with an `import()` promise's
+    /// resolving functions: settle it now if the module is answered and
+    /// its graph is in the map, or keep it for `advance_imports`.
+    fn settle_import(&self, mut waiter: ImportWaiter, context: &mut Context) {
+        match self.import_state(&waiter.url, context) {
+            ImportState::Waiting => {
+                waiter.tried = Some(self.generation.get());
+                self.waiters.borrow_mut().push(waiter);
+            }
+            ImportState::Failed(error) => reject_import(&waiter.reject, error, context),
+            ImportState::Ready(module) => self.finish_import(&module, &waiter, context),
+        }
+    }
+
+    /// Whether `url`'s module can be linked and run now. A module in the
+    /// map gets a loading round here; the fetches it asks for are left
+    /// for the tab (`ScriptHost::take_module_requests`).
+    fn import_state(&self, url: &Url, context: &mut Context) -> ImportState {
+        let failure = self.failed.borrow().get(url).cloned();
+        if let Some(failure) = failure {
+            return ImportState::Failed(failure.error());
+        }
+        let module = self.modules.borrow().get(url).cloned();
+        let Some(module) = module else {
+            return ImportState::Waiting;
+        };
+        if self.loaded.borrow().contains(url) {
+            return ImportState::Ready(module);
+        }
+        match self.load_graph(&module, context) {
+            GraphLoad::Ready => {
+                self.loaded.borrow_mut().insert(url.clone());
+                ImportState::Ready(module)
+            }
+            GraphLoad::Fetch(missing) => {
+                self.missing.borrow_mut().extend(missing);
+                ImportState::Waiting
+            }
+            GraphLoad::Failed(error) => ImportState::Failed(error),
+        }
+    }
+
+    /// One round of loading `module`'s graph from the map. Only the jobs
+    /// the load itself enqueues run here (the loader hook, once per
+    /// import), no script: so every question the loader gets during the
+    /// round is a static import. The jobs and the missing modules that
+    /// were already waiting are put back untouched.
+    fn load_graph(&self, module: &Module, context: &mut Context) -> GraphLoad {
+        let waiting_jobs = std::mem::take(&mut *self.executor.async_jobs.borrow_mut());
+        let waiting_missing = std::mem::take(&mut *self.missing.borrow_mut());
+        let outer = self.static_phase.replace(true);
+        let promise = module.load(context);
+        // A round that waits on a fetch rejects, and the state is read
+        // here: not an unhandled rejection.
+        let ignore = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined()))).build();
+        let _ = promise.catch(ignore, context);
+        self.rejections.forget(&boa_engine::JsObject::from(promise.clone()));
+        loop {
+            let jobs = std::mem::take(&mut *self.executor.async_jobs.borrow_mut());
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs {
+                if let Some(Err(err)) = poll_to_completion(job, context) {
+                    self.executor.report("(in async job) ", &err);
+                }
+            }
+        }
+        self.static_phase.set(outer);
+        let missing = std::mem::replace(&mut *self.missing.borrow_mut(), waiting_missing);
+        {
+            let mut jobs = self.executor.async_jobs.borrow_mut();
+            let later = std::mem::replace(&mut *jobs, waiting_jobs);
+            jobs.extend(later);
+        }
+        self.rejections.forget(&boa_engine::JsObject::from(promise.clone()));
+        match promise.state() {
+            PromiseState::Fulfilled(_) => GraphLoad::Ready,
+            PromiseState::Rejected(reason) => {
+                let mut seen = HashSet::new();
+                let missing: Vec<ModuleFetch> = missing.into_iter().filter(|m| seen.insert(m.url.clone())).collect();
+                if missing.is_empty() {
+                    GraphLoad::Failed(JsError::from_opaque(reason))
+                } else {
+                    GraphLoad::Fetch(missing)
+                }
+            }
+            // The loader answers at once, so a round settles in its jobs.
+            PromiseState::Pending => GraphLoad::Failed(JsNativeError::typ().with_message("module graph load did not settle").into()),
+        }
+    }
+
+    /// Settle the waiting `import()` calls whose module has been
+    /// answered since they were last tried: link and run a loaded graph
+    /// and resolve with its namespace, or reject with why it cannot
+    /// load. Returns whether any was settled (its reactions are queued).
+    fn advance_imports(&self, context: &mut Context) -> bool {
+        let waiting = std::mem::take(&mut *self.waiters.borrow_mut());
+        if waiting.is_empty() {
+            return false;
+        }
+        let generation = self.generation.get();
+        let mut progressed = false;
+        let mut keep = Vec::new();
+        for mut waiter in waiting {
+            if waiter.tried == Some(generation) {
+                keep.push(waiter);
+                continue;
+            }
+            match self.import_state(&waiter.url, context) {
+                ImportState::Waiting => {
+                    waiter.tried = Some(generation);
+                    keep.push(waiter);
+                }
+                ImportState::Failed(error) => {
+                    reject_import(&waiter.reject, error, context);
+                    progressed = true;
+                }
+                ImportState::Ready(module) => {
+                    self.finish_import(&module, &waiter, context);
+                    progressed = true;
+                }
+            }
+        }
+        let mut waiters = self.waiters.borrow_mut();
+        keep.append(&mut waiters);
+        *waiters = keep;
+        progressed
+    }
+
+    /// ECMAScript's ContinueDynamicImport from the link on, for a module
+    /// whose graph is loaded: link, evaluate, then resolve the promise
+    /// with the namespace or reject it with the error.
+    fn finish_import(&self, module: &Module, waiter: &ImportWaiter, context: &mut Context) {
+        if let Err(error) = module.link(context) {
+            reject_import(&waiter.reject, error, context);
+            return;
+        }
+        let promise = match module.evaluate(context) {
+            Ok(promise) => promise,
+            Err(error) => {
+                reject_import(&waiter.reject, error, context);
+                return;
+            }
+        };
+        // Already run (a call site that keeps its stand-in): settle now,
+        // with no further turn.
+        match promise.state() {
+            PromiseState::Fulfilled(_) => {
+                let namespace = module.namespace(context);
+                let _ = waiter.resolve.call(&JsValue::undefined(), &[namespace.into()], context);
+                return;
+            }
+            PromiseState::Rejected(reason) => {
+                self.rejections.forget(&boa_engine::JsObject::from(promise));
+                let _ = waiter.reject.call(&JsValue::undefined(), &[reason], context);
+                return;
+            }
+            PromiseState::Pending => {}
+        }
+        let fulfilled = FunctionObjectBuilder::new(
+            context.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |_, _, (module, resolve): &(Module, JsFunction), context| {
+                    let namespace = module.namespace(context);
+                    resolve.call(&JsValue::undefined(), &[namespace.into()], context)
+                },
+                (module.clone(), waiter.resolve.clone()),
+            ),
+        )
+        .build();
+        let rejected = FunctionObjectBuilder::new(
+            context.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |_, args, reject: &JsFunction, context| reject.call(&JsValue::undefined(), &[args.get_or_undefined(0).clone()], context),
+                waiter.reject.clone(),
+            ),
+        )
+        .build();
+        let _ = promise.then(Some(fulfilled), Some(rejected), context);
+        // The rejection is passed on to the `import()` promise.
+        self.rejections.forget(&boa_engine::JsObject::from(promise));
+    }
+}
+
+fn reject_import(reject: &JsFunction, error: JsError, context: &mut Context) {
+    let reason = error.into_opaque(context).unwrap_or_else(|_| JsValue::undefined());
+    let _ = reject.call(&JsValue::undefined(), &[reason], context);
+}
+
+/// The stand-in module for an `import()` that has to wait
+/// (`ModuleMap::dynamic_import`): its `then` export hands the promise's
+/// resolving functions to the map's waiters.
+fn stand_in_module(url: &Url, context: &mut Context) -> Module {
+    let then = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_, args, url: &JsString, context| {
+                let function = |v: &JsValue| v.as_object().and_then(|o| JsFunction::from_object(o.clone()));
+                let map = context.get_data::<Rc<ModuleMap>>().cloned();
+                if let (Some(map), Some(resolve), Some(reject), Ok(url)) = (
+                    map,
+                    function(args.get_or_undefined(0)),
+                    function(args.get_or_undefined(1)),
+                    Url::parse(&url.to_std_string_escaped()),
+                ) {
+                    let waiter = ImportWaiter {
+                        url,
+                        resolve,
+                        reject,
+                        tried: None,
+                    };
+                    map.settle_import(waiter, context);
+                }
+                Ok(JsValue::undefined())
+            },
+            JsString::from(url.as_str()),
+        ),
+    )
+    .name(js_string!("then"))
+    .length(2)
+    .build();
+    Module::synthetic(
+        &[js_string!("then")],
+        SyntheticModuleInitializer::from_copy_closure_with_captures(
+            |module, then: &JsFunction, _| module.set_export(&js_string!("then"), then.clone().into()),
+            then,
+        ),
+        None,
+        None,
+        context,
+    )
 }
 
 /// HTML's "resolve a module specifier" without import maps: an absolute
@@ -1096,6 +1485,7 @@ fn register_window(context: &mut Context) -> JsResult<()> {
     perf::register(context)?;
     cssns::register(context)?;
     crypto::register(context)?;
+    sort::register(context)?;
     blob::register(context)?;
     fetch::register(context)?;
     xhr::register(context)?;
@@ -1159,10 +1549,14 @@ impl ScriptHost {
     /// `navigator.userAgent` reports.
     pub fn new(base: Option<Url>, user_agent: &str) -> Result<Self, String> {
         let executor = Rc::new(WebExecutor::default());
+        let rejections = Rc::new(RejectionTracker::default());
         let modules = Rc::new(ModuleMap {
             base: base.clone(),
+            executor: executor.clone(),
+            rejections: rejections.clone(),
             ..ModuleMap::default()
         });
+        *executor.imports.borrow_mut() = Rc::downgrade(&modules);
         let host: SharedHost = Rc::new(RefCell::new(HostState {
             info: DocumentInfo {
                 url: base,
@@ -1177,7 +1571,6 @@ impl ScriptHost {
             cookies: None,
             navigation_rate: Rc::new(NavigationRateLimit::default()),
         }));
-        let rejections = Rc::new(RejectionTracker::default());
         let mut context = ContextBuilder::new()
             .host_hooks(rejections.clone())
             .job_executor(executor.clone())
@@ -1198,6 +1591,7 @@ impl ScriptHost {
         let frames: SharedFrames = Rc::new(RefCell::new(Frames::default()));
         let dom: SharedDom = Rc::new(RefCell::new(Dom::default()));
         context.insert_data(frames.clone());
+        context.insert_data(modules.clone());
         context.insert_data(host.clone());
         context.insert_data(dom.clone());
         register_window(&mut context).map_err(|e| e.to_string())?;
@@ -1691,6 +2085,7 @@ impl ScriptHost {
         if self.modules.modules.borrow().contains_key(&url) || self.modules.failed.borrow().contains_key(&url) {
             return;
         }
+        self.modules.generation.set(self.modules.generation.get() + 1);
         match result {
             Ok(text) => {
                 let src = Source::from_bytes(text.as_bytes()).with_path(Path::new(url.as_str()));
@@ -1699,21 +2094,43 @@ impl ScriptHost {
                         self.modules.modules.borrow_mut().insert(url, module);
                     }
                     Err(e) => {
-                        let why = format!("{e} (in {url})");
-                        self.modules.failed.borrow_mut().insert(url, why);
+                        // Every importer gets this one `SyntaxError`
+                        // (HTML's "error to rethrow"); its message names
+                        // the module.
+                        let text = e.to_string();
+                        let message = format!("{} (in {url})", text.strip_prefix("SyntaxError: ").unwrap_or(&text));
+                        let error = JsNativeError::syntax().with_message(message).into_opaque(&mut self.context);
+                        self.modules.failed.borrow_mut().insert(url, Failure::Parse(error.into()));
                     }
                 }
             }
             Err(why) => {
-                self.modules.failed.borrow_mut().insert(url, why);
+                self.modules.failed.borrow_mut().insert(url, Failure::Fetch(why));
             }
         }
+    }
+
+    /// The map was answered (`module_fetched`): settle the `import()`
+    /// calls that waited for it, as a task. The document must be lent;
+    /// modules run here. What they ask for next is in
+    /// `take_module_requests`.
+    pub fn poll_imports(&mut self) {
+        if self.modules.waiters.borrow().is_empty() {
+            return;
+        }
+        self.microtask_checkpoint();
+    }
+
+    /// Whether an `import()` is waiting for a module to be fetched.
+    pub fn has_waiting_imports(&self) -> bool {
+        !self.modules.waiters.borrow().is_empty()
     }
 
     /// Module URLs that imports asked for and the map does not have, since
     /// the last call: the tab fetches them and answers with
     /// `module_fetched`. `poll_module` takes its own; this catches the
-    /// rest, such as a dynamic `import()` from a running script.
+    /// rest: what a dynamic `import()` waits for (`poll_imports` after
+    /// the answer).
     pub fn take_module_requests(&mut self) -> Vec<ModuleFetch> {
         let mut seen = HashSet::new();
         std::mem::take(&mut *self.modules.missing.borrow_mut())
@@ -1729,27 +2146,20 @@ impl ScriptHost {
         if script.ready {
             return ModuleProgress::Ready;
         }
-        let promise = script.module.load(&mut self.context);
-        // A round that waits on modules not fetched yet rejects; the host
-        // reads the state itself and tries again: no unhandled rejection.
-        self.handled_by_host(&promise);
+        let round = self.modules.load_graph(&script.module, &mut self.context);
         self.microtask_checkpoint();
-        match promise.state() {
-            PromiseState::Fulfilled(_) => {
+        match round {
+            GraphLoad::Ready => {
                 script.ready = true;
+                // A module of the map (not an inline one, which shares
+                // the document's URL) is importable at once from now on.
+                if self.modules.modules.borrow().get(&script.url) == Some(&script.module) {
+                    self.modules.loaded.borrow_mut().insert(script.url.clone());
+                }
                 ModuleProgress::Ready
             }
-            PromiseState::Rejected(reason) => {
-                let missing = self.take_module_requests();
-                if missing.is_empty() {
-                    ModuleProgress::Failed(JsError::from_opaque(reason).to_string())
-                } else {
-                    ModuleProgress::Fetch(missing)
-                }
-            }
-            // The loader answers at once, so a load settles within the
-            // checkpoint.
-            PromiseState::Pending => ModuleProgress::Failed("module graph load did not settle".to_owned()),
+            GraphLoad::Fetch(missing) => ModuleProgress::Fetch(missing),
+            GraphLoad::Failed(error) => ModuleProgress::Failed(error.to_string()),
         }
     }
 
@@ -2780,6 +3190,207 @@ mod tests {
         let l = lines(&mut h);
         assert_eq!(l.len(), 1, "{l:?}");
         assert!(l[0].contains("RangeError: boom"), "{l:?}");
+    }
+
+    #[test]
+    fn sorting_follows_the_steps_and_survives_any_comparator() {
+        let mut h = host();
+        let mut e = |s: &str| h.eval_to_string(s).unwrap_or_else(|e| format!("threw {e}"));
+        // Comparators that are not an order, and strings that change:
+        // some permutation comes back, and nothing is lost.
+        e("function fill(a) { for (var i = 0; i < 2000; i++) a[i] = (i * 7919) % 1000; return a; }\
+           function sum(a) { var s = 0; for (var i = 0; i < a.length; i++) s += Number(a[i]); return s; }\
+           var want = sum(fill([])); var n = 0; var odd = () => (n++ % 3) - 1;");
+        assert_eq!(e("var a = fill([]); a.sort(odd) === a && sum(a) === want"), "true");
+        assert_eq!(e("sum(fill([]).toSorted(odd)) === want"), "true");
+        assert_eq!(e("var t = fill(new Float64Array(2000)); t.sort(odd) === t && sum(t) === want"), "true");
+        assert_eq!(e("sum(fill(new Float64Array(2000)).toSorted(odd)) === want"), "true");
+        assert_eq!(e("sum(fill([]).sort((x, y) => x > y)) === want && sum(fill([]).sort(() => Math.random() - 0.5)) === want"), "true");
+        assert_eq!(e("var k = 0; var o = []; for (var i = 0; i < 2000; i++) o.push({ toString() { return String((k++ * 7919) % 13); } }); o.sort().length"), "2000");
+
+        // The default order: strings by code unit, `undefined` then the
+        // holes last.
+        assert_eq!(e("var a = [10, 9, 1, 'b', undefined, 'a', , null, true]; a.sort(); [a.map(String).join(), a.length, 7 in a, 8 in a].join('|')"), "\"1,10,9,a,b,null,true,undefined,|9|true|false\"");
+        assert_eq!(e("['\\uFF61', '\\uD83D\\uDE00', '\\u00E9', '\\u0100', 'e', ''].sort().map(s => s.charCodeAt(0)).join()"), "\"NaN,101,233,256,55357,65377\"");
+        assert_eq!(e("[Symbol()].sort().length + '|' + (() => { try { [Symbol(), 1].sort(); return 'no'; } catch (x) { return x.name; } })()"), "\"1|TypeError\"");
+        // With a comparator: numbers, a stable order, NaN as zero.
+        assert_eq!(e("[5, 1, 10, 2].sort((x, y) => x - y).join() + '|' + [5, 1, 10, 2].sort((x, y) => y - x).join()"), "\"1,2,5,10|10,5,2,1\"");
+        assert_eq!(e("var s = []; for (var i = 0; i < 500; i++) s.push({ k: i % 5, i }); s.sort((x, y) => x.k - y.k); s.every((v, j) => j === 0 || s[j - 1].k < v.k || (s[j - 1].k === v.k && s[j - 1].i < v.i))"), "true");
+        assert_eq!(e("[3, 1, 2].sort(() => NaN).join() + '|' + [3, 1, 2].sort(() => ({ valueOf() { return -1; } })).join()"), "\"3,1,2|3,1,2\"");
+        assert_eq!(e("var calls = []; [undefined, 2, undefined, 1].sort((x, y) => { calls.push(x, y); return x - y; }).join() + '|' + calls.includes(undefined)"), "\"1,2,,|false\"");
+        // A throw stops the sort and leaves the array as it was.
+        assert_eq!(e("var a = [3, 2, 1]; var got; try { a.sort(() => { throw new RangeError('stop'); }); } catch (x) { got = x.name; } got + '|' + a.join()"), "\"RangeError|3,2,1\"");
+        assert_eq!(e("[null, 1, {}, 'f'].map(c => { try { [].sort(c); return 'ok'; } catch (x) { return x.name; } }).join() + '|' + [2, 1].sort(undefined).join()"), "\"TypeError,TypeError,TypeError,TypeError|1,2\"");
+        // Generic, and the methods look like the built-ins they replace.
+        assert_eq!(e("var like = { 0: 'b', 1: 'a', 3: 'c', length: 4 }; Array.prototype.sort.call(like) === like && JSON.stringify(like)"), "\"{\\\"0\\\":\\\"a\\\",\\\"1\\\":\\\"b\\\",\\\"2\\\":\\\"c\\\",\\\"length\\\":4}\"");
+        assert_eq!(
+            e("[Array.prototype.sort, Array.prototype.toSorted, Int8Array.prototype.sort, Int8Array.prototype.toSorted].map(f => f.name + f.length + ('prototype' in f)).join() + '|' + Object.keys(Array.prototype).length + '|' + (Int8Array.prototype.sort === Float64Array.prototype.sort)"),
+            "\"sort1false,toSorted1false,sort1false,toSorted1false|0|true\""
+        );
+
+        // toSorted: a new array, the holes read as undefined.
+        assert_eq!(e("var a = [3, , 1]; var r = a.toSorted(); [r !== a, r.join(), 2 in r, a.join(), 1 in a, Array.isArray(Array.prototype.toSorted.call({ length: 1, 0: 'x' }))].join('|')"), "\"true|1,3,|true|3,,1|false|true\"");
+        assert_eq!(e("try { Array.prototype.toSorted.call({ length: 2 ** 32 }); 'no' } catch (x) { x.name }"), "\"RangeError\"");
+
+        // Typed arrays: numbers in order, -0 before +0, NaN last.
+        assert_eq!(e("var f = new Float64Array([3, NaN, 0, -0, -1, Infinity]); f.sort(); Array.from(f).join() + '|' + Object.is(f[1], -0) + Object.is(f[2], 0)"), "\"-1,0,0,3,Infinity,NaN|truetrue\"");
+        assert_eq!(e("Array.from(new BigInt64Array([3n, -5n, 0n]).sort()).join() + '|' + Array.from(new Uint8Array([3, 200, 7]).sort((x, y) => y - x)).join()"), "\"-5,0,3|200,7,3\"");
+        assert_eq!(
+            e("var u = new Uint16Array([3, 1, 2]); u.constructor = Array; var r = u.toSorted(); [r !== u, r instanceof Uint16Array, Array.from(r).join(), Array.from(u).join(), new Float32Array([2, 1]).toSorted((x, y) => x - y) instanceof Float32Array].join('|')"),
+            "\"true|true|1,2,3|3,1,2|true\""
+        );
+        assert_eq!(e("[[], {}, null].map(v => { try { Int8Array.prototype.sort.call(v); return 'no'; } catch (x) { return x.name; } }).join() + '|' + (() => { try { new Int8Array(1).toSorted(1); return 'no'; } catch (x) { return x.name; } })()"), "\"TypeError,TypeError,TypeError|TypeError\"");
+    }
+
+    #[test]
+    fn dynamic_imports_wait_for_their_modules() {
+        use browser_ipc_types::ReferrerPolicy as P;
+        let mut h = host();
+        let page = url("https://example.test/app/page");
+        let at = |s: &str| url(&format!("https://example.test/app/{s}"));
+        let wanted = |h: &mut ScriptHost| -> Vec<String> {
+            let mut v: Vec<String> = h.take_module_requests().into_iter().map(|m| m.url.path().trim_start_matches("/app/").to_owned()).collect();
+            v.sort();
+            v
+        };
+        let answer = |h: &mut ScriptHost, name: &str, source: Result<&str, &str>| {
+            h.module_fetched(at(name), source.map(str::to_owned).map_err(str::to_owned));
+            h.poll_imports();
+        };
+
+        // Pending while the module and then its import are fetched.
+        h.run_inline_script(
+            "var seen = []; function again() { return import('./x.js'); }\
+             var p1 = again(); var p2 = import('./x.js');\
+             p1.then(m => { seen.push(m); console.log('x', m.x, m.default); }, e => console.log('x failed', String(e)));\
+             p2.then(m => { seen.push(m); });",
+            &page,
+            P::Origin,
+        );
+        assert_eq!(lines(&mut h), Vec::<String>::new());
+        assert_eq!(wanted(&mut h), ["x.js"]);
+        assert!(h.has_waiting_imports());
+        answer(&mut h, "x.js", Ok("import { y } from './y.js'; console.log('x runs'); export const x = y + 1; export default 'dx';"));
+        assert_eq!(lines(&mut h), Vec::<String>::new());
+        assert_eq!(wanted(&mut h), ["y.js"]);
+        // A timer in between leaves it waiting.
+        h.run_script("setTimeout(() => console.log('timer'), 0)");
+        std::thread::sleep(Duration::from_millis(5));
+        h.run_timers(Instant::now());
+        assert_eq!(lines(&mut h), ["timer"]);
+        answer(&mut h, "y.js", Ok("console.log('y runs'); export const y = 41;"));
+        assert_eq!(lines(&mut h), ["y runs", "x runs", "x 42 dx"]);
+        assert!(!h.has_waiting_imports());
+        assert_eq!(wanted(&mut h), Vec::<String>::new());
+        // One module, one namespace, for those that waited and after.
+        h.run_script("again().then(m => seen.push(m)); import('https://example.test/app/x.js').then(m => seen.push(m));");
+        assert_eq!(h.eval_to_string("seen.length + '|' + seen.every(m => m === seen[0])").as_deref(), Ok("\"4|true\""));
+        // The module ran once.
+        assert_eq!(lines(&mut h), Vec::<String>::new());
+
+        // Once loaded, an import from a call site that waited before
+        // settles one microtask later than one from a site that did not
+        // (it keeps its stand-in; browsers settle both alike: the SKIP
+        // recorded in the roadmap).
+        h.run_inline_script(
+            "var order = []; var p = Promise.resolve(); for (var i = 0; i < 8; i++) { p = p.then(() => order.push('t')); }\
+             again().then(() => order.push('old')); import('./x.js').then(() => order.push('new'));",
+            &page,
+            P::Empty,
+        );
+        let order = h.eval_to_string("order.join('')").expect("order");
+        let (new, old) = (order.find("new").expect("new"), order.find("old").expect("old"));
+        assert_eq!(order[new + 3..old].len(), 1, "{order}");
+
+        // A fetch that failed: a TypeError, a new one each time.
+        h.run_inline_script(
+            "var errs = []; function gone() { return import('./gone.js'); }\
+             gone().catch(e => { errs.push(e); console.log(e.name, e.message); }); gone().catch(e => errs.push(e));",
+            &page,
+            P::Empty,
+        );
+        assert_eq!(wanted(&mut h), ["gone.js"]);
+        answer(&mut h, "gone.js", Err("Failed to load module script: HTTP 404"));
+        assert_eq!(lines(&mut h), ["TypeError Failed to load module script: HTTP 404"]);
+        h.run_script("gone().catch(e => errs.push(e));");
+        assert_eq!(h.eval_to_string("errs.length + '|' + errs.every(e => e instanceof TypeError) + '|' + (errs[0] === errs[2])").as_deref(), Ok("\"3|true|false\""));
+        assert_eq!(wanted(&mut h), Vec::<String>::new());
+
+        // A module that does not parse: its SyntaxError, the same one.
+        h.run_inline_script("var bad = []; var broken = () => import('./broken.js'); broken().catch(e => bad.push(e));", &page, P::Empty);
+        let _ = wanted(&mut h);
+        answer(&mut h, "broken.js", Ok("export {"));
+        h.run_script("broken().catch(e => bad.push(e));");
+        assert_eq!(h.eval_to_string("bad.length + '|' + (bad[0] instanceof SyntaxError) + '|' + (bad[0] === bad[1])").as_deref(), Ok("\"2|true|true\""));
+
+        // A module whose import fails or does not parse.
+        h.run_inline_script(
+            "import('./needs-gone.js').catch(e => console.log('1', e.name, e.message));\
+             import('./needs-broken.js').catch(e => console.log('2', e.name, e === bad[0]));",
+            &page,
+            P::Empty,
+        );
+        assert_eq!(wanted(&mut h), ["needs-broken.js", "needs-gone.js"]);
+        answer(&mut h, "needs-gone.js", Ok("import './gone.js'; console.log('never');"));
+        answer(&mut h, "needs-broken.js", Ok("import './broken.js'; console.log('never');"));
+        assert_eq!(lines(&mut h), ["1 TypeError Failed to load module script: HTTP 404", "2 SyntaxError true"]);
+
+        // A module that throws: the thrown value, each time; one that
+        // does not link: a SyntaxError.
+        h.run_inline_script(
+            "var thrown = []; var t = () => import('./throws.js'); t().catch(e => thrown.push(e));\
+             import('./nolink.js').catch(e => console.log('nolink', e.name));",
+            &page,
+            P::Empty,
+        );
+        let _ = wanted(&mut h);
+        answer(&mut h, "throws.js", Ok("console.log('throwing'); throw { boom: 1 };"));
+        answer(&mut h, "nolink.js", Ok("import { nothing } from './y.js';"));
+        h.run_script("t().catch(e => thrown.push(e));");
+        assert_eq!(lines(&mut h), ["throwing", "nolink SyntaxError"]);
+        assert_eq!(h.eval_to_string("thrown.length + '|' + (thrown[0] === thrown[1]) + '|' + thrown[0].boom").as_deref(), Ok("\"2|true|1\""));
+
+        // A namespace with a `then` export is a thenable, as for any
+        // import; a specifier that does not resolve rejects at once.
+        h.run_inline_script(
+            "import('./thenable.js').then(v => console.log('got', v));\
+             import('lodash').catch(e => console.log(e.name, e.message.slice(0, 43)));",
+            &page,
+            P::Empty,
+        );
+        assert_eq!(lines(&mut h), ["TypeError Failed to resolve module specifier \"lodash\""]);
+        answer(&mut h, "thenable.js", Ok("export function then(resolve) { resolve('from then'); }"));
+        assert_eq!(lines(&mut h), ["got from then"]);
+
+        // A rejection nobody handles is reported once; a handled one is
+        // not.
+        h.run_inline_script("import('./gone.js'); import('./late-gone.js');", &page, P::Empty);
+        let l = lines(&mut h);
+        assert!(l.len() == 1 && l[0].contains("Uncaught (in promise)") && l[0].contains("HTTP 404"), "{l:?}");
+        answer(&mut h, "late-gone.js", Err("Failed to load module script: HTTP 500"));
+        let l = lines(&mut h);
+        assert!(l.len() == 1 && l[0].contains("Uncaught (in promise)") && l[0].contains("HTTP 500"), "{l:?}");
+
+        // A module script waits at its top level for its own import,
+        // with the module's URL as the import's base and referrer.
+        let main = url("https://cdn.test/lib/main.js");
+        let _ = wanted(&mut h);
+        let mut root = h.parse_module("const m = await import('./part.js'); console.log('main has', m.part);", &main, true, P::SameOrigin).expect("parses");
+        assert_eq!(h.poll_module(&mut root), ModuleProgress::Ready);
+        h.run_module(root);
+        let part = url("https://cdn.test/lib/part.js");
+        assert_eq!(h.take_module_requests(), vec![ModuleFetch { url: part.clone(), referrer: Some(main), policy: P::SameOrigin }]);
+        h.module_fetched(part, Ok("export const part = 7;".to_owned()));
+        h.poll_imports();
+        assert_eq!(lines(&mut h), ["main has 7"]);
+
+        // A module in the map whose graph is there too is imported
+        // without waiting, though nothing loaded its graph before.
+        h.module_fetched(at("dep.js"), Ok("export const dep = 1;".to_owned()));
+        h.module_fetched(at("top.js"), Ok("import { dep } from './dep.js'; export const top = dep + 1;".to_owned()));
+        h.run_inline_script("import('./top.js').then(m => console.log('top', m.top));", &page, P::Empty);
+        assert_eq!(lines(&mut h), ["top 2"]);
+        assert!(!h.has_waiting_imports());
     }
 
     #[test]
