@@ -3118,6 +3118,37 @@ impl TabState {
     /// inside the call; the tab takes the state. The ring stays shown if
     /// it was (focus came by keyboard), and `scroll` brings the element
     /// into view.
+    /// A script set the selection of a text control (`setSelectionRange`,
+    /// `select()`, `setRangeText`, a new `value`): the focused control
+    /// shows it.
+    fn adopt_text_selection(&mut self, selection: browser_script::TextSelection) {
+        if self.text_focus() != Some(selection.node) {
+            return;
+        }
+        let value = self.control_value(selection.node);
+        let clamp = |at: usize| {
+            let mut at = at.min(value.len());
+            while !value.is_char_boundary(at) {
+                at -= 1;
+            }
+            at
+        };
+        let (start, end) = (clamp(selection.start), clamp(selection.end));
+        if start == end {
+            self.caret = end;
+            self.sel_anchor = None;
+        } else if selection.backward {
+            self.caret = start;
+            self.sel_anchor = Some(end);
+        } else {
+            self.caret = end;
+            self.sel_anchor = Some(start);
+        }
+        self.last_select = None;
+        self.needs_paint = true;
+        self.update_caret();
+    }
+
     fn adopt_script_focus(&mut self, target: Option<NodeId>, scroll: bool) {
         let target = target.filter(|&t| self.live(t));
         let old = self.focus;
@@ -3143,8 +3174,16 @@ impl TabState {
         changed.dedup();
         self.restyle_for(changed, StateKind::Focus);
         if target != old {
-            // A text control starts with the caret at its end.
+            // A text control starts with the caret at its end, or with
+            // the selection a script left in it.
             self.caret = target.map(|t| self.control_value(t).len()).unwrap_or(0);
+            let stored = self.text_focus().and_then(|t| {
+                let text = self.control_value(t);
+                self.script.as_ref().and_then(|host| host.stored_text_selection(t, &text))
+            });
+            if let Some(selection) = stored {
+                self.adopt_text_selection(selection);
+            }
         }
         self.update_caret();
         if scroll && target.is_some() {
@@ -4196,8 +4235,10 @@ impl TabState {
         // control since it got focus (`change` is due when it loses it).
         let focus = self.focus;
         let edited = focus.is_some_and(|f| self.focus_value.as_ref().is_some_and(|v| *v != self.control_value(f)));
+        let selection = self.text_focus().map(|f| (f, self.sel_anchor.unwrap_or(self.caret), self.caret));
         let Some(host) = &mut self.script else { return };
         host.set_focus_state(focus, edited, true);
+        host.set_text_selection(selection);
         let parsing = self.parser.is_some();
         let states = self.states.clone();
         let doc = match (&mut self.parser, &mut self.doc) {
@@ -4856,6 +4897,7 @@ impl TabState {
         let net_ops = host.take_net_ops();
         let lines = host.take_console();
         let focus_change = host.take_focus_change();
+        let text_selection = host.take_text_selection();
         if host.has_frame_callbacks() && self.frame_due.is_none() {
             self.frame_due = Some(std::time::Instant::now() + Self::FRAME);
         }
@@ -4874,6 +4916,9 @@ impl TabState {
         }
         if let Some(change) = focus_change {
             self.adopt_script_focus(change.target, change.scroll);
+        }
+        if let Some(selection) = text_selection {
+            self.adopt_text_selection(selection);
         }
         self.apply_host_requests(host_requests);
         // An inline module a script inserted starts loading its graph.

@@ -224,6 +224,20 @@ fn update(new: Option<NodeId>, scroll: bool, context: &mut Context) -> JsResult<
     Ok(())
 }
 
+/// Focus `id` as `focus()` would, scrolling it into view: what reporting
+/// a form's first invalid control does.
+pub(crate) fn focus_node(id: NodeId, context: &mut Context) -> JsResult<()> {
+    let able = {
+        let shared = dom(context)?;
+        let dom = shared.borrow();
+        live(&dom.doc, id) && focusable_kind(&dom.doc, id)
+    };
+    if !able || !rendered(id, context)? {
+        return Ok(());
+    }
+    update(Some(id), true, context)
+}
+
 /// `focus(options)`.
 fn focus(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let id = this_element(this, context)?;

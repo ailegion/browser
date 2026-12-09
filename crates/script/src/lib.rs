@@ -49,6 +49,7 @@ mod fonts;
 mod forms;
 mod history;
 mod media;
+mod members;
 mod messaging;
 mod mime;
 mod observers;
@@ -64,6 +65,7 @@ mod xhr;
 
 pub use events::{EventTargetRef, MOUSE_POINTER_ID, UiClass, UiEventInit, forwarded_to_window};
 pub use focus::FocusChange;
+pub use members::TextSelection;
 pub use fetch::{
     CredentialsMode, NetFailure, NetOp, NetRequest, NetResponseHead, RedirectMode, RequestCache, RequestMode, ResponseKind,
     ScriptReferrer, SyncNet, is_cors_safelisted_request_header,
@@ -1506,6 +1508,7 @@ fn register_window(context: &mut Context) -> JsResult<()> {
     messaging::register(context)?;
     window::register(context)?;
     focus::register(context)?;
+    members::register(context)?;
     observers::register(context)?;
     Ok(())
 }
@@ -2460,6 +2463,25 @@ impl ScriptHost {
     /// state.
     pub fn take_focus_change(&mut self) -> Option<FocusChange> {
         focus::take_change(&self.context)
+    }
+
+    /// Tell the bindings the focused text control's selection before a
+    /// task: the control, the anchor and the caret, as byte offsets into
+    /// its text.
+    pub fn set_text_selection(&mut self, selection: Option<(NodeId, usize, usize)>) {
+        members::set_tab_selection(&self.context, selection);
+    }
+
+    /// The selection a script set in a text control since the last call
+    /// (`setSelectionRange`, `select()`, a new `value`, ...).
+    pub fn take_text_selection(&mut self) -> Option<TextSelection> {
+        members::take_selection_change(&self.context)
+    }
+
+    /// The selection a script left in `node`, whose text is `text`: what
+    /// the control shows when it gets focus.
+    pub fn stored_text_selection(&self, node: NodeId, text: &str) -> Option<TextSelection> {
+        members::stored_selection(&self.context, node, text)
     }
 
     /// Whether a frame should be scheduled: something asked for one.
@@ -3419,6 +3441,102 @@ mod tests {
             }
         }
         h.eval_to_string("L.splice(0).join('|')").unwrap_or_else(|e| format!("threw {e}")).trim_matches('"').to_owned()
+    }
+
+    #[test]
+    fn element_interfaces_reflect_validate_select_and_edit() {
+        let mut h = host();
+        h.lend_document(
+            browser_dom::parse_html(
+                b"<!DOCTYPE html><body><form id=f action=/go><input id=i name=n required maxlength=5 value=hello><input id=num type=number min=2 max=10 step=3 value=4>\
+                  <input id=dt type=date value=2024-02-29><input id=em type=email value=bad><input id=pat pattern='[a-c]+' value=abd>\
+                  <input id=r1 type=radio name=g required><input id=r2 type=radio name=g>\
+                  <select id=s required><option value=''>pick<option value=a>A<option value=b selected>B</select><textarea id=ta rows=0 cols=x>text</textarea>\
+                  <button id=b>go</button><label id=l for=i>L</label><label id=l2><input id=h type=hidden><input id=inner></label></form>\
+                  <table id=t><tr id=r><td>1<th>2</table><a id=a rel='noopener x' href=/p>a</a><link id=k rel=stylesheet href=s.css as=Style>\
+                  <iframe id=fr sandbox='allow-scripts' src=/frame></iframe><dialog id=dg></dialog><meter id=me min=0 max=10 value=20></meter>\
+                  <progress id=pr value=3 max=4></progress><details id=de open></details><ol id=ol reversed><li><li></ol></body>",
+            ),
+            false,
+            Default::default(),
+        );
+        let mut s = |src: &str| message_step(&mut h, src);
+        s("var L = []; function t(f) { try { f(); return 'ok' } catch (e) { return e.name } } var $ = id => document.getElementById(id);");
+        // The reflecting members, each by its kind.
+        assert_eq!(
+            s("L.push($('i').type, $('i').name, $('i').required, $('i').maxLength, $('i').minLength, $('i').defaultValue, $('i').size, $('num').type, $('f').action, $('f').method, \
+                   $('f').enctype, $('f').noValidate, $('ta').rows, $('ta').cols, $('ta').type, $('s').type, $('b').type, $('b').formAction, $('k').as, $('k').href, $('fr').src, \
+                   String($('k').crossOrigin), $('de').open, $('ol').start, $('l').htmlFor)"),
+            "text|n|true|5|-1|hello|20|number|https://example.test/go|get|application/x-www-form-urlencoded|false|2|20|textarea|select-one|submit|https://example.test/app/|style|\
+             https://example.test/app/s.css|https://example.test/frame|null|true|2|i"
+        );
+        assert_eq!(
+            s("$('i').maxLength = 3; $('ta').rows = 0; $('i').type = 'EMAIL'; \
+               L.push($('i').getAttribute('maxlength'), $('ta').getAttribute('rows'), $('i').type, $('i').getAttribute('type'), t(() => { $('i').maxLength = -1 }), t(() => { $('i').size = 0 }), \
+                   ($('b').disabled = true, $('b').hasAttribute('disabled')), t(() => Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'required').get.call($('ta'))), \
+                   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'required').get.name); $('b').disabled = false; $('i').type = 'text'"),
+            "3|2|email|EMAIL|IndexSizeError|IndexSizeError|true|TypeError|get required"
+        );
+        // The token lists over other attributes than `class`.
+        assert_eq!(
+            s("var rl = $('a').relList; L.push(rl.length, rl.supports('noopener'), rl.supports('x'), rl === $('a').relList, $('fr').sandbox.value, t(() => $('fr').sandbox.supports('allow-forms')), \
+                   [...rl.values()].join(' '), t(() => document.body.classList.supports('a')), $('k').relList.supports('preload'), $('k').sizes.length); rl.add('opener'); L.push($('a').getAttribute('rel'))"),
+            "2|true|false|true|allow-scripts|ok|noopener x|TypeError|true|0|noopener x opener"
+        );
+        // Constraint validation.
+        assert_eq!(
+            s("var i = $('i'), v = i.validity; L.push(v instanceof ValidityState, v === i.validity, v.valid, v.tooLong, i.willValidate); \
+               i.value = ''; L.push(v.valueMissing, v.valid, i.validationMessage, i.checkValidity()); \
+               var num = $('num'); L.push(num.validity.stepMismatch, num.valueAsNumber, (num.stepUp(), num.value), (num.stepUp(5), num.value), (num.stepDown(), num.value), (num.valueAsNumber = 1, num.validity.rangeUnderflow)); \
+               L.push($('em').validity.typeMismatch, $('em').validationMessage, $('pat').validity.patternMismatch, ($('pat').value = 'abc', $('pat').validity.patternMismatch)); \
+               L.push($('r2').validity.valueMissing, ($('r2').checked = true, $('r1').validity.valueMissing), $('s').validity.valid, ($('s').selectedIndex = 0, $('s').validity.valueMissing)); \
+               var b = $('b'); b.setCustomValidity('no'); L.push(b.validity.customError, b.validationMessage, b.checkValidity(), (b.setCustomValidity(''), b.validity.valid), $('h').willValidate); \
+               var inv = []; $('f').addEventListener('invalid', e => inv.push(e.target.id), true); L.push($('f').checkValidity(), inv.join()); \
+               var sub = 0; $('f').addEventListener('submit', e => { sub++; e.preventDefault() }); $('f').requestSubmit(); L.push(sub, document.activeElement.id); \
+               $('f').noValidate = true; $('f').requestSubmit(); L.push(sub)"),
+            "true|true|true|false|true|true|false|Please fill out this field.|false|true|4|5|8|5|true|true|Please enter an email address.|true|false|true|false|true|true|\
+             true|no|false|true|false|false|i,num,em,s|0|i|1"
+        );
+        // Numbers and dates.
+        assert_eq!(
+            s("var dt = $('dt'); L.push(dt.valueAsNumber, dt.valueAsDate.toISOString(), (dt.valueAsDate = new Date(Date.UTC(2025, 0, 5)), dt.value), (dt.stepUp(), dt.value), \
+                   t(() => { $('i').valueAsNumber = 1 }), $('i').valueAsNumber); \
+               var w = document.createElement('input'); w.type = 'week'; w.value = '2024-W01'; L.push(w.valueAsNumber, (w.stepUp(52), w.value)); \
+               var m = document.createElement('input'); m.type = 'month'; m.value = '2024-03'; L.push(m.valueAsNumber); \
+               var tm = document.createElement('input'); tm.type = 'time'; tm.value = '12:30'; L.push(tm.valueAsNumber, (tm.valueAsNumber = 3723000, tm.value))"),
+            "1709164800000|2024-02-29T00:00:00.000Z|2025-01-05|2025-01-06|InvalidStateError|NaN|1704067200000|2025-W01|650|45000000|01:02:03"
+        );
+        // The text selection.
+        assert_eq!(
+            s("var ta = $('ta'); ta.onselect = () => L.push('select'); L.push(ta.selectionStart, ta.selectionEnd, ta.selectionDirection); \
+               ta.setSelectionRange(1, 3, 'backward'); L.push(ta.selectionStart, ta.selectionEnd, ta.selectionDirection); \
+               ta.setRangeText('XY'); L.push(ta.value, ta.selectionStart, ta.selectionEnd); ta.setRangeText('Q', 0, 1, 'end'); L.push(ta.value, ta.selectionStart, ta.selectionEnd); \
+               ta.value = 'abc'; L.push(ta.selectionStart, ta.selectionEnd, String($('num').selectionStart), t(() => $('num').setSelectionRange(0, 1)), ta.defaultValue, ta.textLength)"),
+            "0|0|none|1|3|backward|tXYt|1|3|QXYt|1|1|3|3|null|InvalidStateError|text|3|select|select|select"
+        );
+        let selection = h.take_text_selection().expect("the tab is told");
+        assert_eq!((selection.start, selection.end, selection.backward), (3, 3, false));
+        let mut s = |src: &str| message_step(&mut h, src);
+        // Tables.
+        assert_eq!(
+            s("var tb = $('t'); L.push(tb.rows.length, tb.tBodies.length, $('r').cells.length, $('r').rowIndex, $('r').sectionRowIndex, $('r').cells[1].cellIndex, tb.rows === tb.rows); \
+               var th = tb.createTHead(), nr = tb.insertRow(), c = nr.insertCell(0); tb.createCaption(); \
+               L.push(tb.firstChild.localName, tb.tHead === th, th === tb.createTHead(), tb.rows.length, nr.parentNode.localName, nr.rowIndex, c.localName, t(() => tb.insertRow(9)), \
+                   t(() => tb.deleteRow(-2)), $('r').cells[0].colSpan, ($('r').cells[0].colSpan = 5000, $('r').cells[0].getAttribute('colspan')), $('r').cells[0].colSpan, \
+                   (tb.deleteRow(0), tb.rows.length), tb.insertRow.toString().includes('native code'))"),
+            "1|1|2|0|0|1|true|caption|true|true|2|tbody|1|td|IndexSizeError|IndexSizeError|1|5000|1000|1|true"
+        );
+        // Select, option, label, dialog, meter, progress and the rest.
+        assert_eq!(
+            s("var se = $('s'); L.push(se.selectedOptions.length, se.item(1).value, String(se.namedItem('zz')), se.options[1].index, se.options[1].text, se.options[1].label, se.labels.length, \
+                   $('i').labels.length, $('i').labels[0] === $('l'), $('i').labels instanceof NodeList, String($('h').labels), $('l').control === $('i'), $('l').form === $('f'), $('l2').control.id); \
+               se.add(new Option('C', 'c')); L.push(se.options.length); se.length = 2; L.push(se.length, (se.remove(0), se.options[0].value)); \
+               var dg = $('dg'); dg.onclose = () => L.push('closed:' + dg.returnValue); dg.show(); L.push(dg.open, t(() => dg.showModal())); dg.close('r'); L.push(dg.open, dg.returnValue); \
+               L.push($('me').value, $('me').max, $('me').low, $('me').optimum, $('pr').position, $('pr').max, $('pr').labels.length, t(() => { $('me').value = NaN })); \
+               L.push(new Audio('/x.mp3').getAttribute('preload'), new Audio().localName, $('de').open, ($('de').open = false, $('de').hasAttribute('open')), \
+                   document.createElement('canvas').width, t(() => $('i').showPicker()))"),
+            "1|a|null|1|A|A|0|1|true|true|null|true|true|inner|4|2|a|true|InvalidStateError|false|r|10|10|0|5|0.75|4|0|TypeError|auto|audio|true|false|300|NotAllowedError|closed:r"
+        );
     }
 
     #[test]

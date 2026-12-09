@@ -71,6 +71,8 @@ pub(crate) struct Dom {
     /// One `classList` and one `dataset` object per element, as the
     /// specification requires (`el.classList === el.classList`).
     token_lists: HashMap<NodeId, JsObject>,
+    /// The token lists over other attributes (`relList`, `sandbox`, ...).
+    attr_token_lists: HashMap<(NodeId, &'static str), JsObject>,
     datasets: HashMap<NodeId, JsObject>,
     /// Event listeners and handlers (`events.rs`).
     pub(crate) events: crate::events::Events,
@@ -1178,7 +1180,8 @@ fn init_token_list(class: &mut ClassBuilder<'_>) -> JsResult<()> {
             name,
             NativeFunction::from_copy_closure_with_captures(token_get, prop),
         );
-        class.accessor(JsString::from(name), Some(get), None, ATTR);
+        let set = (name == "value").then(|| setter(class.context(), name, NativeFunction::from_fn_ptr(token_set_value)));
+        class.accessor(JsString::from(name), Some(get), set, ATTR);
     }
     for (name, length, method) in [
         ("item", 1, TokenMethod::Item),
@@ -1188,6 +1191,11 @@ fn init_token_list(class: &mut ClassBuilder<'_>) -> JsResult<()> {
         ("remove", 0, TokenMethod::Remove),
         ("toggle", 1, TokenMethod::Toggle),
         ("replace", 2, TokenMethod::Replace),
+        ("supports", 1, TokenMethod::Supports),
+        ("values", 0, TokenMethod::Values),
+        ("keys", 0, TokenMethod::Keys),
+        ("entries", 0, TokenMethod::Entries),
+        ("forEach", 1, TokenMethod::ForEach),
     ] {
         class.method(
             JsString::from(name),
@@ -1195,6 +1203,11 @@ fn init_token_list(class: &mut ClassBuilder<'_>) -> JsResult<()> {
             NativeFunction::from_copy_closure_with_captures(token_call, method),
         );
     }
+    let values = boa_engine::object::FunctionObjectBuilder::new(class.context().realm(), NativeFunction::from_copy_closure_with_captures(token_call, TokenMethod::Values))
+        .name(js_string!("values"))
+        .length(0)
+        .build();
+    class.property(boa_engine::JsSymbol::iterator(), values, Attribute::WRITABLE | Attribute::CONFIGURABLE);
     Ok(())
 }
 
@@ -1300,7 +1313,7 @@ fn finish(out: Out, context: &mut Context) -> JsResult<JsValue> {
                 return Ok(o.clone().into());
             }
             let proto = prototype_of::<TokenListClass>(context)?;
-            let list = JsObject::from_proto_and_data(proto, TokenList { id });
+            let list = JsObject::from_proto_and_data(proto, TokenList { id, attr: "class", supported: None });
             shared.borrow_mut().token_lists.insert(id, list.clone());
             Ok(list.into())
         }
@@ -3080,6 +3093,9 @@ pub(crate) enum CollectionKind {
     /// The window's named objects with this name (`window[name]` when
     /// several elements have it).
     WindowNamed(String),
+    /// A collection an element interface has (`members.rs`): a table's
+    /// rows, a control's labels and the like.
+    Special(DomNode, crate::members::Special),
 }
 
 /// The target behind a collection proxy.
@@ -3156,6 +3172,7 @@ fn collection_members(dom: &Dom, kind: &CollectionKind) -> Vec<NodeId> {
             .filter(|&d| doc.element(d).is_some_and(|e| e.is_html() && e.attr("name") == Some(name.as_str())))
             .collect(),
         CollectionKind::WindowNamed(name) => window_named(doc, name),
+        CollectionKind::Special(n, which) => root(n).map(|id| crate::members::special_members(doc, id, *which)).unwrap_or_default(),
     }
 }
 
@@ -3325,7 +3342,9 @@ fn named_keys(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<
 /// `length` come from the document at the time of the read.
 pub(crate) fn collection_proxy(kind: CollectionKind, context: &mut Context) -> JsResult<JsValue> {
     let proto = match kind {
-        CollectionKind::ChildNodes(_) | CollectionKind::Static(_) | CollectionKind::ByName(_) => prototype_of::<NodeListClass>(context)?,
+        CollectionKind::ChildNodes(_) | CollectionKind::Static(_) | CollectionKind::ByName(_) | CollectionKind::Special(_, crate::members::Special::Labels) => {
+            prototype_of::<NodeListClass>(context)?
+        }
         _ => prototype_of::<HtmlCollectionClass>(context)?,
     };
     let target = JsObject::from_proto_and_data(
@@ -3700,11 +3719,29 @@ fn dataset_descriptor(_: &JsValue, args: &[JsValue], context: &mut Context) -> J
 
 // ----- DOMTokenList (classList) -----
 
-/// A live view of an element's `class` attribute as a token set.
+/// A live view of an element's attribute (`class`, `rel`, `sandbox`,
+/// ...) as a token set, with the tokens the attribute supports when it
+/// defines them.
 #[derive(Debug, Clone, Trace, Finalize, JsData)]
 struct TokenList {
     #[unsafe_ignore_trace]
     id: NodeId,
+    #[unsafe_ignore_trace]
+    attr: &'static str,
+    #[unsafe_ignore_trace]
+    supported: Option<&'static [&'static str]>,
+}
+
+/// The `DOMTokenList` over `attr` of `id` (`[SameObject]`).
+pub(crate) fn token_list_for(id: NodeId, attr: &'static str, supported: Option<&'static [&'static str]>, context: &mut Context) -> JsResult<JsValue> {
+    let shared = dom(context)?;
+    if let Some(o) = shared.borrow().attr_token_lists.get(&(id, attr)) {
+        return Ok(o.clone().into());
+    }
+    let proto = prototype_of::<TokenListClass>(context)?;
+    let list = JsObject::from_proto_and_data(proto, TokenList { id, attr, supported });
+    shared.borrow_mut().attr_token_lists.insert((id, attr), list.clone());
+    Ok(list.into())
 }
 
 #[derive(Clone, Trace, Finalize)]
@@ -3722,6 +3759,28 @@ enum TokenMethod {
     Remove,
     Toggle,
     Replace,
+    Supports,
+    Values,
+    Keys,
+    Entries,
+    ForEach,
+}
+
+fn token_attr(doc: &Document, id: NodeId, attr: &str) -> Option<String> {
+    doc.contains(id).then(|| doc.get(id).as_element().and_then(|e| e.attr_ns("", attr).map(str::to_owned))).flatten()
+}
+
+/// `value = `: the attribute as given.
+fn token_set_value(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let list = this_token_list(this)?;
+    let value = args.get_or_undefined(0).to_string(context)?.to_std_string_escaped();
+    crate::custom::with_reactions(context, |context| {
+        let shared = dom(context)?;
+        write_attribute(&mut shared.borrow_mut(), list.id, "", None, list.attr, Some(&value));
+        flush_images(context);
+        crate::observers::drain(context);
+        Ok(JsValue::undefined())
+    })
 }
 
 fn this_token_list(this: &JsValue) -> JsResult<TokenList> {
@@ -3730,13 +3789,11 @@ fn this_token_list(this: &JsValue) -> JsResult<TokenList> {
         .ok_or_else(illegal_invocation)
 }
 
-/// The class tokens in order, without duplicates (an ordered set).
-fn tokens(doc: &Document, id: NodeId) -> Vec<String> {
+/// The attribute's tokens in order, without duplicates (an ordered set).
+fn tokens(doc: &Document, id: NodeId, attr: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    if doc.contains(id)
-        && let Some(e) = doc.get(id).as_element()
-    {
-        for c in e.classes() {
+    if let Some(value) = token_attr(doc, id, attr) {
+        for c in value.split_ascii_whitespace() {
             if !out.iter().any(|t| t == c) {
                 out.push(c.to_owned());
             }
@@ -3750,14 +3807,8 @@ fn token_get(this: &JsValue, _: &[JsValue], prop: &TokenProp, context: &mut Cont
     let shared = dom(context)?;
     let dom = shared.borrow();
     Ok(match prop {
-        TokenProp::Length => (tokens(&dom.doc, list.id).len() as i32).into(),
-        TokenProp::Value => js_str(
-            dom.doc
-                .contains(list.id)
-                .then(|| dom.doc.get(list.id).as_element().and_then(|e| e.attr("class")))
-                .flatten()
-                .unwrap_or(""),
-        ),
+        TokenProp::Length => (tokens(&dom.doc, list.id, list.attr).len() as i32).into(),
+        TokenProp::Value => js_str(token_attr(&dom.doc, list.id, list.attr).as_deref().unwrap_or("")),
     })
 }
 
@@ -3775,6 +3826,51 @@ fn check_token(token: &str) -> Result<(), Fail> {
 fn token_call(this: &JsValue, args: &[JsValue], method: &TokenMethod, context: &mut Context) -> JsResult<JsValue> {
     use TokenMethod::*;
     let list = this_token_list(this)?;
+    match method {
+        // The iteration members work on the tokens as they are now.
+        Values | Keys | Entries | ForEach => {
+            let found = tokens(&dom(context)?.borrow().doc, list.id, list.attr);
+            if matches!(method, ForEach) {
+                let Some(callback) = args.get_or_undefined(0).as_object().filter(JsObject::is_callable) else {
+                    return Err(JsNativeError::typ().with_message("Failed to execute 'forEach' on 'DOMTokenList': parameter 1 is not of type 'Function'.").into());
+                };
+                let this_arg = args.get_or_undefined(1).clone();
+                // Live: a callback that changes the list changes the walk.
+                let mut index = 0;
+                loop {
+                    let now = tokens(&dom(context)?.borrow().doc, list.id, list.attr);
+                    let Some(token) = now.get(index) else { break };
+                    callback.call(&this_arg, &[js_str(token), JsValue::from(index as i32), this.clone()], context)?;
+                    index += 1;
+                }
+                return Ok(JsValue::undefined());
+            }
+            let array = JsArray::from_iter(found.iter().map(|t| js_str(t)), context);
+            let name = match method {
+                Keys => js_string!("keys"),
+                Entries => js_string!("entries"),
+                _ => js_string!("values"),
+            };
+            let iterate = context.intrinsics().constructors().array().prototype().get(name, context)?;
+            return match iterate.as_object() {
+                Some(f) => f.call(&array.into(), &[], context),
+                None => Ok(JsValue::undefined()),
+            };
+        }
+        Supports => {
+            let Some(supported) = list.supported else {
+                return Err(JsNativeError::typ()
+                    .with_message(format!("Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens for '{}'.", list.attr))
+                    .into());
+            };
+            if args.is_empty() {
+                return Err(JsNativeError::typ().with_message("Failed to execute 'supports' on 'DOMTokenList': 1 argument required, but only 0 present.").into());
+            }
+            let token = args[0].to_string(context)?.to_std_string_escaped().to_ascii_lowercase();
+            return Ok(supported.contains(&token.as_str()).into());
+        }
+        _ => {}
+    }
     let index = match method {
         Item => Some(args.get_or_undefined(0).to_number(context)?),
         _ => None,
@@ -3784,7 +3880,7 @@ fn token_call(this: &JsValue, args: &[JsValue], method: &TokenMethod, context: &
         Contains | Toggle => 1,
         Replace => 2,
         Add | Remove => args.len(),
-        Item | ToString => 0,
+        _ => 0,
     };
     let mut strings = Vec::with_capacity(count);
     for i in 0..count {
@@ -3797,8 +3893,9 @@ fn token_call(this: &JsValue, args: &[JsValue], method: &TokenMethod, context: &
     let shared = dom(context)?;
     let result = {
         let mut dom = shared.borrow_mut();
-        token_mutate(&mut dom, list.id, method, index, &strings, force)
+        token_mutate(&mut dom, list.id, list.attr, method, index, &strings, force)
     };
+    flush_images(context);
     crate::observers::drain(context);
     crate::custom::settle(context);
     result.map_err(|fail| fail.into_error(context))
@@ -3807,22 +3904,15 @@ fn token_call(this: &JsValue, args: &[JsValue], method: &TokenMethod, context: &
 fn token_mutate(
     dom: &mut Dom,
     id: NodeId,
+    attr: &'static str,
     method: &TokenMethod,
     index: Option<f64>,
     strings: &[String],
     force: Option<bool>,
 ) -> Result<JsValue, Fail> {
     use TokenMethod::*;
-    if matches!(method, Add | Remove | Toggle | Replace) {
-        dom.generation += 1;
-    }
-    let mut tokens = tokens(&dom.doc, id);
-    let class_attr = |dom: &Dom| {
-        dom.doc
-            .contains(id)
-            .then(|| dom.doc.get(id).as_element().and_then(|e| e.attr("class").map(str::to_owned)))
-            .flatten()
-    };
+    let mut tokens = tokens(&dom.doc, id, attr);
+    let class_attr = |dom: &Dom| token_attr(&dom.doc, id, attr);
     let result = match method {
         Item => {
             let index = index.unwrap_or(f64::NAN);
@@ -3887,20 +3977,14 @@ fn token_mutate(
                 None => false.into(),
             }
         }
+        Supports | Values | Keys | Entries | ForEach => JsValue::undefined(),
     };
     if matches!(method, Add | Remove | Toggle | Replace) {
         // The update steps: an empty set with no attribute stays absent.
         let serialized = tokens.join(" ");
         let had_attr = class_attr(dom).is_some();
-        if (had_attr || !tokens.is_empty()) && class_attr(dom).as_deref() != Some(&serialized) {
-            let old = class_attr(dom);
-            if let Some(e) = dom.doc.get_mut(id).as_element_mut() {
-                e.set_attr("class", &serialized);
-            }
-            dom.record_attr(id, "class", None, old.clone());
-            if dom.doc.contains(id) && dom.doc.is_connected(id) {
-                dom.note_attr(id, "class", old.map(|s| s.to_string()));
-            }
+        if (had_attr || !tokens.is_empty()) && class_attr(dom).as_deref() != Some(&serialized) && dom.doc.contains(id) {
+            write_attribute(dom, id, "", None, attr, Some(&serialized));
         }
     }
     Ok(result)

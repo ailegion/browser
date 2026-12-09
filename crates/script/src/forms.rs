@@ -217,8 +217,12 @@ fn control_value_set(this: &JsValue, args: &[JsValue], context: &mut Context) ->
         r
     };
     match result {
-        Ok(_) => {
+        Ok(different) => {
             changed(context)?;
+            // A new value leaves the cursor at its end, nothing selected.
+            if different {
+                crate::members::value_set(id, context)?;
+            }
             Ok(JsValue::undefined())
         }
         Err(name) => Err(dom_exception(name, "the value of a file input can only be set to the empty string", context)),
@@ -523,8 +527,17 @@ pub(crate) fn submit_form(
         if !shared.borrow_mut().forms.firing.insert(form) {
             return Ok(());
         }
-        // Interactive validation of the constraints is the later
-        // "validation" part of this item: nothing blocks here yet.
+        // The constraints are validated interactively unless the form or
+        // the submitter says not to: `invalid` fires at each control that
+        // fails, the first is focused, and nothing is submitted.
+        let no_validate = shared.borrow().doc.form_no_validate(form, submitter);
+        if !no_validate {
+            let valid = crate::members::validate_form(form, context);
+            if !matches!(valid, Ok(true)) {
+                shared.borrow_mut().forms.firing.remove(&form);
+                return valid.map(|_| ());
+            }
+        }
         let submitter_value = wrap_opt(submitter, context);
         let proceed = match submitter_value {
             Ok(value) => {
@@ -565,8 +578,14 @@ pub(crate) fn submit_form(
 
 /// Close a `<dialog>` with a result (HTML §4.11.4 "close the dialog"):
 /// its `open` attribute goes, and `close` fires at it as a task.
-fn close_dialog(dialog: NodeId, _result: Option<String>, context: &mut Context) -> JsResult<()> {
+fn close_dialog(dialog: NodeId, result: Option<String>, context: &mut Context) -> JsResult<()> {
     {
+        if dom(context)?.borrow().doc.element(dialog).is_none_or(|e| e.attr("open").is_none()) {
+            return Ok(());
+        }
+        if let Some(result) = result {
+            crate::members::set_return_value(dialog, result, context);
+        }
         let shared = dom(context)?;
         let mut d = shared.borrow_mut();
         let Some(was) = d.doc.element(dialog).and_then(|e| e.attr("open")).map(str::to_owned) else { return Ok(()) };

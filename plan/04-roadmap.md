@@ -2200,6 +2200,105 @@ remaining lists as they stand.
         `disabled`, `required`, `placeholder`, the selection and
         validity members, ...), `form`'s, and the legacy constructors
         `Image`, `Audio`, `Option`.
+        First pass built 2026-12-09, NOT DONE (skips below).
+        `crates/script/src/members.rs` (new):
+        - One table `(interface, member, attribute, kind)` for every
+          HTML element interface's reflecting members, with HTML
+          §2.6.1's kinds: text, `[LegacyNullToEmptyString]`, boolean,
+          URL (and `action`/`formAction`'s document URL when missing,
+          `base.href`), limited to known values (missing and invalid
+          defaults), `crossOrigin`, long, unsigned long, limited to
+          positive numbers (with fallback; `input.size` throws on 0),
+          limited to non-negative (`maxLength`/`minLength`, -1,
+          `IndexSizeError`), clamped (`colSpan`, `rowSpan`, `span`),
+          token lists with their supported tokens (`relList`,
+          `sandbox`, `sizes`, `blocking`, `output.htmlFor`). A member a
+          prototype already has (19q, 19s, media.rs, forms.rs) is left
+          as it is.
+        - `DOMTokenList` over any attribute (`dom.rs`: `token_list_for`),
+          with `value`'s setter, `supports`, `entries`/`keys`/`values`/
+          `forEach` and the iterator; writes go through
+          `write_attribute` like `setAttribute`.
+        - Live collections (`CollectionKind::Special`): `table.rows`,
+          `tBodies`, section `rows`, `row.cells`, `map.areas`,
+          `selectedOptions`, `fieldset.elements`, `datalist.options`,
+          `labels` (a `NodeList`), each `[SameObject]`.
+        - Constraint validation (§4.10.20): `ValidityState` (live),
+          `willValidate`, `validationMessage` (Chrome's English
+          wording), `setCustomValidity`, `checkValidity`,
+          `reportValidity` (fires `invalid`, focuses the first control
+          whose event was not cancelled), the form's two, and the
+          interactive validation of `requestSubmit` and a user's
+          submission unless `novalidate`/`formnovalidate`. Decisions:
+          a barred element reports every flag false (Chrome);
+          `tooLong`/`tooShort` only after a user's edit
+          (`ControlState.user_edited` in `crates/dom/src/forms.rs`); a
+          pattern is compiled `^(?:p)$` with the `v` flag, `u` when the
+          engine refuses `v`; a pattern that does not compile
+          constrains nothing.
+        - `input`'s numbers and dates: `valueAsNumber`, `valueAsDate`,
+          `stepUp`, `stepDown`, the range and step checks, for number,
+          range, date, month, week, time, datetime-local.
+        - The text selection (§4.10.19): `select()`,
+          `selectionStart`/`End`/`Direction`, `setSelectionRange`,
+          `setRangeText`, `select` fired as a task; a script's new
+          `value` puts the cursor at the end. The tab tells the host
+          the focused control's selection before each task
+          (`ScriptHost::set_text_selection`), adopts a script's
+          (`take_text_selection`), and a control focused by a script
+          shows the selection a script left in it
+          (`stored_text_selection`).
+        - Written in script over the DOM's own operations and installed
+          behind native functions (so `toString()` is `[native code]`):
+          the table API (`caption`, `tHead`, `tFoot`, `create*`,
+          `delete*`, `insertRow`, `deleteRow`, `insertCell`,
+          `deleteCell`), `select`'s `item`, `namedItem`, `add`,
+          `remove(index)`, `length`'s setter, `meter` and `progress`'s
+          numbers, `output.value`/`defaultValue`, `title.text`,
+          `input.files`, `dialog`'s `show`, `showModal`, `close`,
+          `requestClose`.
+        - Also: `option.label/value/text/index`, `ol.start`,
+          `label.control/form`, `legend.form`, `rowIndex`,
+          `sectionRowIndex`, `cellIndex`, `textarea.defaultValue/
+          textLength`, `input.list`, `input.width/height`,
+          `popoverTargetElement`, `commandForElement`,
+          `dialog.returnValue` (set by a `method=dialog` submission),
+          `new Audio(src)` (`media.rs`), `template.shadowRoot*`.
+        SKIPPED (still):
+        - `link.sheet`, `style.sheet`, `style.disabled`: no
+          `CSSStyleSheet` object per element yet.
+        - `iframe.contentWindow`/`contentDocument`: the iframes item.
+        - `HTMLFormControlsCollection`, `HTMLOptionsCollection`,
+          `RadioNodeList` as interfaces (`fieldset.elements` is a plain
+          `HTMLCollection`).
+        - `showModal()`: opens the dialog but there is no top layer,
+          no inert page, no `::backdrop`, no `:modal`, no Escape; the
+          dialog focusing steps are not run by `show()` either.
+        - `reportValidity` and a blocked submission show no message
+          bubble; the control is only focused.
+        - `badInput` is always false.
+        - `showPicker()` always throws `NotAllowedError` (no user
+          activation tracking, no pickers); `input.files` is always
+          an empty `FileList`.
+        - `popoverTargetElement`/`commandForElement`: the explicitly
+          set element is not dropped by a later `setAttribute`; the
+          popover and command behaviours are not built.
+        - Selection: only the focused control's selection reaches the
+          tab; `selectionchange` is not fired; a user's own selection
+          fires no `select`.
+        - `details.name` (exclusive groups) and `link.disabled` only
+          reflect; they change nothing.
+        - `validationMessage` is in Chrome's wording only.
+        - The scripted members throw generic `TypeError` messages.
+        - No tab-side test of the selection sync; `img`, `a`, `script`
+          members from earlier items were not checked again.
+        Test: `element_interfaces_reflect_validate_select_and_edit`
+        (script). Six crates pass (dom 27, style 92, script 49, tab
+        119, layout 119, paint 25+2). Release timings: Wikipedia load
+        759-786 ms (was 760-764), restyle 43.7-45.2 ms (was
+        45.8-46.9); iana.org load 825-862 ms (was 828-855), restyle
+        3.08-3.50 ms (was 2.39-2.58: SLOWER, cause not found, no style
+        code touched). cloudflare.com: the same 10 errors.
       - [x] 19s. Scripts a script inserts run (Phase 5's DOM item (D),
         moved up and built 2026-11-18: until now only the parser's
         scripts ran, so no page loading its code through inserted

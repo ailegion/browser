@@ -188,6 +188,9 @@ pub struct ControlState {
     /// `selected` attribute.
     pub selected: Option<bool>,
     pub dirty_selected: bool,
+    /// The value was last changed by the user's edit, not by a script:
+    /// what "too long" and "too short" ask (HTML §4.10.20.3).
+    pub user_edited: bool,
 }
 
 /// An entry of an entry list (HTML §4.10.22.4): a name and a string or a
@@ -743,7 +746,24 @@ impl Document {
     /// The user typed: the text control's value is `text` (its dirty
     /// value flag set).
     pub fn set_value_by_user(&mut self, id: NodeId, text: &str) {
-        self.control_state_mut(id).raw = Some(text.to_owned());
+        let state = self.control_state_mut(id);
+        state.raw = Some(text.to_owned());
+        state.user_edited = true;
+        self.controls_changed.push(id);
+    }
+
+    /// Whether the control's value was last changed by the user's edit.
+    pub fn value_edited_by_user(&self, id: NodeId) -> bool {
+        self.control_state(id).is_some_and(|s| s.user_edited)
+    }
+
+    /// A text control's raw value set by a script API that is not the
+    /// `value` setter (`setRangeText`): the dirty value flag is set and
+    /// nothing is sanitized away but what the type never holds.
+    pub fn set_raw_value(&mut self, id: NodeId, text: &str) {
+        let state = self.control_state_mut(id);
+        state.raw = Some(text.to_owned());
+        state.user_edited = false;
         self.controls_changed.push(id);
     }
 
@@ -760,7 +780,9 @@ impl Document {
                     ValueMode::Value => {
                         let old = self.control_display_value(id);
                         let sanitized = self.sanitize(id, ty, value);
-                        self.control_state_mut(id).raw = Some(sanitized.clone());
+                        let state = self.control_state_mut(id);
+                        state.raw = Some(sanitized.clone());
+                        state.user_edited = false;
                         let changed = old != sanitized;
                         if changed {
                             self.controls_changed.push(id);
@@ -785,7 +807,9 @@ impl Document {
             }
             local_name!("textarea") => {
                 let old = self.textarea_api_value(id);
-                self.control_state_mut(id).raw = Some(value.to_owned());
+                let state = self.control_state_mut(id);
+                state.raw = Some(value.to_owned());
+                state.user_edited = false;
                 let changed = old != self.textarea_api_value(id);
                 if changed {
                     self.controls_changed.push(id);

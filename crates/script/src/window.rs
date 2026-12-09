@@ -331,7 +331,7 @@ fn illegal_constructor(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<
 
 /// An interface object that cannot be constructed, with its prototype
 /// (under `parent`'s when there is one), on `window`.
-fn interface(name: &str, parent: Option<(JsObject, JsObject)>, context: &mut Context) -> JsResult<JsObject> {
+pub(crate) fn interface(name: &str, parent: Option<(JsObject, JsObject)>, context: &mut Context) -> JsResult<JsObject> {
     let constructor: JsObject = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(illegal_constructor))
         .name(JsString::from(name))
         .length(0)

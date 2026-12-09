@@ -359,6 +359,30 @@ fn image_constructor(new_target: &JsValue, args: &[JsValue], context: &mut Conte
     wrap(id, context)
 }
 
+/// `new Audio(src)`: an `audio` element with `preload=auto`, and `src`
+/// when one is given.
+fn audio_constructor(new_target: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    if new_target.is_undefined() {
+        return Err(JsNativeError::typ().with_message("Failed to construct 'Audio': Please use the 'new' operator, this DOM object constructor cannot be called as a function.").into());
+    }
+    let src = match args.first().filter(|a| !a.is_undefined()) {
+        Some(s) => Some(s.to_string(context)?.to_std_string_escaped()),
+        None => None,
+    };
+    let shared = dom(context)?;
+    let id = {
+        let mut dom = shared.borrow_mut();
+        dom.generation += 1;
+        let id = dom.doc.create_html_element("audio");
+        write_attribute(&mut dom, id, "", None, "preload", Some("auto"));
+        if let Some(src) = &src {
+            write_attribute(&mut dom, id, "", None, "src", Some(src));
+        }
+        id
+    };
+    wrap(id, context)
+}
+
 /// `new Option(text, value, defaultSelected, selected)`.
 fn option_constructor(new_target: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     if new_target.is_undefined() {
@@ -472,6 +496,9 @@ pub(crate) fn register(context: &mut Context) -> JsResult<()> {
     }
     if let Some(option) = interface_prototype("HTMLOptionElement", context)? {
         define_factory("Option", 0, NativeFunction::from_fn_ptr(option_constructor), &option, context)?;
+    }
+    if let Some(audio) = interface_prototype("HTMLAudioElement", context)? {
+        define_factory("Audio", 0, NativeFunction::from_fn_ptr(audio_constructor), &audio, context)?;
     }
     Ok(())
 }
