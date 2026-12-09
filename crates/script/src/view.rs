@@ -13,7 +13,6 @@
 //! the document's scroll position belongs to it.
 
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use boa_engine::class::{Class, ClassBuilder};
@@ -28,20 +27,16 @@ use browser_layout::{
     Fragment, IDENTITY, ImageSizes, LayoutEngine, LayoutTree, Rect, Space, affine_bounds, affine_invert, affine_mul,
 };
 use browser_style::media::MediaQueryList;
-use browser_style::ua::ua_stylesheet;
 use browser_style::{
-    ElementStates, FeatureChange, InteractionDeps, Origin, Position, Rule, Sides, StyleMap, Stylesheet, Stylist, TreeChange,
-    Viewport, compute_styles_with, restyle_mutations, sync_pseudo_elements,
+    ElementStates, FeatureChange, InteractionDeps, Position, SheetList, Sides, StyleMap, Stylist, TreeChange, Viewport,
+    compute_styles_with, restyle_mutations, sync_pseudo_elements,
 };
 use html5ever::{local_name, ns};
 use url::Url;
 
-use crate::dom::{Dom, DomChange, DomNode, dom, illegal_invocation, wrap};
+use crate::dom::{Dom, DomChange, dom, illegal_invocation, wrap};
 use crate::events::{EventTargetRef, PlainTarget, UiClass, UiEventInit, dispatch, new_event};
 use crate::{getter, host_state, js_str, setter};
-
-/// Nested `@import` depth followed, as the tab's loader.
-const MAX_IMPORT_DEPTH: u8 = 6;
 
 /// What a run of DOM attribute changes means for styles: the features
 /// each element changed, for `restyle_mutations`, and whether an attribute
@@ -234,8 +229,10 @@ pub struct View {
     pub styles: StyleMap,
     pub layout: Option<LayoutTree>,
     pub deps: InteractionDeps,
-    /// External sheets already fetched and parsed, by URL.
-    pub loaded_sheets: HashMap<Url, Arc<Stylesheet>>,
+    /// The lent document's style sheets: kept in step with its elements
+    /// here whenever a script needs them (a `<style>` it just added has
+    /// its sheet at once), read and changed by the CSSOM.
+    pub sheets: SheetList,
     pub images: ImageSizeMap,
     /// The arena generation `styles` and `layout` are current for; none
     /// when the tab lent stale ones (a restyle or layout was pending).
@@ -244,8 +241,6 @@ pub struct View {
     /// nothing changed after it.
     pub recomputed: bool,
     pub scroll_changed: bool,
-    /// Inline `<style>` sheets parsed here, by text hash.
-    inline_cache: HashMap<u64, Arc<Stylesheet>>,
     /// Fragment boxes by node, in tree order, for the current layout.
     rect_index: Option<HashMap<NodeId, Vec<FragmentBox>>>,
 }
@@ -272,12 +267,6 @@ impl FragmentBox {
         let r = affine_bounds(&self.space.transform, &self.rect);
         if self.space.fixed { r.translate(scroll.0, scroll.1) } else { r }
     }
-}
-
-fn hash_text(text: &str) -> u64 {
-    let mut h = DefaultHasher::new();
-    text.hash(&mut h);
-    h.finish()
 }
 
 impl View {
@@ -392,74 +381,14 @@ impl View {
         browser_style::pseudo_element_style(doc, &stylist, &vp, states, &self.styles, id, which)
     }
 
-    /// The document's sheets in cascade order, as the tab's loader
-    /// arranges them: the UA sheet, then each `<style>` (parsed here,
-    /// cached by text) and `<link rel=stylesheet>` (from the loaded
-    /// sheets; one not fetched yet is left out until the tab has it),
-    /// each preceded by its `@import`s, all under the element's `media`.
+    /// The document's sheets in cascade order, as they are now: the
+    /// sheet list brought in step with the document's elements (a
+    /// `<style>` the script just added is parsed here; a `<link>` not
+    /// fetched yet is left out until the tab has it), then the UA sheet
+    /// and each sheet after its `@import`s, under its media.
     fn stylist_for(&mut self, doc: &Document) -> Stylist {
-        let mut stylist = Stylist::new();
-        stylist.add_sheet(ua_stylesheet());
-        for id in doc.descendants(doc.root()) {
-            let Some(e) = doc.element(id) else { continue };
-            if e.name.ns != ns!(html) {
-                continue;
-            }
-            let media = e.attr("media").map_or_else(MediaQueryList::all, MediaQueryList::parse_str);
-            let sheet = if e.name.local == local_name!("style") {
-                // Parsed with the base its text was set under; cached by
-                // that base and the text (the cache outlives documents).
-                let css = doc.text_content(id);
-                let base = doc.sheet_base(id).cloned();
-                let key = hash_text(&format!("{}\n{css}", base.as_ref().map_or("", Url::as_str)));
-                self.inline_cache
-                    .entry(key)
-                    .or_insert_with(|| Arc::new(Stylesheet::parse_with_base(&css, Origin::Author, base.as_ref())))
-                    .clone()
-            } else if e.name.local == local_name!("link") {
-                let rel = e.attr("rel").unwrap_or("");
-                let is_sheet = rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("stylesheet"));
-                let alternate = rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("alternate"));
-                let url = e.attr("href").and_then(|h| doc.link_url(id, h));
-                match (is_sheet && !alternate, url) {
-                    (true, Some(url)) => match self.loaded_sheets.get(&url) {
-                        Some(s) => s.clone(),
-                        None => continue,
-                    },
-                    _ => continue,
-                }
-            } else {
-                continue;
-            };
-            self.add_with_imports(&mut stylist, &sheet, &media, 0);
-        }
-        stylist
-    }
-
-    fn add_with_imports(&self, stylist: &mut Stylist, sheet: &Arc<Stylesheet>, media: &MediaQueryList, depth: u8) {
-        if depth < MAX_IMPORT_DEPTH {
-            for (href, import_media) in &sheet.imports {
-                let Ok(url) = Url::parse(href) else { continue };
-                let Some(imported) = self.loaded_sheets.get(&url) else { continue };
-                // An import under the sheet's media and its own.
-                let both = if *media == MediaQueryList::all() {
-                    import_media.clone()
-                } else {
-                    media.clone()
-                };
-                self.add_with_imports(stylist, imported, &both, depth + 1);
-            }
-        }
-        if *media == MediaQueryList::all() {
-            stylist.add_sheet(sheet.clone());
-        } else {
-            stylist.add_sheet(Arc::new(Stylesheet {
-                origin: Origin::Author,
-                rules: vec![Rule::Media(media.clone(), sheet.rules.clone())],
-                imports: Vec::new(),
-                referrer: sheet.referrer.clone(),
-            }));
-        }
+        self.sheets.sync(doc);
+        self.sheets.stylist()
     }
 
     /// The content size the page scrolls over.
@@ -1056,6 +985,7 @@ pub(crate) fn with_layout<T>(
     context: &mut Context,
     f: impl FnOnce(&mut View, &Document, bool) -> T,
 ) -> JsResult<Option<T>> {
+    crate::sheets::flush(context)?;
     let quirks = host_state(context)?.borrow().info.quirks;
     let shared = dom(context)?;
     let mut guard = shared.borrow_mut();
@@ -1080,6 +1010,7 @@ pub(crate) fn with_layout_states<T>(
     context: &mut Context,
     f: impl FnOnce(&mut View, &Document, &ElementStates) -> T,
 ) -> JsResult<Option<T>> {
+    crate::sheets::flush(context)?;
     let shared = dom(context)?;
     let mut guard = shared.borrow_mut();
     let Dom {
@@ -1493,7 +1424,7 @@ fn geometry(view: &mut View, doc: &Document, quirks: bool, id: NodeId, prop: &Ge
 fn geo_get(this: &JsValue, _: &[JsValue], prop: &GeoProp, context: &mut Context) -> JsResult<JsValue> {
     let node = this
         .as_object()
-        .and_then(|o| o.downcast_ref::<DomNode>().map(|d| d.clone()))
+        .and_then(|o| crate::dom::node_of(&o, context))
         .ok_or_else(illegal_invocation)?;
     let Some(id) = node.id else { return Err(illegal_invocation()) };
     let out = with_layout(context, |view, doc, quirks| {
@@ -1523,7 +1454,7 @@ fn geo_get(this: &JsValue, _: &[JsValue], prop: &GeoProp, context: &mut Context)
 fn geo_set(this: &JsValue, args: &[JsValue], prop: &GeoProp, context: &mut Context) -> JsResult<JsValue> {
     let node = this
         .as_object()
-        .and_then(|o| o.downcast_ref::<DomNode>().map(|d| d.clone()))
+        .and_then(|o| crate::dom::node_of(&o, context))
         .ok_or_else(illegal_invocation)?;
     let Some(id) = node.id else { return Err(illegal_invocation()) };
     let v = args.get_or_undefined(0).to_number(context)?;
@@ -1705,7 +1636,7 @@ fn scroll_args(args: &[JsValue], current: (f32, f32), by: bool, context: &mut Co
 fn geo_call(this: &JsValue, args: &[JsValue], method: &GeoMethod, context: &mut Context) -> JsResult<JsValue> {
     let node = this
         .as_object()
-        .and_then(|o| o.downcast_ref::<DomNode>().map(|d| d.clone()))
+        .and_then(|o| crate::dom::node_of(&o, context))
         .ok_or_else(illegal_invocation)?;
     let Some(id) = node.id else { return Err(illegal_invocation()) };
     // Arguments first: reading them runs script.

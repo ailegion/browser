@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 
 use boa_engine::class::{Class, ClassBuilder};
-use boa_engine::object::builtins::{JsArray, JsProxy};
+use boa_engine::object::builtins::JsArray;
 use boa_engine::property::Attribute;
 use boa_engine::{Context, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction, js_string};
 use boa_gc::{Finalize, Trace};
@@ -128,7 +128,6 @@ pub(crate) fn register<Base: Class>(context: &mut Context) -> JsResult<()> {
     crate::events::inherit::<SubmitEventClass, crate::events::EventData>(context);
     crate::events::inherit::<FormDataEventClass, crate::events::EventData>(context);
     context.register_global_class::<FormData>()?;
-    install_form_named_properties(context)?;
     Ok(())
 }
 
@@ -431,73 +430,6 @@ pub(crate) fn document_forms(_: &JsValue, _: &[JsValue], context: &mut Context) 
         dom(context)?.borrow_mut().forms.document_forms = Some(o.clone());
     }
     Ok(value)
-}
-
-/// The form's named and indexed properties (HTML §4.10.3): a proxy
-/// between `HTMLFormElement.prototype` and `HTMLElement.prototype` that
-/// answers an index with the form's `elements` entry and a name with the
-/// listed element (or elements) of that `id` or `name`.
-fn install_form_named_properties(context: &mut Context) -> JsResult<()> {
-    let proto = prototype_of::<FormClass>(context)?;
-    let target = JsObject::with_null_proto();
-    target.set_prototype(proto.prototype());
-    let proxy = JsProxy::builder(target)
-        .get(form_named_get)
-        .has(form_named_has)
-        .build(context)?;
-    proto.set_prototype(Some(proxy.into()));
-    Ok(())
-}
-
-/// What the form a trap's receiver is answers to the key.
-fn form_named_value(args: &[JsValue], receiver: &JsValue, context: &mut Context) -> JsResult<Option<JsValue>> {
-    let key = args.get_or_undefined(1);
-    if key.is_symbol() {
-        return Ok(None);
-    }
-    let Some(form) = node_id_of(receiver, context)? else { return Ok(None) };
-    let name = key.to_string(context)?.to_std_string_escaped();
-    let found: Vec<NodeId> = {
-        let shared = dom(context)?;
-        let d = shared.borrow();
-        if d.doc.element(form).is_none_or(|e| !e.is_html() || &*e.name.local != "form") {
-            return Ok(None);
-        }
-        let elements = d.doc.form_elements(form);
-        if name == "0" || (!name.starts_with('0') && !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit())) {
-            return Ok(match name.parse::<usize>().ok().and_then(|i| elements.get(i).copied()) {
-                Some(e) => {
-                    drop(d);
-                    Some(wrap(e, context)?)
-                }
-                None => None,
-            });
-        }
-        if name.is_empty() {
-            return Ok(None);
-        }
-        elements
-            .into_iter()
-            .filter(|&e| d.doc.element(e).is_some_and(|el| el.id() == Some(&name) || el.attr("name") == Some(&name)))
-            .collect()
-    };
-    Ok(match found.as_slice() {
-        [] => None,
-        [one] => Some(wrap(*one, context)?),
-        many => Some(crate::dom::static_node_list(many.to_vec(), context)?),
-    })
-}
-
-fn form_named_get(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let receiver = args.get_or_undefined(2).clone();
-    if let Some(v) = form_named_value(args, &receiver, context)? {
-        return Ok(v);
-    }
-    crate::dom::reflect_fns(context)?.get.call(&JsValue::undefined(), args, context)
-}
-
-fn form_named_has(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    crate::dom::reflect_fns(context)?.has.call(&JsValue::undefined(), &args[..args.len().min(2)], context)
 }
 
 // ----- the submission algorithm (HTML §4.10.22.3) -----

@@ -23,7 +23,7 @@ use boa_engine::{
 use boa_gc::{Finalize, Trace};
 use browser_dom::NodeId;
 
-use crate::dom::{Dom, DomNode, dom, dom_exception, document_object, illegal_invocation, wrap};
+use crate::dom::{Dom, dom, dom_exception, document_object, illegal_invocation, wrap};
 use crate::{getter, js_str, setter};
 
 /// What an event is dispatched to.
@@ -779,7 +779,7 @@ pub const MOUSE_POINTER_ID: i32 = 1;
 fn capture_call(this: &JsValue, args: &[JsValue], method: &CaptureMethod, context: &mut Context) -> JsResult<JsValue> {
     let node = this
         .as_object()
-        .and_then(|o| o.downcast_ref::<DomNode>().map(|d| d.clone()))
+        .and_then(|o| crate::dom::node_of(&o, context))
         .ok_or_else(illegal_invocation)?;
     // The document is a Node but not an Element.
     let Some(id) = node.id else { return Err(illegal_invocation()) };
@@ -1396,7 +1396,7 @@ fn this_target(this: &JsValue, context: &mut Context) -> JsResult<EventTargetRef
     if o == context.global_object() {
         return Ok(EventTargetRef::Window);
     }
-    if let Some(node) = o.downcast_ref::<DomNode>() {
+    if let Some(node) = crate::dom::node_of(&o, context) {
         return Ok(match node.id {
             None => EventTargetRef::Document,
             Some(id) => EventTargetRef::Node(id),

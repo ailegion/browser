@@ -10,9 +10,20 @@ use cssparser::{Parser, Token, match_ignore_ascii_case};
 use crate::ParseErr;
 use crate::computed::Viewport;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct MediaQueryList {
     queries: Vec<MediaQuery>,
+    /// Each query as the CSSOM serializes it (`not all` for one that did
+    /// not parse); empty for the list that was not written (no `media`
+    /// attribute, an empty prelude), which matches everything.
+    texts: Vec<String>,
+}
+
+/// Two lists are equal when they match the same way.
+impl PartialEq for MediaQueryList {
+    fn eq(&self, other: &Self) -> bool {
+        self.queries == other.queries
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -118,7 +129,25 @@ impl MediaQueryList {
                 media_type: MediaType::All,
                 condition: None,
             }],
+            texts: Vec::new(),
         }
+    }
+
+    /// The queries as the CSSOM lists them (`MediaList`'s items).
+    pub fn texts(&self) -> &[String] {
+        &self.texts
+    }
+
+    /// The list's serialization (`mediaText`).
+    pub fn text(&self) -> String {
+        self.texts.join(", ")
+    }
+
+    /// CSSOM "parse a media query": the serialization of the one query
+    /// `text` holds; none when it holds no query or more than one.
+    pub fn parse_one(text: &str) -> Option<String> {
+        let mut list = Self::parse_str(text);
+        if list.texts.len() == 1 { list.texts.pop() } else { None }
     }
 
     /// Parse a media query list from a string (a `media=""` attribute).
@@ -135,27 +164,39 @@ impl MediaQueryList {
     /// query that never matches, which is what the spec requires.
     pub fn parse(input: &mut Parser<'_, '_>) -> Self {
         let mut queries = Vec::new();
+        let mut texts = Vec::new();
         loop {
-            let q = input
-                .parse_until_before(cssparser::Delimiter::Comma, |i| {
-                    let q = parse_query(i)?;
-                    i.expect_exhausted()?;
-                    Ok::<_, ParseErr<'_>>(q)
-                })
-                .unwrap_or(MediaQuery {
-                    negated: false,
-                    media_type: MediaType::Other,
-                    condition: None,
-                });
+            let parsed = input.parse_until_before(cssparser::Delimiter::Comma, |i| {
+                let start = i.position();
+                let q = parse_query(i)?;
+                i.expect_exhausted()?;
+                Ok::<_, ParseErr<'_>>((q, i.slice_from(start).to_owned()))
+            });
+            let (q, text) = match parsed {
+                Ok((q, source)) => {
+                    let text = query_text(&source);
+                    (q, text)
+                }
+                Err(_) => (
+                    MediaQuery {
+                        negated: false,
+                        media_type: MediaType::Other,
+                        condition: None,
+                    },
+                    "not all".to_owned(),
+                ),
+            };
             queries.push(q);
+            texts.push(text);
             if input.next().is_err() {
                 break;
             }
         }
-        if queries.is_empty() {
+        // Nothing written: the list that matches everything.
+        if texts.len() == 1 && texts[0].is_empty() {
             return Self::all();
         }
-        Self { queries }
+        Self { queries, texts }
     }
 
     pub fn evaluate(&self, vp: &Viewport) -> bool {
@@ -188,6 +229,17 @@ impl MediaCondition {
     /// True only when the condition holds (an unknown result does not).
     pub fn matches(&self, vp: &Viewport) -> bool {
         eval(&self.0, vp) == Some(true)
+    }
+}
+
+/// CSSOM "serialize a media query" for a query that parsed, from its
+/// source: lower case, one space between the parts, and `all and` left
+/// out before a condition.
+fn query_text(source: &str) -> String {
+    let text = crate::tokens::normalize(source, crate::tokens::Form::Query);
+    match text.strip_prefix("all and ") {
+        Some(rest) => rest.to_owned(),
+        None => text,
     }
 }
 

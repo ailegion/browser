@@ -2299,6 +2299,217 @@ remaining lists as they stand.
         45.8-46.9); iana.org load 825-862 ms (was 828-855), restyle
         3.08-3.50 ms (was 2.39-2.58: SLOWER, cause not found, no style
         code touched). cloudflare.com: the same 10 errors.
+        Second pass, block 1 (2026-12-09), NOT DONE (skips below):
+        - `HTMLFormControlsCollection` (`form.elements`,
+          `fieldset.elements`) with its own `namedItem` (one argument
+          required; null, the element, or a `RadioNodeList`), and the
+          same answer for a name read as a property.
+        - `RadioNodeList` (under `NodeList`, live: the collection's
+          members with that `id` or `name`), `value` (the first checked
+          radio button's `value` attribute, "on" without one, else
+          empty; the setter checks the first radio button whose `value`
+          attribute is the new value, or is absent for "on").
+          `form[name]` with several controls is one now (was a static
+          `NodeList`).
+        - `HTMLOptionsCollection` (`select.options`): `length` with its
+          setter, `add`, `remove(index)`, `selectedIndex`, and the
+          indexed setter (`options[i] = option`, null removes, a gap is
+          filled with new options in one fragment). Collection proxies
+          got `set`, `defineProperty` and `deleteProperty` traps: an
+          index of another collection cannot be assigned (a TypeError
+          in strict code) or deleted.
+        - `select.add`: `NotFoundError` is checked before
+          `HierarchyRequestError`; a `before` that is an object but not
+          an HTML element is a number (was a TypeError); no early
+          return when the element is its own reference. The `length`
+          setters ignore a value over 100,000 only when growing.
+        - `labels` (a `NodeList`) no longer answers names.
+        - `meter`/`progress` setters name their interface in the
+          non-finite TypeError.
+        Decisions: `namedItem` makes a new `RadioNodeList` on each
+        call, as the specification says. `popoverTargetElement` /
+        `commandForElement` left as they were: the HTML Standard as
+        read on 2026-12-09 has no step that forgets the explicitly set
+        element on `setAttribute`; to be settled against WPT.
+        Block 2 (2026-12-09, owner: "base collection proxy, then the
+        subsystems, in one go"), the collections and the form and
+        select elements as WebIDL legacy platform objects:
+        - `NodeList` and `HTMLCollection`: `length` is an accessor on
+          the prototype (not an own key); `item` and `namedItem` check
+          their receiver's interface, need one argument, take an
+          `unsigned long`; the own keys are the indices, the supported
+          names (`id`, then an HTML element's `name`), then what a
+          script put on the object; a visible name has a descriptor
+          (read-only, not enumerable) and cannot be assigned, defined
+          over or deleted; an expando keeps its descriptor;
+          `[[Set]]` with another receiver is the ordinary one with the
+          index as a data property; `preventExtensions` fails.
+          `NodeList`'s `forEach`/`entries`/`keys`/`values` are the
+          array's functions (WebIDL §3.7.9), now enumerable.
+        - `form`: its wrapper is a proxy over the element's object
+          (`dom.rs`: `exotic_wrapper`; a member called on it finds the
+          node through `node_in`/`node_of`, which replaced every
+          `downcast_ref::<DomNode>`). Indices are `elements`; names
+          win over the interface's own members
+          (`[LegacyOverrideBuiltIns]`: `form.action` is the control
+          named "action") but not over what a script put on the
+          element, are not enumerable, and assigning goes past them to
+          the member's setter. The named getter is HTML §4.10.3's in
+          the DOM crate (`Document::form_named`): listed elements but
+          image buttons, else the form's `img` elements, else the past
+          names map; several are a live `RadioNodeList`. The past
+          names map is cleared for an element whenever its form owner
+          changes (checked after every insertion, removal and `form`
+          or `id` attribute change). The earlier proxy between
+          `HTMLFormElement.prototype` and `HTMLElement.prototype` is
+          gone.
+        - `select`: `select[i]` reads an option and assigns through
+          the options' setter.
+        Decision: an `img`'s form owner is what
+        `Document::form_owner` gives it (the parser's form, else the
+        nearest ancestor form).
+        SKIPPED after block 2:
+        - `Object.defineProperty(options, i, {configurable: false})`
+          (also on a select) throws (a Proxy invariant) where a
+          browser returns.
+        - the wording of the indexed setters' TypeErrors and of the
+          other scripted members' is not checked against a browser.
+        - `namedItem` of a form controls collection makes a new
+          `RadioNodeList` each call (the specification's words);
+          whether browsers hand out the same object was not checked.
+        Tests: `form_collections_have_their_interfaces` has the
+        blocks' cases. paint's snapshot test differed by one pixel in
+        three of four runs (`03-floats` twice, `01-text-and-boxes`
+        once), in a different fixture each time, as the 19q record
+        already notes; no paint, layout or style code was touched.
+        Test: `form_collections_have_their_interfaces` (script). Six
+        crates pass (dom 27, style 92, script 50, tab 119, layout 119,
+        paint 25+2); clippy: none in the changed code. Release timings
+        (one run): Wikipedia load 773 ms, restyle 45.4 ms (was
+        43.7-45.2); iana.org load 839 ms, restyle 3.09-3.54 ms (was
+        3.08-3.50); cloudflare.com: the same 10 errors. iana.org's two
+        "cannot convert 'null' or 'undefined' to object" are thrown in
+        Google's search element scripts (`cse.js`, `cse_element`),
+        Wikipedia's one has no source in the log.
+        Block 3 (2026-12-09, same go), the style sheet objects, for
+        `link.sheet`, `style.sheet`, `style.disabled`. This builds
+        19g's CSSOM interface objects and 19c's `document.styleSheets`
+        here (they are not built again there).
+        - Style crate: a sheet keeps every rule it parsed. `Rule` has
+          `Supports`, `Layer`, `Import`, `Keyframes`, `Keyframe` and
+          `At` (namespace, container, scope, starting-style, page,
+          property, counter-style, font-palette-values, position-try,
+          view-transition, and a `@font-face` without family or
+          source) beside `Style`, `Media`, `FontFace`; the cascade
+          reads `applied_children()` only, so what applies is what
+          applied before. `Rule::css_text()` is CSSOM's "serialize a
+          CSS rule"; `tokens::normalize` re-serializes preludes, media
+          queries and descriptor values from their tokens;
+          `MediaQueryList` keeps each query's text. `parse_rule` is
+          CSSOM's "parse a CSS rule".
+        - `browser_style::SheetList` (`sheets.rs`) is the document's
+          sheets: one slot per `<style>`, `<link rel=stylesheet>` and
+          `@import` (and per constructed sheet), with its media,
+          title, alternate and disabled flags, origin-clean flag and
+          parsed sheet. The tab owns it and lends it with the view;
+          the tab's and the view's separate sheet caches are gone.
+          `sync` follows the elements (HTML §4.2.4 and §4.2.6: the
+          `type` check, a link's `disabled`, alternates, the preferred
+          style sheet set from the first titled sheet).
+        - Script (`sheets.rs`): `StyleSheet`, `CSSStyleSheet` (with
+          its constructor, `replace`, `replaceSync`, `insertRule`,
+          `deleteRule`, `addRule`, `removeRule`, `rules`),
+          `StyleSheetList`, `MediaList`, `CSSRuleList`, `CSSRule` with
+          its constants, `CSSGroupingRule`, `CSSConditionRule`, and the
+          rule interfaces Media, Supports, Container, Style, Import,
+          FontFace, Keyframes, Keyframe, LayerBlock, LayerStatement,
+          Namespace, Page, Property, CounterStyle, Scope,
+          StartingStyle, FontPaletteValues, PositionTry,
+          ViewTransition; `document.styleSheets`,
+          `document.adoptedStyleSheets` (an observable array),
+          `link.sheet`, `style.sheet`, `style.disabled`. The lists are
+          legacy platform objects (indexed getter, no setter). A
+          rule's `style` is a `CSSStyleDeclaration` over the rule's
+          declarations or descriptors (`cssom.rs`, `StyleKind::Rule`).
+          What a script changes is written back to the slot before
+          styles are next read (`sheets::flush`: before any layout a
+          script forces, and when the view goes back to the tab), and
+          the tab restyles.
+        Decisions: `@keyframes` serializes as `@keyframes name {` + a
+        line per frame (Firefox's form; Chrome writes a space after
+        the brace; no specification fixes it). A grouping rule's
+        children are each on a line indented two spaces, their own
+        lines not indented further (CSSOM's words). A link's `sheet`
+        and an import's `styleSheet` are null until loaded (CSSOM and
+        CSS Cascade's "fetch an @import"). A cross-origin sheet is
+        origin-clean only when its link has `crossorigin` and the
+        response passes the CORS check. Insertion ranks: imports,
+        then namespaces, then the rest; a layer statement anywhere.
+        Behaviour changes that came with it: an `@import` after other
+        rules and a misplaced `@namespace` make no rule; unknown
+        at-rules make no rule; a false `@supports` block is parsed
+        and kept (not applied); a `<style type>` other than empty or
+        `text/css` and a `<link type>` that is not CSS make no sheet;
+        `<link disabled>` has no sheet; `rel="alternate stylesheet"`
+        with a title is fetched and disabled, without one it is a
+        normal sheet; titled sheets outside the preferred set are
+        disabled; an imported sheet is under its importer's media as
+        well as its own; `element.style = text` sets `cssText`
+        (`[PutForwards]`); setting a property that a declaration
+        block already has updates it where it stands (CSSOM "set a
+        CSS declaration") where it moved to the end before, for
+        `element.style` too.
+        SKIPPED after block 3:
+        - CSS nesting: the engine has none, so a nested rule is not
+          kept and `CSSStyleRule.cssRules` is always empty
+          (`CSSNestedDeclarations` is not built).
+        - `@font-feature-values` and `@page`'s margin rules are not
+          kept (`CSSFontFeatureValuesRule`, `CSSMarginRule` not built).
+        - A `url()` in a rule's text serializes resolved, where a
+          browser gives it as written.
+        - The token re-serializer for media queries, preludes and
+          descriptor values was checked on the test's cases only;
+          `@supports`' `conditionText` is the source text.
+        - SVG `<style>` and `<?xml-stylesheet?>` have no sheet object.
+        - A cross-origin sheet that fails its CORS check still loads
+          (it is only not readable); `load`/`error` are not fired on
+          `<link>` for a sheet (as before).
+        - `CSSMediaRule.matches`, `CSSStyleRule.styleMap`, keyframe
+          selectors with timeline ranges, `CSSImportRule.styleSheet`
+          for an import whose load failed (null here).
+        - The referrer of a URL set through a rule's `style` is the
+          document's.
+        - The DOMException and TypeError messages are Chrome-like
+          wording, not checked against a browser.
+        Tests: `style_sheets_and_their_rules_are_objects` (script),
+        `stylesheets_added_changed_and_removed_by_script_take_effect`
+        (tab, extended: inserted, edited and removed rules, a disabled
+        sheet, an imported sheet's rule, an adopted sheet and a media
+        change restyle), `rules_are_kept_and_serialize`,
+        `slots_follow_the_document_and_titles_pick_the_preferred_set`,
+        `prelude_parts` (style).
+        Six crates pass (dom 27, style 96, script 51, tab 119, layout
+        119, paint 25+2). Seen in the full parallel runs and not alone:
+        `document_fonts_and_font_face` (tab, a 50 ms wait; failed in
+        two of three six-crate runs, passed in eight runs of the tab
+        crate or the test alone; whether this block made it likelier
+        is not known), paint's `03-floats` snapshot (one pixel, once),
+        and, once, paint's
+        unit tests ending in an access violation (25 of 25 pass on
+        the rerun; no paint code was touched).
+        SLOWER, cause not found: Wikipedia's full restyle is 49.4-51.5
+        ms in nine runs (was 43.7-45.4). Measured: 46 ms of it is
+        `compute_styles_with`; building the stylist from the sheet
+        list is 2 µs; `Rule` had grown from 56 to 120 bytes and is 56
+        again (the large variants are boxed) with no change in the
+        number; the sheets hold 1174 style rules, 84 `@media`, 67
+        `@supports`. Load 758-806 ms (was 773). iana.org restyle
+        3.04-3.55 ms (was 3.09-3.54), load 913 ms (was 839, one run).
+        cloudflare.com restyle 107-109 ms.
+        Still not built: a top layer with `::backdrop`, `:modal` and
+        inert (for `showModal`, the popover and command behaviours);
+        pickers, user activation and a file chooser (for `showPicker`,
+        `input.files`); a message bubble (for `reportValidity`).
       - [x] 19s. Scripts a script inserts run (Phase 5's DOM item (D),
         moved up and built 2026-11-18: until now only the parser's
         scripts ran, so no page loading its code through inserted

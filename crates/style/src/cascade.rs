@@ -61,7 +61,12 @@ impl Stylist {
                             walk(inner, origin, vp, out);
                         }
                     }
-                    Rule::FontFace(_) => {}
+                    // A holding `@supports`, a `@layer` block.
+                    other => {
+                        if let Some(inner) = other.applied_children() {
+                            walk(inner, origin, vp, out);
+                        }
+                    }
                 }
             }
         }
@@ -79,8 +84,16 @@ impl Stylist {
             for r in rules {
                 match r {
                     Rule::FontFace(f) => out.push(f.clone()),
-                    Rule::Media(q, inner) if q.evaluate(vp) => walk(inner, vp, out),
-                    _ => {}
+                    Rule::Media(q, inner) => {
+                        if q.evaluate(vp) {
+                            walk(inner, vp, out);
+                        }
+                    }
+                    other => {
+                        if let Some(inner) = other.applied_children() {
+                            walk(inner, vp, out);
+                        }
+                    }
                 }
             }
         }
@@ -970,8 +983,11 @@ impl Stylist {
                             scan_selector(selector.iter_raw_match_order(), Reach::Element, deps, &ctx, None);
                         }
                     }
-                    Rule::Media(_, inner) => walk(inner, deps),
-                    Rule::FontFace(_) => {}
+                    other => {
+                        if let Some(inner) = other.applied_children() {
+                            walk(inner, deps);
+                        }
+                    }
                 }
             }
         }

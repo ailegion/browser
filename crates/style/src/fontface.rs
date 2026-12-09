@@ -58,6 +58,10 @@ pub struct FontFaceRule {
     /// sources' fetches; none for an inline sheet or a script's face (the
     /// document's).
     pub referrer: Option<Arc<browser_ipc_types::RequestReferrer>>,
+    /// The rule's descriptors as written (name in lower case, value in
+    /// its normal form), in order, each name once: what the CSSOM shows
+    /// (`CSSFontFaceRule.style`, `cssText`). Empty for a script's face.
+    pub descriptors: Vec<(Arc<str>, Arc<str>)>,
 }
 
 /// `font-display` (CSS Fonts 4 §4.9): how long text waits, invisible,
@@ -243,13 +247,25 @@ pub fn descriptor_css(rule: &FontFaceRule, name: &str) -> String {
 /// The descriptors of an `@font-face` block. `None` without a family or
 /// a source (the rule is invalid then, CSS Fonts 4 §4.1).
 pub fn parse_font_face_block(input: &mut Parser<'_, '_>) -> Option<FontFaceRule> {
+    parse_font_face_parts(input).ok()
+}
+
+/// Descriptors as written: name and value, in order.
+pub type RawDescriptors = Vec<(Arc<str>, Arc<str>)>;
+
+/// `parse_font_face_block`, giving the descriptors as written when the
+/// rule has no family or no source (it is still a rule of its sheet).
+pub fn parse_font_face_parts(input: &mut Parser<'_, '_>) -> Result<FontFaceRule, RawDescriptors> {
     let mut parser = Descriptors::default();
     for item in RuleBodyParser::new(input, &mut parser) {
         let _ = item;
     }
-    let family = parser.family?;
-    let sources = parser.sources?;
-    Some(FontFaceRule {
+    let descriptors = std::mem::take(&mut parser.raw);
+    let (Some(family), Some(sources)) = (parser.family, parser.sources) else {
+        return Err(descriptors);
+    };
+    Ok(FontFaceRule {
+        descriptors,
         family,
         sources,
         weight: parser.weight.flatten(),
@@ -280,6 +296,33 @@ struct Descriptors {
     ascent_override: Option<f32>,
     descent_override: Option<f32>,
     line_gap_override: Option<f32>,
+    /// The valid descriptors as written, each name once, the last one
+    /// declared at the end.
+    raw: Vec<(Arc<str>, Arc<str>)>,
+}
+
+/// The descriptors `@font-face` takes (CSS Fonts 4 §4), in lower case:
+/// the ones the CSSOM keeps.
+pub fn is_font_face_descriptor(name: &str) -> bool {
+    matches!(
+        name,
+        "font-family"
+            | "src"
+            | "font-weight"
+            | "font-style"
+            | "font-stretch"
+            | "font-width"
+            | "unicode-range"
+            | "font-display"
+            | "size-adjust"
+            | "ascent-override"
+            | "descent-override"
+            | "line-gap-override"
+            | "font-feature-settings"
+            | "font-variation-settings"
+            | "font-language-override"
+            | "font-named-instance"
+    )
 }
 
 /// A `<percentage [0,∞]>` as a fraction.
@@ -307,7 +350,27 @@ impl<'i> DeclarationParser<'i> for Descriptors {
     type Error = ();
 
     fn parse_value<'t>(&mut self, name: CowRcStr<'i>, input: &mut Parser<'i, 't>, _start: &ParserState) -> Result<(), ParseError<'i, ()>> {
-        match_ignore_ascii_case! { &name,
+        let start = input.position();
+        self.parse_descriptor(&name, input)?;
+        // A descriptor that parsed to its end is kept as written.
+        let lower = name.to_ascii_lowercase();
+        if input.is_exhausted() && is_font_face_descriptor(&lower) {
+            let source = input.slice_from(start).trim();
+            let value = if lower == "unicode-range" {
+                source.to_owned()
+            } else {
+                crate::tokens::normalize(source, crate::tokens::Form::Value)
+            };
+            self.raw.retain(|(n, _)| **n != *lower);
+            self.raw.push((Arc::from(lower), Arc::from(value)));
+        }
+        Ok(())
+    }
+}
+
+impl Descriptors {
+    fn parse_descriptor<'i>(&mut self, name: &str, input: &mut Parser<'i, '_>) -> Result<(), ParseError<'i, ()>> {
+        match_ignore_ascii_case! { name,
             "font-family" => {
                 let f = parse_family_name(input)?;
                 input.expect_exhausted()?;
@@ -703,8 +766,11 @@ mod tests {
             for r in rules {
                 match r {
                     Rule::FontFace(f) => out.push((**f).clone()),
-                    Rule::Media(_, inner) => walk(inner, out),
-                    Rule::Style(_) => {}
+                    other => {
+                        if let Some(inner) = other.applied_children() {
+                            walk(inner, out);
+                        }
+                    }
                 }
             }
         }

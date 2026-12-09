@@ -26,6 +26,16 @@ use url::Url;
 
 use crate::{Directionality, Document, Element, NodeId, NodeKind};
 
+/// What a form's named getter answers (`Document::form_named`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormNamed {
+    None,
+    One(NodeId),
+    /// Several: a live list of the form's controls with the name, or
+    /// (`images`) of its images.
+    Many { images: bool },
+}
+
 /// An `<input>` element's type state (HTML §4.10.5). A missing or
 /// unknown `type` is Text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1487,6 +1497,7 @@ impl Document {
     /// connected settles its group, a parser association no longer
     /// holds for a node a script moved.
     pub(crate) fn forms_inserted(&mut self, node: NodeId, parent: NodeId) {
+        self.revalidate_past_names();
         if !self.forms_seen {
             return;
         }
@@ -1507,8 +1518,90 @@ impl Document {
         }
     }
 
+    /// Drop the past names of elements whose form owner is no longer the
+    /// form (HTML §4.10.3: "if an element changes its form owner, its
+    /// entries must be removed"), after anything that can change one.
+    fn revalidate_past_names(&mut self) {
+        if self.past_names.is_empty() {
+            return;
+        }
+        let mut maps = std::mem::take(&mut self.past_names);
+        maps.retain(|&form, entries| {
+            entries.retain(|(_, element)| self.contains(*element) && self.form_owner(*element) == Some(form));
+            self.contains(form) && !entries.is_empty()
+        });
+        self.past_names = maps;
+    }
+
+    /// The `img` elements whose form owner is `form`, in tree order.
+    pub fn form_images(&self, form: NodeId) -> Vec<NodeId> {
+        let root = self.tree_root(form);
+        self.descendants(root).filter(|&n| self.is_html_named(n, local_name!("img")) && self.form_owner(n) == Some(form)).collect()
+    }
+
+    /// A form's supported property names (HTML §4.10.3): the `id` and
+    /// `name` of its listed elements (but image buttons) and of its
+    /// images, in tree order, then by element its past names, oldest
+    /// first; no empty name and each once.
+    pub fn form_supported_names(&self, form: NodeId) -> Vec<String> {
+        let root = self.tree_root(form);
+        let past = self.past_names.get(&form);
+        let mut names: Vec<String> = Vec::new();
+        let mut push = |name: &str| {
+            if !name.is_empty() && !names.iter().any(|n| n == name) {
+                names.push(name.to_owned());
+            }
+        };
+        for n in self.descendants(root) {
+            let own = self.form_owner(n) == Some(form)
+                && (self.is_html_named(n, local_name!("img")) || (self.is_listed(n) && self.input_type(n) != Some(InputType::Image)));
+            if own && let Some(e) = self.nodes[n].as_element() {
+                for name in [e.id(), e.attr("name")].into_iter().flatten() {
+                    push(name);
+                }
+            }
+            // An element's past names come after its own, wherever it is
+            // in the tree now.
+            for (name, _) in past.into_iter().flatten().filter(|(_, element)| *element == n) {
+                push(name);
+            }
+        }
+        names
+    }
+
+    /// A form's named getter (HTML §4.10.3) for `name`: several listed
+    /// elements or, with none, several images (`Many`, with whether
+    /// they are images), one element (remembered under the name), an
+    /// element the name answered with before, or nothing.
+    pub fn form_named(&mut self, form: NodeId, name: &str) -> FormNamed {
+        if name.is_empty() {
+            return FormNamed::None;
+        }
+        let answers = |doc: &Self, n: NodeId| doc.nodes[n].as_element().is_some_and(|e| e.id() == Some(name) || e.attr("name") == Some(name));
+        let mut images = false;
+        let mut candidates: Vec<NodeId> = self.form_elements(form).into_iter().filter(|&n| answers(self, n)).collect();
+        if candidates.is_empty() {
+            images = true;
+            candidates = self.form_images(form).into_iter().filter(|&n| answers(self, n)).collect();
+        }
+        match candidates.as_slice() {
+            [] => match self.past_names.get(&form).and_then(|entries| entries.iter().find(|(n, _)| n == name)) {
+                Some(&(_, element)) => FormNamed::One(element),
+                None => FormNamed::None,
+            },
+            [one] => {
+                let entries = self.past_names.entry(form).or_default();
+                entries.retain(|(n, _)| n != name);
+                entries.push((name.to_owned(), *one));
+                FormNamed::One(*one)
+            }
+            _ => FormNamed::Many { images },
+        }
+    }
+
     /// `node` left `parent`.
     pub(crate) fn forms_removed(&mut self, node: NodeId, parent: NodeId) {
+        self.revalidate_past_names();
         if !self.forms_seen {
             return;
         }
@@ -1531,6 +1624,14 @@ impl Document {
     /// An attribute of `element` was set, changed or removed by a script
     /// (`old` its value before): the controls react as HTML says.
     pub fn note_form_attribute(&mut self, element: NodeId, name: &str, old: Option<&str>) {
+        self.note_form_attribute_inner(element, name, old);
+        // A `form` attribute, or the `id` it names, decides a form owner.
+        if matches!(name, "form" | "id") {
+            self.revalidate_past_names();
+        }
+    }
+
+    fn note_form_attribute_inner(&mut self, element: NodeId, name: &str, old: Option<&str>) {
         let Some(local) = self.html_name(element).cloned() else { return };
         match (&*local, name) {
             ("input", "type") => {

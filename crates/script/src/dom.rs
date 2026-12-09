@@ -126,6 +126,43 @@ pub(crate) struct Dom {
     pub(crate) clicking: std::collections::HashSet<NodeId>,
     /// The classic `<script>` element being run (`document.currentScript`).
     pub(crate) current_script: Option<NodeId>,
+    /// The private key a collection proxy answers with its target.
+    pub(crate) collection_key: Option<boa_engine::JsSymbol>,
+    /// The prototypes of `HTMLFormControlsCollection`,
+    /// `HTMLOptionsCollection` and `RadioNodeList`.
+    collection_protos: Option<[JsObject; 3]>,
+    /// `HTMLOptionsCollection`'s indexed setter, called with the select,
+    /// the index and the value (`members.rs`).
+    pub(crate) option_setter: Option<JsObject>,
+    /// The proxies scripts see `form` and `select` elements through
+    /// (their indexed and named properties), each with its node: the
+    /// wrapper of such an element is the proxy, and a member called on
+    /// it finds the node here (`node_in`).
+    exotic: Vec<(JsObject, NodeId)>,
+    /// Each form's supported property names as of a generation.
+    form_names: HashMap<NodeId, (u64, std::collections::HashSet<String>)>,
+    /// The style sheet objects' state (`sheets.rs`).
+    pub(crate) css: crate::sheets::CssState,
+}
+
+/// The node `o` is the wrapper of: the wrapper itself, or the proxy a
+/// form or select is seen through.
+pub(crate) fn node_in(o: &JsObject, dom: &Dom) -> Option<DomNode> {
+    if let Some(d) = o.downcast_ref::<DomNode>() {
+        return Some(d.clone());
+    }
+    dom.exotic.iter().find(|(proxy, _)| JsObject::equals(proxy, o)).map(|(_, id)| DomNode { id: Some(*id) })
+}
+
+/// `node_in` with the document borrowed for the lookup: not for use
+/// while it is borrowed for writing.
+pub(crate) fn node_of(o: &JsObject, context: &mut Context) -> Option<DomNode> {
+    if let Some(d) = o.downcast_ref::<DomNode>() {
+        return Some(d.clone());
+    }
+    let shared = dom(context).ok()?;
+    let dom = shared.borrow();
+    node_in(o, &dom)
 }
 
 /// An attribute of a custom element was set, changed or removed: the
@@ -364,6 +401,15 @@ impl Dom {
         if name == "nonce" {
             self.nonces.remove(&element);
         }
+        // A link whose `disabled` attribute went away is enabled from
+        // here on, whatever its title.
+        if name == "disabled"
+            && namespace.is_none()
+            && old.is_some()
+            && self.doc.element(element).is_some_and(|e| e.is_html() && &**e.local_name() == "link" && e.attr("disabled").is_none())
+        {
+            crate::sheets::link_enabled(self, element);
+        }
         // A `<script>` given a `src` it did not have may run now.
         if name == "src" && old.is_none() {
             self.doc.note_script_candidate(element);
@@ -396,12 +442,10 @@ impl Dom {
 /// The node a value is the wrapper of, if it is one and the node exists
 /// (the document node for `document`).
 pub(crate) fn node_id_of(value: &JsValue, context: &mut Context) -> JsResult<Option<NodeId>> {
-    let Some(node) = value.as_object().and_then(|o| o.downcast_ref::<DomNode>().map(|d| d.clone())) else {
-        return Ok(None);
-    };
+    let Some(object) = value.as_object() else { return Ok(None) };
     let shared = dom(context)?;
     let dom = shared.borrow();
-    Ok(node.resolve(&dom.doc))
+    Ok(node_in(&object, &dom).and_then(|node| node.resolve(&dom.doc)))
 }
 
 /// A static `NodeList` of these nodes.
@@ -413,6 +457,7 @@ pub(crate) fn static_node_list(ids: Vec<NodeId>, context: &mut Context) -> JsRes
 /// whether it is an HTML document; `None` when the object is not the
 /// document.
 pub(crate) fn serialize_document_argument(object: &JsObject, context: &mut Context) -> Option<(String, bool)> {
+    // The document's wrapper is never a proxy.
     let is_document = object.downcast_ref::<DomNode>().is_some_and(|d| d.id.is_none());
     if !is_document {
         return None;
@@ -425,7 +470,7 @@ pub(crate) fn serialize_document_argument(object: &JsObject, context: &mut Conte
 /// `HTMLImageElement.currentSrc`: the current request's current URL
 /// (HTML §4.8.3).
 fn current_src(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let node = this_node(this)?;
+    let node = this_node(this, context)?;
     let shared = dom(context)?;
     let dom = shared.borrow();
     let Some(id) = node.resolve(&dom.doc).filter(|&id| dom.doc.is_html_img(id)) else {
@@ -560,16 +605,18 @@ pub(crate) fn illegal_invocation() -> boa_engine::JsError {
     JsNativeError::typ().with_message("Illegal invocation").into()
 }
 
-fn this_node(this: &JsValue) -> JsResult<DomNode> {
-    this.as_object()
-        .and_then(|o| o.downcast_ref::<DomNode>().map(|d| d.clone()))
-        .ok_or_else(illegal_invocation)
+fn this_node(this: &JsValue, context: &mut Context) -> JsResult<DomNode> {
+    this.as_object().and_then(|o| node_of(&o, context)).ok_or_else(illegal_invocation)
 }
 
-fn arg_node(args: &[JsValue], index: usize) -> Option<DomNode> {
-    args.get(index)
-        .and_then(JsValue::as_object)
-        .and_then(|o| o.downcast_ref::<DomNode>().map(|d| d.clone()))
+/// The node argument at `index`, before the document is borrowed.
+fn arg_node(args: &[JsValue], index: usize, context: &mut Context) -> Option<DomNode> {
+    args.get(index).and_then(JsValue::as_object).and_then(|o| node_of(&o, context))
+}
+
+/// The node argument at `index`, with the document in hand.
+fn arg_node_in(args: &[JsValue], index: usize, dom: &Dom) -> Option<DomNode> {
+    args.get(index).and_then(JsValue::as_object).and_then(|o| node_in(&o, dom))
 }
 
 // ----- classes -----
@@ -916,10 +963,12 @@ fn init_document_fragment(class: &mut ClassBuilder<'_>) -> JsResult<()> {
 /// iteration and `forEach` are the array ones, which work on anything
 /// with a `length`.
 fn init_collection(class: &mut ClassBuilder<'_>, html: bool) -> JsResult<()> {
-    class.method(js_string!("item"), 1, NativeFunction::from_fn_ptr(collection_item));
+    class.method(js_string!("item"), 1, NativeFunction::from_copy_closure_with_captures(collection_item, html));
     if html {
         class.method(js_string!("namedItem"), 1, NativeFunction::from_fn_ptr(collection_named_item));
     }
+    let length = getter(class.context(), "length", NativeFunction::from_copy_closure_with_captures(collection_length, html));
+    class.accessor(js_string!("length"), Some(length), None, ATTR);
     let context = class.context();
     let array = context.intrinsics().constructors().array().prototype();
     let values = array.get(js_string!("values"), context)?;
@@ -929,13 +978,37 @@ fn init_collection(class: &mut ClassBuilder<'_>, html: bool) -> JsResult<()> {
         methods.push((*name, array.get(JsString::from(*name), context)?));
     }
     class.property(boa_engine::JsSymbol::iterator(), values.clone(), Attribute::WRITABLE | Attribute::CONFIGURABLE);
+    // WebIDL §3.7.9: a value iterator's `entries`, `keys`, `values` and
+    // `forEach` are the array's own functions, enumerable.
     if !html {
-        class.property(js_string!("values"), values, Attribute::WRITABLE | Attribute::CONFIGURABLE);
+        class.property(js_string!("values"), values, Attribute::all());
     }
     for (name, f) in methods {
-        class.property(JsString::from(name), f, Attribute::WRITABLE | Attribute::CONFIGURABLE);
+        class.property(JsString::from(name), f, Attribute::all());
     }
     Ok(())
+}
+
+/// The members of the collection `this` is, when it is of the interface
+/// the member belongs to (`html`: an `HTMLCollection`, else a `NodeList`).
+fn branded(this: &JsValue, html: bool, context: &mut Context) -> JsResult<(CollectionKind, Vec<NodeId>)> {
+    let (kind, members) = collection_parts(this, context)?;
+    if kind.is_node_list() == html {
+        return Err(illegal_invocation());
+    }
+    Ok((kind, members))
+}
+
+/// `length`.
+fn collection_length(this: &JsValue, _: &[JsValue], html: &bool, context: &mut Context) -> JsResult<JsValue> {
+    let (_, members) = branded(this, *html, context)?;
+    Ok((members.len() as f64).into())
+}
+
+fn arguments_required(member: &str, interface: &str) -> boa_engine::JsError {
+    JsNativeError::typ()
+        .with_message(format!("Failed to execute '{member}' on '{interface}': 1 argument required, but only 0 present."))
+        .into()
 }
 
 fn init_node_list(class: &mut ClassBuilder<'_>) -> JsResult<()> {
@@ -946,46 +1019,39 @@ fn init_html_collection(class: &mut ClassBuilder<'_>) -> JsResult<()> {
     init_collection(class, true)
 }
 
-/// `list.item(i)`: `this[i]`, or null.
-fn collection_item(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let Some(list) = this.as_object() else {
-        return Err(illegal_invocation());
-    };
-    let index = args.get_or_undefined(0).to_number(context)?;
-    if index < 0.0 || index.is_nan() || index.fract() != 0.0 {
-        return Ok(JsValue::null());
+/// `list.item(index)` (an `unsigned long`): the member there, or null.
+fn collection_item(this: &JsValue, args: &[JsValue], html: &bool, context: &mut Context) -> JsResult<JsValue> {
+    let (_, members) = branded(this, *html, context)?;
+    if args.is_empty() {
+        return Err(arguments_required("item", if *html { "HTMLCollection" } else { "NodeList" }));
     }
-    let value = list.get(index as u32, context)?;
-    Ok(if value.is_undefined() { JsValue::null() } else { value })
+    let index = args.get_or_undefined(0).to_u32(context)?;
+    match members.get(index as usize) {
+        Some(&id) => wrap(id, context),
+        None => Ok(JsValue::null()),
+    }
 }
 
-/// `collection.namedItem(name)`: the first element whose `id` or `name`
-/// attribute is `name`.
+/// `collection.namedItem(name)`: the first element whose `id`, or (an
+/// HTML element's) `name` attribute, is `name`.
 fn collection_named_item(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let Some(list) = this.as_object() else {
-        return Err(illegal_invocation());
-    };
+    let (_, members) = branded(this, true, context)?;
+    if args.is_empty() {
+        return Err(arguments_required("namedItem", "HTMLCollection"));
+    }
     let name = args.get_or_undefined(0).to_string(context)?.to_std_string_escaped();
     if name.is_empty() {
         return Ok(JsValue::null());
     }
-    let length = list.get(js_string!("length"), context)?.to_u32(context)?;
-    for i in 0..length {
-        let item = list.get(i, context)?;
-        let Some(node) = item.as_object().and_then(|o| o.downcast_ref::<DomNode>().map(|d| d.clone())) else {
-            continue;
-        };
+    let found = {
         let shared = dom(context)?;
         let dom = shared.borrow();
-        if let Some(id) = node.resolve(&dom.doc)
-            && let Some(e) = dom.doc.element(id)
-            && (e.id() == Some(&name) || e.attr("name") == Some(&name))
-        {
-            drop(dom);
-            return Ok(item);
-        }
+        members.iter().copied().find(|&m| dom.doc.element(m).is_some_and(|e| answers_to(e, &name)))
+    };
+    match found {
+        Some(id) => wrap(id, context),
+        None => Ok(JsValue::null()),
     }
-    Ok(JsValue::null())
 }
 
 fn init_node(class: &mut ClassBuilder<'_>) -> JsResult<()> {
@@ -1262,7 +1328,8 @@ pub(crate) fn wrap(id: NodeId, context: &mut Context) -> JsResult<JsValue> {
             _ => Proto::Node,
         }
     };
-    let proto = match proto {
+    let which = proto;
+    let proto = match which {
         Proto::Node => prototype_of::<NodeClass>(context)?,
         Proto::Element => prototype_of::<ElementClass>(context)?,
         Proto::HtmlElement => prototype_of::<HtmlElementClass>(context)?,
@@ -1276,7 +1343,11 @@ pub(crate) fn wrap(id: NodeId, context: &mut Context) -> JsResult<JsValue> {
         Proto::Comment => prototype_of::<CommentClass>(context)?,
         Proto::DocumentFragment => prototype_of::<DocumentFragmentClass>(context)?,
     };
-    let obj = JsObject::from_proto_and_data(proto, DomNode { id: Some(id) });
+    let exotic = matches!(which, Proto::Form(crate::forms::FormInterface::Form | crate::forms::FormInterface::Select));
+    let mut obj = JsObject::from_proto_and_data(proto, DomNode { id: Some(id) });
+    if exotic {
+        obj = exotic_wrapper(obj, id, context)?;
+    }
     shared.borrow_mut().wrappers.insert(id, obj.clone());
     Ok(obj.into())
 }
@@ -1408,7 +1479,7 @@ enum Prop {
 }
 
 fn get(this: &JsValue, _: &[JsValue], prop: &Prop, context: &mut Context) -> JsResult<JsValue> {
-    let node = this_node(this)?;
+    let node = this_node(this, context)?;
     let out = {
         let shared = dom(context)?;
         let dom = shared.borrow();
@@ -1778,7 +1849,7 @@ fn locate_namespace(doc: &browser_dom::Document, id: NodeId, prefix: Option<&str
 /// there are no shadow trees). The option is still read, as the
 /// dictionary's conversion does.
 fn get_root_node(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let node = this_node(this)?;
+    let node = this_node(this, context)?;
     if let Some(options) = args.get_or_undefined(0).as_object() {
         let _ = options.get(js_string!("composed"), context)?.to_boolean();
     }
@@ -1801,7 +1872,7 @@ fn namespace_arg(args: &[JsValue], index: usize, context: &mut Context) -> JsRes
 }
 
 fn call(this: &JsValue, args: &[JsValue], method: &Method, context: &mut Context) -> JsResult<JsValue> {
-    let node = this_node(this)?;
+    let node = this_node(this, context)?;
     // Attribute names are read before the borrow: `to_string` runs script.
     let name = match method {
         Method::GetAttribute | Method::HasAttribute => {
@@ -1826,7 +1897,7 @@ fn call(this: &JsValue, args: &[JsValue], method: &Method, context: &mut Context
             let value = args.get_or_undefined(0);
             let equal = matches!(method, Method::IsEqualNode);
             let what = if equal { "isEqualNode" } else { "compareDocumentPosition" };
-            match arg_node(args, 0) {
+            match arg_node(args, 0, context) {
                 Some(n) => Some(n),
                 None if value.is_null_or_undefined() && equal => None,
                 None => {
@@ -1872,10 +1943,10 @@ fn call(this: &JsValue, args: &[JsValue], method: &Method, context: &mut Context
     Ok(match method {
         Method::HasChildNodes => doc.first_child(id).is_some().into(),
         Method::Contains => {
-            let other = arg_node(args, 0).and_then(|n| n.resolve(doc));
+            let other = arg_node_in(args, 0, &dom).and_then(|n| n.resolve(doc));
             other.is_some_and(|o| o == id || doc.ancestors(o).any(|a| a == id)).into()
         }
-        Method::IsSameNode => arg_node(args, 0).and_then(|n| n.resolve(doc)).is_some_and(|o| o == id).into(),
+        Method::IsSameNode => arg_node_in(args, 0, &dom).and_then(|n| n.resolve(doc)).is_some_and(|o| o == id).into(),
         Method::IsEqualNode => other.and_then(|n| n.resolve(doc)).is_some_and(|o| nodes_equal(doc, id, o)).into(),
         Method::CompareDocumentPosition => match other.and_then(|n| n.resolve(doc)) {
             Some(o) => compare_position(doc, id, o).into(),
@@ -2060,7 +2131,7 @@ fn set(this: &JsValue, args: &[JsValue], prop: &SetProp, context: &mut Context) 
 }
 
 fn set_prop(this: &JsValue, args: &[JsValue], prop: &SetProp, context: &mut Context) -> JsResult<JsValue> {
-    let node = this_node(this)?;
+    let node = this_node(this, context)?;
     let value = args.get_or_undefined(0);
     // `nodeValue` and `textContent` take null as the empty string.
     let text = if value.is_null_or_undefined() && matches!(prop, SetProp::NodeValue | SetProp::TextContent) {
@@ -2177,7 +2248,7 @@ enum NodeOrText {
 fn node_or_text_args(args: &[JsValue], context: &mut Context) -> JsResult<Vec<NodeOrText>> {
     let mut out = Vec::with_capacity(args.len());
     for (i, a) in args.iter().enumerate() {
-        match arg_node(args, i) {
+        match arg_node(args, i, context) {
             Some(n) => out.push(NodeOrText::Node(n)),
             None => out.push(NodeOrText::Text(a.to_string(context)?.to_std_string_escaped())),
         }
@@ -2206,9 +2277,9 @@ fn adjacent_position(text: &str) -> Option<Adjacent> {
 
 /// The node argument at `index`, which must be a node wrapper whose node
 /// still exists.
-fn node_arg(args: &[JsValue], index: usize, doc: &Document) -> Result<NodeId, Fail> {
-    arg_node(args, index)
-        .and_then(|n| n.resolve(doc))
+fn node_arg(args: &[JsValue], index: usize, dom: &Dom) -> Result<NodeId, Fail> {
+    arg_node_in(args, index, dom)
+        .and_then(|n| n.resolve(&dom.doc))
         .ok_or_else(|| Fail::Type(format!("parameter {} is not of type 'Node'", index + 1)))
 }
 
@@ -2555,7 +2626,7 @@ fn mutate_call(this: &JsValue, args: &[JsValue], method: &MutMethod, context: &m
 
 fn mutate_steps(this: &JsValue, args: &[JsValue], method: &MutMethod, context: &mut Context) -> JsResult<JsValue> {
     use MutMethod::*;
-    let node = this_node(this)?;
+    let node = this_node(this, context)?;
     // String arguments are converted before the borrow: that can run script.
     let strings: Vec<String> = match method {
         SetAttribute => vec![
@@ -2691,9 +2762,9 @@ fn mutate(
     };
     let out = match method {
         AppendChild | InsertBefore => {
-            let child = node_arg(args, 0, &dom.doc)?;
+            let child = node_arg(args, 0, dom)?;
             let reference = match method {
-                InsertBefore if !args.get_or_undefined(1).is_null_or_undefined() => Some(node_arg(args, 1, &dom.doc)?),
+                InsertBefore if !args.get_or_undefined(1).is_null_or_undefined() => Some(node_arg(args, 1, dom)?),
                 _ => None,
             };
             let placing = placing(&dom.doc, &[child]);
@@ -2702,8 +2773,8 @@ fn mutate(
             Out::Node(Some(child))
         }
         ReplaceChild => {
-            let new = node_arg(args, 0, &dom.doc)?;
-            let old = node_arg(args, 1, &dom.doc)?;
+            let new = node_arg(args, 0, dom)?;
+            let old = node_arg(args, 1, dom)?;
             if dom.doc.parent(old) != Some(id) {
                 return Err(Fail::Dom("NotFoundError", "the node to be replaced is not a child of this node".to_owned()));
             }
@@ -2718,7 +2789,7 @@ fn mutate(
             Out::Node(Some(old))
         }
         RemoveChild => {
-            let child = node_arg(args, 0, &dom.doc)?;
+            let child = node_arg(args, 0, dom)?;
             if dom.doc.parent(child) != Some(id) {
                 return Err(Fail::Dom("NotFoundError", "the node to be removed is not a child of this node".to_owned()));
             }
@@ -2843,7 +2914,7 @@ fn mutate(
                 Adjacent::AfterEnd => dom.doc.next_sibling(id),
             };
             let nodes: Vec<NodeId> = match method {
-                InsertAdjacentElement => vec![node_arg(args, 1, &dom.doc)?],
+                InsertAdjacentElement => vec![node_arg(args, 1, dom)?],
                 InsertAdjacentText => vec![dom.doc.create_text(strings[1].clone())],
                 _ => dom.doc.parse_fragment(parent, &strings[1]),
             };
@@ -2996,7 +3067,7 @@ enum QueryMethod {
 }
 
 fn query_call(this: &JsValue, args: &[JsValue], method: &QueryMethod, context: &mut Context) -> JsResult<JsValue> {
-    let node = this_node(this)?;
+    let node = this_node(this, context)?;
     if args.is_empty() && matches!(method, QueryMethod::GetElementsByName) {
         return Err(JsNativeError::typ()
             .with_message("Failed to execute 'getElementsByName' on 'Document': 1 argument required, but only 0 present.")
@@ -3063,7 +3134,7 @@ fn query(dom: &mut Dom, node: &DomNode, method: &QueryMethod, arg: &str) -> Resu
 
 /// `getElementsByTagNameNS(namespace, localName)`, `*` for either.
 fn get_elements_by_tag_name_ns(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let node = this_node(this)?;
+    let node = this_node(this, context)?;
     let ns = namespace_arg(args, 0, context)?;
     let local = args.get_or_undefined(1).to_string(context)?.to_std_string_escaped();
     collection_proxy(CollectionKind::ByTagNs(node, ns, local), context)
@@ -3096,6 +3167,41 @@ pub(crate) enum CollectionKind {
     /// A collection an element interface has (`members.rs`): a table's
     /// rows, a control's labels and the like.
     Special(DomNode, crate::members::Special),
+    /// A `RadioNodeList`: the members of a form's `elements`, of a
+    /// fieldset's, or a form's images, whose `id` or `name` is this.
+    Radio(DomNode, RadioSource, String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RadioSource {
+    Form,
+    Fieldset,
+    FormImages,
+}
+
+impl CollectionKind {
+    /// A `NodeList` (no named properties), not an `HTMLCollection`.
+    fn is_node_list(&self) -> bool {
+        matches!(
+            self,
+            CollectionKind::ChildNodes(_)
+                | CollectionKind::Static(_)
+                | CollectionKind::ByName(_)
+                | CollectionKind::Special(_, crate::members::Special::Labels)
+                | CollectionKind::Radio(..)
+        )
+    }
+
+    /// An `HTMLFormControlsCollection`.
+    fn is_form_controls(&self) -> bool {
+        matches!(self, CollectionKind::FormElements(_) | CollectionKind::Special(_, crate::members::Special::FieldsetElements))
+    }
+}
+
+/// Whether `e` answers to `name` in a collection: its `id`, or an HTML
+/// element's `name`.
+fn answers_to(e: &browser_dom::Element, name: &str) -> bool {
+    e.id() == Some(name) || (e.is_html() && e.attr("name") == Some(name))
 }
 
 /// The target behind a collection proxy.
@@ -3106,6 +3212,9 @@ struct CollectionTarget {
     /// Members as of `Dom::generation`.
     #[unsafe_ignore_trace]
     cache: RefCell<Option<(u64, Vec<NodeId>)>>,
+    /// The proxy scripts hold: an assignment whose receiver is it is one
+    /// to the collection itself.
+    proxy: boa_gc::GcRefCell<Option<JsObject>>,
 }
 
 /// The members of a collection, in document order.
@@ -3173,6 +3282,16 @@ fn collection_members(dom: &Dom, kind: &CollectionKind) -> Vec<NodeId> {
             .collect(),
         CollectionKind::WindowNamed(name) => window_named(doc, name),
         CollectionKind::Special(n, which) => root(n).map(|id| crate::members::special_members(doc, id, *which)).unwrap_or_default(),
+        CollectionKind::Radio(n, source, name) => root(n)
+            .map(|id| match source {
+                RadioSource::Form => doc.form_elements(id),
+                RadioSource::Fieldset => crate::members::special_members(doc, id, crate::members::Special::FieldsetElements),
+                RadioSource::FormImages => doc.form_images(id),
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&m| doc.element(m).is_some_and(|e| answers_to(e, name)))
+            .collect(),
     }
 }
 
@@ -3237,6 +3356,9 @@ pub(crate) struct ReflectFns {
     pub(crate) has: JsObject,
     pub(crate) descriptor: JsObject,
     pub(crate) own_keys: JsObject,
+    pub(crate) set: JsObject,
+    pub(crate) define: JsObject,
+    pub(crate) delete: JsObject,
 }
 
 /// Put the window's named properties object (HTML §7.2.2.3) between the
@@ -3259,6 +3381,9 @@ pub(crate) fn register_window_named_properties(context: &mut Context) -> JsResul
         has: function("has", context)?,
         descriptor: function("getOwnPropertyDescriptor", context)?,
         own_keys: function("ownKeys", context)?,
+        set: function("set", context)?,
+        define: function("defineProperty", context)?,
+        delete: function("deleteProperty", context)?,
     };
     dom(context)?.borrow_mut().reflect = Some(fns);
     let target = JsObject::with_null_proto();
@@ -3341,26 +3466,426 @@ fn named_keys(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<
 /// A `NodeList` or `HTMLCollection`: a `Proxy` whose indexed reads and
 /// `length` come from the document at the time of the read.
 pub(crate) fn collection_proxy(kind: CollectionKind, context: &mut Context) -> JsResult<JsValue> {
-    let proto = match kind {
-        CollectionKind::ChildNodes(_) | CollectionKind::Static(_) | CollectionKind::ByName(_) | CollectionKind::Special(_, crate::members::Special::Labels) => {
-            prototype_of::<NodeListClass>(context)?
-        }
-        _ => prototype_of::<HtmlCollectionClass>(context)?,
+    let own = dom(context)?.borrow().collection_protos.clone().map(|[controls, options, radio]| match kind {
+        _ if kind.is_form_controls() => Some(controls),
+        CollectionKind::SelectOptions(_) => Some(options),
+        CollectionKind::Radio(..) => Some(radio),
+        _ => None,
+    });
+    let proto = match own.flatten() {
+        Some(proto) => proto,
+        None if kind.is_node_list() => prototype_of::<NodeListClass>(context)?,
+        None => prototype_of::<HtmlCollectionClass>(context)?,
     };
     let target = JsObject::from_proto_and_data(
         proto,
         CollectionTarget {
             kind,
             cache: RefCell::new(None),
+            proxy: boa_gc::GcRefCell::new(None),
         },
     );
-    let proxy = JsProxy::builder(target)
+    let proxy: JsObject = JsProxy::builder(target.clone())
         .get(collection_get)
         .has(collection_has)
         .own_keys(collection_keys)
         .get_own_property_descriptor(collection_descriptor)
-        .build(context)?;
+        .set(collection_set)
+        .define_property(collection_define)
+        .delete_property(collection_delete)
+        .prevent_extensions(|_, _, _| Ok(false.into()))
+        .build(context)?
+        .into();
+    if let Some(data) = target.downcast_ref::<CollectionTarget>() {
+        *data.proxy.borrow_mut() = Some(proxy.clone());
+    }
     Ok(proxy.into())
+}
+
+/// The collection `this` is: the target itself (a prototype accessor
+/// reached through the proxy runs on it), or the target the proxy hands
+/// out for the private key.
+fn collection_this(this: &JsValue, context: &mut Context) -> JsResult<JsObject> {
+    let o = this.as_object().ok_or_else(illegal_invocation)?;
+    if o.is::<CollectionTarget>() {
+        return Ok(o);
+    }
+    let key = dom(context)?.borrow().collection_key.clone().ok_or_else(illegal_invocation)?;
+    let target = o.get(key, context)?;
+    target.as_object().filter(|t| t.is::<CollectionTarget>()).ok_or_else(illegal_invocation)
+}
+
+/// The kind and the members now of the collection `this` is.
+fn collection_parts(this: &JsValue, context: &mut Context) -> JsResult<(CollectionKind, Vec<NodeId>)> {
+    let target = collection_this(this, context)?;
+    let kind = target.downcast_ref::<CollectionTarget>().map(|d| d.kind.clone()).ok_or_else(illegal_invocation)?;
+    let (_, members) = collection_of(&[target.into()], context)?;
+    Ok((kind, members))
+}
+
+/// The select an `HTMLOptionsCollection` is rooted at, for the members
+/// written in script; any other receiver is an illegal invocation.
+pub(crate) fn options_owner(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (kind, _) = collection_parts(args.get_or_undefined(0), context)?;
+    let CollectionKind::SelectOptions(node) = kind else { return Err(illegal_invocation()) };
+    let id = node.resolve(&dom(context)?.borrow().doc).ok_or_else(illegal_invocation)?;
+    wrap(id, context)
+}
+
+/// What a collection answers to a name: nothing, the element with that
+/// `id` or `name`, or, for a form controls collection with several, a
+/// `RadioNodeList` of them.
+fn collection_named(kind: &CollectionKind, members: &[NodeId], name: &str, context: &mut Context) -> JsResult<Option<JsValue>> {
+    if name.is_empty() || kind.is_node_list() {
+        return Ok(None);
+    }
+    let found: Vec<NodeId> = {
+        let shared = dom(context)?;
+        let dom = shared.borrow();
+        members.iter().copied().filter(|&m| dom.doc.element(m).is_some_and(|e| answers_to(e, name))).take(2).collect()
+    };
+    Ok(match (found.as_slice(), kind) {
+        ([], _) => None,
+        ([_, _], CollectionKind::FormElements(n)) => Some(collection_proxy(CollectionKind::Radio(n.clone(), RadioSource::Form, name.to_owned()), context)?),
+        ([_, _], CollectionKind::Special(n, crate::members::Special::FieldsetElements)) => {
+            Some(collection_proxy(CollectionKind::Radio(n.clone(), RadioSource::Fieldset, name.to_owned()), context)?)
+        }
+        ([first, ..], _) => Some(wrap(*first, context)?),
+    })
+}
+
+// ----- form and select elements as legacy platform objects -----
+
+/// The form or select behind an element proxy's target: its node and
+/// whether it is a form.
+fn exotic_element(args: &[JsValue], context: &mut Context) -> JsResult<(JsObject, NodeId, bool)> {
+    let target = args.first().and_then(JsValue::as_object).ok_or_else(illegal_invocation)?;
+    let id = target.downcast_ref::<DomNode>().and_then(|d| d.id).ok_or_else(illegal_invocation)?;
+    let shared = dom(context)?;
+    let dom = shared.borrow();
+    let form = dom.doc.element(id).is_some_and(|e| &*e.name.local == "form");
+    Ok((target, id, form))
+}
+
+/// The supported property indices: a form's `elements`, a select's
+/// options.
+fn exotic_members(id: NodeId, form: bool, context: &mut Context) -> JsResult<Vec<NodeId>> {
+    let shared = dom(context)?;
+    let dom = shared.borrow();
+    Ok(if form { dom.doc.form_elements(id) } else { dom.doc.list_of_options(id) })
+}
+
+/// Whether the trap's key is a supported property name of the form
+/// (HTML §4.10.3), from the names as of this generation.
+fn form_supports(id: NodeId, form: bool, args: &[JsValue], context: &mut Context) -> JsResult<bool> {
+    let key = args.get_or_undefined(1);
+    if !form || key.is_symbol() {
+        return Ok(false);
+    }
+    let name = key.to_string(context)?.to_std_string_escaped();
+    let shared = dom(context)?;
+    let mut dom = shared.borrow_mut();
+    let generation = dom.generation;
+    if dom.form_names.get(&id).is_none_or(|(g, _)| *g != generation) {
+        let names = dom.doc.form_supported_names(id).into_iter().collect();
+        dom.form_names.insert(id, (generation, names));
+    }
+    Ok(dom.form_names.get(&id).is_some_and(|(_, names)| names.contains(&name)))
+}
+
+/// What the form answers to a name it supports: the element, or a live
+/// `RadioNodeList` of its controls (or images) with the name.
+fn form_named_value(id: NodeId, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let name = args.get_or_undefined(1).to_string(context)?.to_std_string_escaped();
+    let found = {
+        let shared = dom(context)?;
+        let mut dom = shared.borrow_mut();
+        let found = dom.doc.form_named(id, &name);
+        // A name remembered now is a supported name from now on.
+        dom.form_names.remove(&id);
+        found
+    };
+    match found {
+        browser_dom::forms::FormNamed::None => Ok(JsValue::undefined()),
+        browser_dom::forms::FormNamed::One(element) => wrap(element, context),
+        browser_dom::forms::FormNamed::Many { images } => {
+            let source = if images { RadioSource::FormImages } else { RadioSource::Form };
+            collection_proxy(CollectionKind::Radio(DomNode { id: Some(id) }, source, name), context)
+        }
+    }
+}
+
+fn exotic_own(target: &JsObject, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let fns = reflect_fns(context)?;
+    fns.descriptor.call(&JsValue::undefined(), &[target.clone().into(), args.get_or_undefined(1).clone()], context)
+}
+
+/// A form's name is seen when nothing a script put on the element has
+/// it (`[LegacyOverrideBuiltIns]`: the prototypes do not count).
+fn form_name_visible(target: &JsObject, id: NodeId, form: bool, args: &[JsValue], context: &mut Context) -> JsResult<bool> {
+    Ok(form_supports(id, form, args, context)? && exotic_own(target, args, context)?.is_undefined())
+}
+
+fn exotic_get(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (target, id, form) = exotic_element(args, context)?;
+    if let Some(i) = collection_index(args, context)? {
+        if let Some(&member) = exotic_members(id, form, context)?.get(i) {
+            return wrap(member, context);
+        }
+    } else if form_name_visible(&target, id, form, args, context)? {
+        return form_named_value(id, args, context);
+    }
+    let fns = reflect_fns(context)?;
+    fns.get.call(&JsValue::undefined(), &[target.into(), args.get_or_undefined(1).clone(), args.get_or_undefined(2).clone()], context)
+}
+
+fn exotic_has(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (target, id, form) = exotic_element(args, context)?;
+    if let Some(i) = collection_index(args, context)?
+        && i < exotic_members(id, form, context)?.len()
+    {
+        return Ok(true.into());
+    }
+    let fns = reflect_fns(context)?;
+    if fns.has.call(&JsValue::undefined(), &[target.into(), args.get_or_undefined(1).clone()], context)?.to_boolean() {
+        return Ok(true.into());
+    }
+    Ok((collection_index(args, context)?.is_none() && form_supports(id, form, args, context)?).into())
+}
+
+fn exotic_descriptor(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (target, id, form) = exotic_element(args, context)?;
+    let (value, writable, enumerable) = if let Some(i) = collection_index(args, context)? {
+        match exotic_members(id, form, context)?.get(i) {
+            Some(&member) => (wrap(member, context)?, !form, true),
+            None => return exotic_own(&target, args, context),
+        }
+    } else {
+        let own = exotic_own(&target, args, context)?;
+        if !own.is_undefined() || !form_supports(id, form, args, context)? {
+            return Ok(own);
+        }
+        (form_named_value(id, args, context)?, false, false)
+    };
+    Ok(ObjectInitializer::new(context)
+        .property(js_string!("value"), value, Attribute::all())
+        .property(js_string!("writable"), writable, Attribute::all())
+        .property(js_string!("enumerable"), enumerable, Attribute::all())
+        .property(js_string!("configurable"), true, Attribute::all())
+        .build()
+        .into())
+}
+
+fn exotic_keys(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (target, id, form) = exotic_element(args, context)?;
+    let count = exotic_members(id, form, context)?.len();
+    let names = if form { dom(context)?.borrow().doc.form_supported_names(id) } else { Vec::new() };
+    let is_index = |n: &str| n.parse::<usize>().is_ok_and(|i| i < count && i.to_string() == n);
+    let mut keys: Vec<JsValue> = (0..count).map(|i| js_str(&i.to_string())).collect();
+    keys.extend(names.iter().filter(|n| !is_index(n)).map(|n| js_str(n)));
+    let fns = reflect_fns(context)?;
+    let own = fns.own_keys.call(&JsValue::undefined(), &[target.into()], context)?;
+    let own = own.as_object().ok_or_else(illegal_invocation)?;
+    let length = own.get(js_string!("length"), context)?.to_length(context)?;
+    for i in 0..length {
+        let key = own.get(i, context)?;
+        if !key.as_string().is_some_and(|text| names.contains(&text.to_std_string_escaped())) {
+            keys.push(key);
+        }
+    }
+    Ok(JsArray::from_iter(keys, context).into())
+}
+
+/// Assigning to a form or select (WebIDL's `[[Set]]`): an index of a
+/// select is its options' setter; the rest is an ordinary assignment in
+/// which a supported index is a data property and the names are not
+/// seen.
+fn exotic_set(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (target, id, form) = exotic_element(args, context)?;
+    let receiver = args.get_or_undefined(3);
+    let same = match receiver.as_object() {
+        Some(r) => dom(context)?.borrow().wrappers.get(&id).is_some_and(|w| JsObject::equals(w, &r)),
+        None => false,
+    };
+    let index = collection_index(args, context)?;
+    if same && !form && let Some(i) = index {
+        set_option(id, i, args.get_or_undefined(2), context)?;
+        return Ok(true.into());
+    }
+    let member = match index {
+        Some(i) => exotic_members(id, form, context)?.get(i).copied(),
+        None => None,
+    };
+    let stand_in = match member {
+        Some(member) => {
+            let object = JsObject::with_null_proto();
+            object.set_prototype(target.prototype());
+            let value = wrap(member, context)?;
+            object.define_property_or_throw(
+                args.get_or_undefined(1).to_property_key(context)?,
+                boa_engine::property::PropertyDescriptor::builder().value(value).writable(!form).enumerable(true).configurable(true),
+                context,
+            )?;
+            object
+        }
+        None => target,
+    };
+    let fns = reflect_fns(context)?;
+    fns.set.call(
+        &JsValue::undefined(),
+        &[stand_in.into(), args.get_or_undefined(1).clone(), args.get_or_undefined(2).clone(), receiver.clone()],
+        context,
+    )
+}
+
+fn exotic_define(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (target, id, form) = exotic_element(args, context)?;
+    if let Some(i) = collection_index(args, context)? {
+        if form {
+            return Ok(false.into());
+        }
+        let Some(descriptor) = args.get_or_undefined(2).as_object() else { return Ok(false.into()) };
+        if !descriptor.has_property(js_string!("value"), context)? && !descriptor.has_property(js_string!("writable"), context)? {
+            return Ok(false.into());
+        }
+        let value = descriptor.get(js_string!("value"), context)?;
+        set_option(id, i, &value, context)?;
+        return Ok(true.into());
+    }
+    if form_supports(id, form, args, context)? {
+        return Ok(false.into());
+    }
+    let fns = reflect_fns(context)?;
+    fns.define.call(&JsValue::undefined(), &[target.into(), args.get_or_undefined(1).clone(), args.get_or_undefined(2).clone()], context)
+}
+
+fn exotic_delete(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (target, id, form) = exotic_element(args, context)?;
+    if let Some(i) = collection_index(args, context)? {
+        return Ok((i >= exotic_members(id, form, context)?.len()).into());
+    }
+    if form_name_visible(&target, id, form, args, context)? {
+        return Ok(false.into());
+    }
+    let fns = reflect_fns(context)?;
+    fns.delete.call(&JsValue::undefined(), &[target.into(), args.get_or_undefined(1).clone()], context)
+}
+
+/// The proxy scripts see a `form` or `select` element through: its
+/// indexed properties (a form's controls, a select's options), a form's
+/// named ones, a select's indexed setter.
+fn exotic_wrapper(target: JsObject, id: NodeId, context: &mut Context) -> JsResult<JsObject> {
+    let proxy: JsObject = JsProxy::builder(target)
+        .get(exotic_get)
+        .has(exotic_has)
+        .own_keys(exotic_keys)
+        .get_own_property_descriptor(exotic_descriptor)
+        .set(exotic_set)
+        .define_property(exotic_define)
+        .delete_property(exotic_delete)
+        .prevent_extensions(|_, _, _| Ok(false.into()))
+        .build(context)?
+        .into();
+    dom(context)?.borrow_mut().exotic.push((proxy.clone(), id));
+    Ok(proxy)
+}
+
+/// `HTMLFormControlsCollection.namedItem(name)`.
+fn controls_named_item(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (kind, members) = collection_parts(this, context)?;
+    if !kind.is_form_controls() {
+        return Err(illegal_invocation());
+    }
+    if args.is_empty() {
+        return Err(JsNativeError::typ()
+            .with_message("Failed to execute 'namedItem' on 'HTMLFormControlsCollection': 1 argument required, but only 0 present.")
+            .into());
+    }
+    let name = args.get_or_undefined(0).to_string(context)?.to_std_string_escaped();
+    Ok(collection_named(&kind, &members, &name, context)?.unwrap_or(JsValue::null()))
+}
+
+/// The radio buttons of a `RadioNodeList`, each with its `value`
+/// attribute.
+fn radio_buttons(this: &JsValue, context: &mut Context) -> JsResult<Vec<(NodeId, Option<String>)>> {
+    let (kind, members) = collection_parts(this, context)?;
+    if !matches!(kind, CollectionKind::Radio(..)) {
+        return Err(illegal_invocation());
+    }
+    let shared = dom(context)?;
+    let dom = shared.borrow();
+    Ok(members
+        .into_iter()
+        .filter(|&m| dom.doc.input_type(m) == Some(browser_dom::forms::InputType::Radio))
+        .map(|m| (m, dom.doc.element(m).and_then(|e| e.attr("value")).map(str::to_owned)))
+        .collect())
+}
+
+/// `RadioNodeList.value`: the value of the first checked radio button,
+/// "on" when it has no `value` attribute; empty when none is checked.
+fn radio_value_get(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let buttons = radio_buttons(this, context)?;
+    let shared = dom(context)?;
+    let dom = shared.borrow();
+    Ok(match buttons.into_iter().find(|(m, _)| dom.doc.checkedness(*m)) {
+        Some((_, value)) => js_str(value.as_deref().unwrap_or("on")),
+        None => js_str(""),
+    })
+}
+
+/// The setter: the first radio button whose `value` attribute is the new
+/// value (or, for "on", is absent) is checked.
+fn radio_value_set(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let buttons = radio_buttons(this, context)?;
+    let wanted = args.get_or_undefined(0).to_string(context)?.to_std_string_escaped();
+    let found = buttons.into_iter().find(|(_, value)| match value {
+        Some(v) => *v == wanted,
+        None => wanted == "on",
+    });
+    if let Some((button, _)) = found {
+        let shared = dom(context)?;
+        let mut dom = shared.borrow_mut();
+        dom.doc.set_checkedness(button, true, true);
+        dom.note_controls_changed();
+    }
+    Ok(JsValue::undefined())
+}
+
+/// `HTMLFormControlsCollection`, `HTMLOptionsCollection` (its members
+/// are `members.rs`'s) and `RadioNodeList`, under `HTMLCollection` and
+/// `NodeList`; and the private key of the collection proxies.
+pub(crate) fn register_form_collections(context: &mut Context) -> JsResult<()> {
+    let key = boa_engine::JsSymbol::new(Some(js_string!("collection target")))
+        .ok_or_else(|| JsNativeError::error().with_message("no symbol"))?;
+    dom(context)?.borrow_mut().collection_key = Some(key);
+    let pair = |context: &mut Context, node_list: bool| -> JsResult<(JsObject, JsObject)> {
+        let class = if node_list { context.get_global_class::<NodeListClass>() } else { context.get_global_class::<HtmlCollectionClass>() };
+        let class = class.ok_or_else(|| JsNativeError::typ().with_message("class not registered"))?;
+        Ok((class.prototype(), class.constructor()))
+    };
+    let html = pair(context, false)?;
+    let controls = crate::window::interface("HTMLFormControlsCollection", Some(html.clone()), context)?;
+    let options = crate::window::interface("HTMLOptionsCollection", Some(html), context)?;
+    let nodes = pair(context, true)?;
+    let radio = crate::window::interface("RadioNodeList", Some(nodes), context)?;
+    let named = boa_engine::object::FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(controls_named_item))
+        .name(js_string!("namedItem"))
+        .length(1)
+        .build();
+    controls.define_property_or_throw(
+        js_string!("namedItem"),
+        boa_engine::property::PropertyDescriptor::builder().value(named).writable(true).enumerable(true).configurable(true),
+        context,
+    )?;
+    let get = getter(context, "value", NativeFunction::from_fn_ptr(radio_value_get));
+    let set = setter(context, "value", NativeFunction::from_fn_ptr(radio_value_set));
+    radio.define_property_or_throw(
+        js_string!("value"),
+        boa_engine::property::PropertyDescriptor::builder().get(get).set(set).enumerable(true).configurable(true),
+        context,
+    )?;
+    dom(context)?.borrow_mut().collection_protos = Some([controls, options, radio]);
+    Ok(())
 }
 
 /// The members of the collection behind a trap's target, from the cache
@@ -3403,6 +3928,13 @@ fn collection_index(args: &[JsValue], context: &mut Context) -> JsResult<Option<
 
 fn collection_get(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let (target, members) = collection_of(args, context)?;
+    // The private key: the target itself, for a member called on the
+    // proxy (`collection_this`).
+    if let Some(symbol) = args.get_or_undefined(1).as_symbol()
+        && dom(context)?.borrow().collection_key.as_ref() == Some(&symbol)
+    {
+        return Ok(target.into());
+    }
     if let Some(i) = collection_index(args, context)? {
         return match members.get(i) {
             Some(&id) => wrap(id, context),
@@ -3410,33 +3942,168 @@ fn collection_get(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
         };
     }
     let key = args.get_or_undefined(1);
-    if !key.is_symbol() && key.to_string(context)?.to_std_string_escaped() == "length" {
-        return Ok((members.len() as i32).into());
-    }
     let name = (!key.is_symbol()).then(|| key.to_string(context).map(|s| s.to_std_string_escaped())).transpose()?;
     let key = key.to_property_key(context)?;
     // An `HTMLCollection`'s named properties (DOM §4.2.10.2): a member
     // whose `id`, or (an HTML element's) `name`, is the key, after the
     // interface's own properties.
-    let html = target
-        .downcast_ref::<CollectionTarget>()
-        .is_some_and(|d| !matches!(d.kind, CollectionKind::ChildNodes(_) | CollectionKind::Static(_) | CollectionKind::ByName(_)));
-    if html
+    let kind = target.downcast_ref::<CollectionTarget>().map(|d| d.kind.clone());
+    if let Some(kind) = kind.filter(|k| !k.is_node_list())
         && let Some(name) = name.filter(|n| !n.is_empty())
         && !target.has_property(key.clone(), context)?
+        && let Some(found) = collection_named(&kind, &members, &name, context)?
     {
-        let found = {
-            let shared = dom(context)?;
-            let dom = shared.borrow();
-            members.iter().copied().find(|&m| {
-                dom.doc.element(m).is_some_and(|e| e.id() == Some(&name) || (e.is_html() && e.attr("name") == Some(&name)))
-            })
-        };
-        if let Some(m) = found {
-            return wrap(m, context);
-        }
+        return Ok(found);
     }
     target.get(key, context)
+}
+
+/// The select of an options collection behind a trap's target.
+fn options_select(target: &JsObject, context: &mut Context) -> JsResult<Option<NodeId>> {
+    let node = match target.downcast_ref::<CollectionTarget>().map(|d| d.kind.clone()) {
+        Some(CollectionKind::SelectOptions(node)) => node,
+        _ => return Ok(None),
+    };
+    Ok(node.resolve(&dom(context)?.borrow().doc))
+}
+
+/// `HTMLOptionsCollection`'s indexed setter.
+fn set_option(select: NodeId, index: usize, value: &JsValue, context: &mut Context) -> JsResult<()> {
+    let Some(setter) = dom(context)?.borrow().option_setter.clone() else { return Ok(()) };
+    let select = wrap(select, context)?;
+    setter.call(&JsValue::undefined(), &[select, (index as f64).into(), value.clone()], context)?;
+    Ok(())
+}
+
+/// The supported property names of an `HTMLCollection` (DOM §4.2.10.2):
+/// each member's `id`, then its `name` when it is an HTML element, once
+/// each, in tree order. A `NodeList` has none.
+fn collection_names(target: &JsObject, members: &[NodeId], context: &mut Context) -> JsResult<Vec<String>> {
+    let node_list = target.downcast_ref::<CollectionTarget>().is_none_or(|d| d.kind.is_node_list());
+    if node_list {
+        return Ok(Vec::new());
+    }
+    let shared = dom(context)?;
+    let dom = shared.borrow();
+    let mut seen = std::collections::HashSet::new();
+    let mut names = Vec::new();
+    for &m in members {
+        let Some(e) = dom.doc.element(m) else { continue };
+        for name in [e.id(), e.is_html().then(|| e.attr("name")).flatten()].into_iter().flatten() {
+            if !name.is_empty() && seen.insert(name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// Whether the trap's key is a supported property name.
+fn collection_supports(target: &JsObject, members: &[NodeId], args: &[JsValue], context: &mut Context) -> JsResult<bool> {
+    let key = args.get_or_undefined(1);
+    if key.is_symbol() || target.downcast_ref::<CollectionTarget>().is_none_or(|d| d.kind.is_node_list()) {
+        return Ok(false);
+    }
+    let name = key.to_string(context)?.to_std_string_escaped();
+    if name.is_empty() {
+        return Ok(false);
+    }
+    let shared = dom(context)?;
+    let dom = shared.borrow();
+    Ok(members.iter().any(|&m| dom.doc.element(m).is_some_and(|e| answers_to(e, &name))))
+}
+
+/// The descriptor of the property the object behind the proxy has
+/// itself under the trap's key (something a script put on it).
+fn collection_own(target: &JsObject, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let fns = reflect_fns(context)?;
+    fns.descriptor.call(&JsValue::undefined(), &[target.clone().into(), args.get_or_undefined(1).clone()], context)
+}
+
+/// The named property visibility algorithm (WebIDL §3.9.8): a supported
+/// name nothing of the object or its prototypes has.
+fn collection_named_visible(target: &JsObject, members: &[NodeId], args: &[JsValue], context: &mut Context) -> JsResult<bool> {
+    if !collection_supports(target, members, args, context)? {
+        return Ok(false);
+    }
+    let key = args.get_or_undefined(1).to_property_key(context)?;
+    Ok(!target.has_property(key, context)?)
+}
+
+/// Assigning to a collection (WebIDL's legacy platform object `[[Set]]`):
+/// an index of an options collection is its setter; anything else is an
+/// ordinary assignment in which an index the collection has is a data
+/// property (read-only but for an options collection) and the names are
+/// not seen.
+fn collection_set(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (target, members) = collection_of(args, context)?;
+    let receiver = args.get_or_undefined(3);
+    let proxy = target.downcast_ref::<CollectionTarget>().and_then(|d| d.proxy.borrow().clone());
+    let same = match (receiver.as_object(), proxy) {
+        (Some(r), Some(p)) => JsObject::equals(&r, &p),
+        _ => false,
+    };
+    let index = collection_index(args, context)?;
+    let select = options_select(&target, context)?;
+    if same && let (Some(i), Some(select)) = (index, select) {
+        set_option(select, i, args.get_or_undefined(2), context)?;
+        return Ok(true.into());
+    }
+    let stand_in = match index.and_then(|i| members.get(i).copied()) {
+        Some(member) => {
+            let object = JsObject::with_null_proto();
+            object.set_prototype(target.prototype());
+            let value = wrap(member, context)?;
+            object.define_property_or_throw(
+                args.get_or_undefined(1).to_property_key(context)?,
+                boa_engine::property::PropertyDescriptor::builder().value(value).writable(select.is_some()).enumerable(true).configurable(true),
+                context,
+            )?;
+            object
+        }
+        None => target.clone(),
+    };
+    let fns = reflect_fns(context)?;
+    fns.set.call(
+        &JsValue::undefined(),
+        &[stand_in.into(), args.get_or_undefined(1).clone(), args.get_or_undefined(2).clone(), receiver.clone()],
+        context,
+    )
+}
+
+/// Defining on a collection: an index is the indexed setter with a data
+/// descriptor's value, and fails where there is no setter; a supported
+/// name cannot be defined over.
+fn collection_define(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (target, members) = collection_of(args, context)?;
+    if let Some(i) = collection_index(args, context)? {
+        let Some(select) = options_select(&target, context)? else { return Ok(false.into()) };
+        let Some(descriptor) = args.get_or_undefined(2).as_object() else { return Ok(false.into()) };
+        if !descriptor.has_property(js_string!("value"), context)? && !descriptor.has_property(js_string!("writable"), context)? {
+            return Ok(false.into());
+        }
+        let value = descriptor.get(js_string!("value"), context)?;
+        set_option(select, i, &value, context)?;
+        return Ok(true.into());
+    }
+    if collection_supports(&target, &members, args, context)? && collection_own(&target, args, context)?.is_undefined() {
+        return Ok(false.into());
+    }
+    let fns = reflect_fns(context)?;
+    fns.define.call(&JsValue::undefined(), &[target.into(), args.get_or_undefined(1).clone(), args.get_or_undefined(2).clone()], context)
+}
+
+/// Deleting from a collection: an index it has and a visible name stay.
+fn collection_delete(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (target, members) = collection_of(args, context)?;
+    if let Some(i) = collection_index(args, context)? {
+        return Ok((i >= members.len()).into());
+    }
+    if collection_own(&target, args, context)?.is_undefined() && collection_named_visible(&target, &members, args, context)? {
+        return Ok(false.into());
+    }
+    let fns = reflect_fns(context)?;
+    fns.delete.call(&JsValue::undefined(), &[target.into(), args.get_or_undefined(1).clone()], context)
 }
 
 fn collection_has(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -3444,39 +4111,62 @@ fn collection_has(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
     if let Some(i) = collection_index(args, context)? {
         return Ok((i < members.len()).into());
     }
-    let key = args.get_or_undefined(1);
-    if !key.is_symbol() && key.to_string(context)?.to_std_string_escaped() == "length" {
+    let key = args.get_or_undefined(1).to_property_key(context)?;
+    if target.has_property(key, context)? {
         return Ok(true.into());
     }
-    let key = key.to_property_key(context)?;
-    Ok(target.has_property(key, context)?.into())
+    Ok(collection_supports(&target, &members, args, context)?.into())
 }
 
+/// The own keys: the indices, the supported names, then what a script
+/// put on the object.
 fn collection_keys(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let (_, members) = collection_of(args, context)?;
+    let (target, members) = collection_of(args, context)?;
+    let names = collection_names(&target, &members, context)?;
     let mut keys: Vec<JsValue> = (0..members.len()).map(|i| js_str(&i.to_string())).collect();
-    keys.push(js_str("length"));
+    // A name that reads as an index the collection has is that index.
+    let is_index = |n: &str| n.parse::<usize>().is_ok_and(|i| i < members.len() && i.to_string() == n);
+    keys.extend(names.iter().filter(|n| !is_index(n)).map(|n| js_str(n)));
+    let fns = reflect_fns(context)?;
+    let own = fns.own_keys.call(&JsValue::undefined(), &[target.into()], context)?;
+    let own = own.as_object().ok_or_else(illegal_invocation)?;
+    let count = own.get(js_string!("length"), context)?.to_length(context)?;
+    for i in 0..count {
+        let key = own.get(i, context)?;
+        let listed = match key.as_string() {
+            Some(text) => names.contains(&text.to_std_string_escaped()),
+            None => false,
+        };
+        if !listed {
+            keys.push(key);
+        }
+    }
     Ok(JsArray::from_iter(keys, context).into())
 }
 
 fn collection_descriptor(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let (_, members) = collection_of(args, context)?;
-    let (value, enumerable) = if let Some(i) = collection_index(args, context)? {
+    let (target, members) = collection_of(args, context)?;
+    let (value, writable, enumerable) = if let Some(i) = collection_index(args, context)? {
         match members.get(i) {
-            Some(&id) => (wrap(id, context)?, true),
+            // An options collection's indices can be assigned.
+            Some(&id) => (wrap(id, context)?, options_select(&target, context)?.is_some(), true),
             None => return Ok(JsValue::undefined()),
         }
     } else {
-        let key = args.get_or_undefined(1);
-        if !key.is_symbol() && key.to_string(context)?.to_std_string_escaped() == "length" {
-            ((members.len() as i32).into(), false)
-        } else {
-            return Ok(JsValue::undefined());
+        let own = collection_own(&target, args, context)?;
+        if !own.is_undefined() || !collection_named_visible(&target, &members, args, context)? {
+            return Ok(own);
+        }
+        let kind = target.downcast_ref::<CollectionTarget>().map(|d| d.kind.clone()).ok_or_else(illegal_invocation)?;
+        let name = args.get_or_undefined(1).to_string(context)?.to_std_string_escaped();
+        match collection_named(&kind, &members, &name, context)? {
+            Some(value) => (value, false, false),
+            None => return Ok(JsValue::undefined()),
         }
     };
     Ok(ObjectInitializer::new(context)
         .property(js_string!("value"), value, Attribute::all())
-        .property(js_string!("writable"), false, Attribute::all())
+        .property(js_string!("writable"), writable, Attribute::all())
         .property(js_string!("enumerable"), enumerable, Attribute::all())
         .property(js_string!("configurable"), true, Attribute::all())
         .build()

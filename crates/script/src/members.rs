@@ -1891,7 +1891,7 @@ fn special(this: &JsValue, args: &[JsValue], at: &(usize, bool), context: &mut C
 /// The tree-editing members, over the DOM's own operations: each entry is
 /// `[interface, member, getter, setter, method, length]`, installed as
 /// native functions.
-const SCRIPTED: &str = r#"(function (document, fire, DataTransfer, DOMException, setTimeout) {
+const SCRIPTED: &str = r#"(function (document, fire, ownerOf, DataTransfer, DOMException, setTimeout) {
     const TE = TypeError, apply = Reflect.apply, describe = Object.getOwnPropertyDescriptor;
     const E = Element.prototype, N = Node.prototype;
     const get = function (proto, name) { return describe(proto, name).get; };
@@ -2051,44 +2051,74 @@ const SCRIPTED: &str = r#"(function (document, fire, DataTransfer, DOMException,
         }
         return null;
     });
-    method(SEL, 'add', 1, function (element, before) {
-        const select = el(this, 'select');
-        need(1, arguments.length, "'add' on 'HTMLSelectElement'");
-        if (!is(element, 'option', 'optgroup')) throw new TE("Failed to execute 'add' on 'HTMLSelectElement': The provided value is not of type '(HTMLOptGroupElement or HTMLOptionElement)'.");
-        let reference = null;
+    const createFragment = Document.prototype.createDocumentFragment, replaceChild = N.replaceChild;
+    const OC = 'HTMLOptionsCollection';
+    // `add(element, before)` of a select and of its options (HTML
+    // §2.6.4.3): `before` is an HTML element, or else a number.
+    function addOption(select, element, before, given, what) {
+        need(1, given, what);
+        if (!is(element, 'option', 'optgroup')) throw new TE("Failed to execute " + what + ": The provided value is not of type '(HTMLOptGroupElement or HTMLOptionElement)'.");
+        let reference = null, index = null;
         if (before !== undefined && before !== null) {
-            if (isObject(before)) {
-                if (localOf(before) === null) throw new TE("Failed to execute 'add' on 'HTMLSelectElement': The provided value is not of type '(HTMLElement or long)'.");
-                reference = before;
-            } else {
-                const found = apply(optionsOf, select, [])[before | 0];
-                reference = found === undefined ? null : found;
-            }
+            if (localOf(before) !== null) reference = before; else index = before | 0;
         }
-        if (apply(contains, element, [select])) throw new DOMException("Failed to execute 'add' on 'HTMLSelectElement': The new child element contains the parent.", 'HierarchyRequestError');
-        if (element === reference) return;
+        if (reference !== null && (reference === select || !apply(contains, select, [reference]))) throw new DOMException("Failed to execute " + what + ": The node before which the new node is to be inserted is not a descendant of this node.", 'NotFoundError');
+        if (apply(contains, element, [select])) throw new DOMException("Failed to execute " + what + ": The new child element contains the parent.", 'HierarchyRequestError');
+        if (index !== null) {
+            const found = apply(optionsOf, select, [])[index];
+            reference = found === undefined ? null : found;
+        }
         const parent = reference !== null ? apply(parentOf, reference, []) : select;
-        if (reference !== null && !apply(contains, select, [reference])) throw new DOMException("Failed to execute 'add' on 'HTMLSelectElement': The node before which the new node is to be inserted is not a descendant of this node.", 'NotFoundError');
         apply(insertBefore, parent, [element, reference]);
-    });
-    method(SEL, 'remove', 0, function (index) {
-        const select = el(this, 'select');
-        if (arguments.length === 0) { apply(removeSelf, select, []); return; }
+    }
+    function removeOption(select, index) {
         const found = apply(optionsOf, select, [])[index | 0];
         if (found !== undefined) drop(found);
-    });
-    out[out.length] = [SEL, 'length', function () { return apply(lengthOf, this, []); }, function (v) {
-        const select = el(this, 'select'), options = apply(optionsOf, select, []);
+    }
+    // New option elements go in as one fragment.
+    function appendOptions(select, count) {
+        const fragment = apply(createFragment, document, []);
+        for (let i = 0; i < count; i++) apply(appendChild, fragment, [make('option')]);
+        apply(appendChild, select, [fragment]);
+    }
+    function setLength(select, v) {
+        const options = apply(optionsOf, select, []);
         const wanted = v >>> 0, count = options.length;
-        if (wanted > 100000) return;
         if (wanted > count) {
-            for (let i = count; i < wanted; i++) apply(appendChild, select, [make('option')]);
+            if (wanted > 100000) return;
+            appendOptions(select, wanted - count);
         } else {
             const gone = [];
             for (let i = wanted; i < count; i++) gone[gone.length] = options[i];
             for (let i = 0; i < gone.length; i++) drop(gone[i]);
         }
-    }, null, 0, true];
+    }
+    const selectedIndex = describe(HTMLSelectElement.prototype, 'selectedIndex');
+    method(SEL, 'add', 1, function (element, before) { addOption(el(this, 'select'), element, before, arguments.length, "'add' on 'HTMLSelectElement'"); });
+    method(SEL, 'remove', 0, function (index) {
+        const select = el(this, 'select');
+        if (arguments.length === 0) { apply(removeSelf, select, []); return; }
+        removeOption(select, index);
+    });
+    out[out.length] = [SEL, 'length', function () { return apply(lengthOf, this, []); }, function (v) { setLength(el(this, 'select'), v); }, null, 0, true];
+    method(OC, 'add', 1, function (element, before) { addOption(ownerOf(this), element, before, arguments.length, "'add' on 'HTMLOptionsCollection'"); });
+    method(OC, 'remove', 1, function (index) {
+        const select = ownerOf(this);
+        need(1, arguments.length, "'remove' on 'HTMLOptionsCollection'");
+        removeOption(select, index);
+    });
+    accessor(OC, 'length', function () { return apply(lengthOf, ownerOf(this), []); }, function (v) { setLength(ownerOf(this), v); });
+    accessor(OC, 'selectedIndex', function () { return apply(selectedIndex.get, ownerOf(this), []); }, function (v) { apply(selectedIndex.set, ownerOf(this), [v]); });
+    // The indexed setter (`options[index] = option`).
+    out.setOption = function (select, index, value) {
+        if (value === null || value === undefined) { removeOption(select, index); return; }
+        if (!is(value, 'option')) throw new TE("Failed to set an indexed property [" + index + "] on 'HTMLOptionsCollection': Failed to convert value to 'HTMLOptionElement'.");
+        const options = apply(optionsOf, select, []), delta = index - options.length;
+        if (delta > 0) appendOptions(select, delta);
+        if (delta >= 0) { apply(appendChild, select, [value]); return; }
+        const old = options[index];
+        apply(replaceChild, apply(parentOf, old, []), [value, old]);
+    };
 
     // ----- meter and progress -----
     const FLOAT = /^[ \t\n\f\r]*([+-]?(?:\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?))/;
@@ -2102,9 +2132,9 @@ const SCRIPTED: &str = r#"(function (document, fire, DataTransfer, DOMException,
         return n === n && n !== Infinity && n !== -Infinity ? n : fallback;
     }
     function clamp(v, low, high) { return v < low ? low : v > high ? high : v; }
-    function double(v, what) {
+    function double(v, what, iface) {
         v = +v;
-        if (v !== v || v === Infinity || v === -Infinity) throw new TE("Failed to set the '" + what + "' property: The provided double value is non-finite.");
+        if (v !== v || v === Infinity || v === -Infinity) throw new TE("Failed to set the '" + what + "' property on '" + iface + "': The provided double value is non-finite.");
         return v;
     }
     function meter(e) {
@@ -2116,12 +2146,12 @@ const SCRIPTED: &str = r#"(function (document, fire, DataTransfer, DOMException,
     const meterParts = ['value', 'min', 'max', 'low', 'high', 'optimum'];
     for (let i = 0; i < meterParts.length; i++) {
         const name = meterParts[i];
-        accessor('HTMLMeterElement', name, function () { return meter(el(this, 'meter'))[name]; }, function (v) { el(this, 'meter'); apply(setAttribute, this, [name, '' + double(v, name)]); });
+        accessor('HTMLMeterElement', name, function () { return meter(el(this, 'meter'))[name]; }, function (v) { el(this, 'meter'); apply(setAttribute, this, [name, '' + double(v, name, 'HTMLMeterElement')]); });
     }
     function progressMax(e) { const m = number(e, 'max', 1); return m > 0 ? m : 1; }
     function progressValue(e) { const v = number(e, 'value', null); return v === null || v < 0 ? null : Math.min(v, progressMax(e)); }
-    accessor('HTMLProgressElement', 'value', function () { const v = progressValue(el(this, 'progress')); return v === null ? 0 : v; }, function (v) { el(this, 'progress'); apply(setAttribute, this, ['value', '' + double(v, 'value')]); });
-    accessor('HTMLProgressElement', 'max', function () { return progressMax(el(this, 'progress')); }, function (v) { el(this, 'progress'); v = double(v, 'max'); if (v > 0) apply(setAttribute, this, ['max', '' + v]); });
+    accessor('HTMLProgressElement', 'value', function () { const v = progressValue(el(this, 'progress')); return v === null ? 0 : v; }, function (v) { el(this, 'progress'); apply(setAttribute, this, ['value', '' + double(v, 'value', 'HTMLProgressElement')]); });
+    accessor('HTMLProgressElement', 'max', function () { return progressMax(el(this, 'progress')); }, function (v) { el(this, 'progress'); v = double(v, 'max', 'HTMLProgressElement'); if (v > 0) apply(setAttribute, this, ['max', '' + v]); });
     accessor('HTMLProgressElement', 'position', function () { const e = el(this, 'progress'), v = progressValue(e); return v === null ? -1 : v / progressMax(e); });
 
     // ----- output, title, files -----
@@ -2185,7 +2215,7 @@ const SCRIPTED: &str = r#"(function (document, fire, DataTransfer, DOMException,
     return out;
 })"#;
 
-fn interface_pair(name: &str, context: &mut Context) -> JsResult<Option<(JsObject, JsObject)>> {
+pub(crate) fn interface_pair(name: &str, context: &mut Context) -> JsResult<Option<(JsObject, JsObject)>> {
     let Some(constructor) = context.global_object().get(JsString::from(name), context)?.as_object() else { return Ok(None) };
     let Some(proto) = constructor.get(js_string!("prototype"), context)?.as_object() else { return Ok(None) };
     Ok(Some((proto, constructor)))
@@ -2268,7 +2298,9 @@ pub(crate) fn register(context: &mut Context) -> JsResult<()> {
     // The scripted members, each behind a native function.
     let global = context.global_object();
     let fire: JsValue = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(fire)).build().into();
-    let mut given = vec![global.get(js_string!("document"), context)?, fire];
+    crate::dom::register_form_collections(context)?;
+    let owner_of: JsValue = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(crate::dom::options_owner)).build().into();
+    let mut given = vec![global.get(js_string!("document"), context)?, fire, owner_of];
     for name in ["DataTransfer", "DOMException", "setTimeout"] {
         given.push(global.get(JsString::from(name), context)?);
     }
@@ -2276,6 +2308,15 @@ pub(crate) fn register(context: &mut Context) -> JsResult<()> {
     let Some(entries) = factory.as_object().map(|f| f.call(&JsValue::undefined(), &given, context)).transpose()?.and_then(|v| v.as_object()) else {
         return Ok(());
     };
+    dom(context)?.borrow_mut().option_setter = entries.get(js_string!("setOption"), context)?.as_object();
+    install(&entries, context)
+}
+
+/// Install scripted members: each entry of `entries` is `[interface,
+/// member, getter, setter, method, length, force]`, and becomes a native
+/// accessor or method of the interface's prototype (`force`: over one
+/// that is there already).
+pub(crate) fn install(entries: &JsObject, context: &mut Context) -> JsResult<()> {
     let count = entries.get(js_string!("length"), context)?.to_u32(context)?;
     for at in 0..count {
         let Some(entry) = entries.get(at, context)?.as_object() else { continue };

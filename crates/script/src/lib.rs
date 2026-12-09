@@ -56,6 +56,7 @@ mod observers;
 mod perf;
 mod reflect;
 mod scripts;
+mod sheets;
 mod sort;
 mod storage;
 mod urlapi;
@@ -1509,6 +1510,7 @@ fn register_window(context: &mut Context) -> JsResult<()> {
     window::register(context)?;
     focus::register(context)?;
     members::register(context)?;
+    sheets::register(context)?;
     observers::register(context)?;
     Ok(())
 }
@@ -1699,7 +1701,11 @@ impl ScriptHost {
     /// parser is still building it: nodes it may hold open are then
     /// detached rather than freed when a script removes them.
     pub fn lend_document(&mut self, doc: Document, parsing: bool, states: browser_style::ElementStates) {
-        self.dom.borrow_mut().lend(doc, parsing, states);
+        {
+            let mut dom = self.dom.borrow_mut();
+            dom.lend(doc, parsing, states);
+            dom.css.synced = None;
+        }
         // What the parser (or the tab) changed while the document was
         // away: records for the observers, delivered at this task's
         // microtask checkpoint.
@@ -1926,10 +1932,16 @@ impl ScriptHost {
     /// when the script changed the tree. Take it back with
     /// `reclaim_view` after the script.
     pub fn lend_view(&mut self, view: View) {
-        self.dom.borrow_mut().view = Some(view);
+        let mut dom = self.dom.borrow_mut();
+        dom.view = Some(view);
+        dom.css.synced = None;
     }
 
     pub fn reclaim_view(&mut self) -> Option<View> {
+        // The rules scripts changed go back with the sheets.
+        if let Err(err) = sheets::flush(&mut self.context) {
+            self.report_uncaught(&err);
+        }
         self.dom.borrow_mut().view.take()
     }
 
@@ -3540,6 +3552,66 @@ mod tests {
     }
 
     #[test]
+    fn form_collections_have_their_interfaces() {
+        let mut h = host();
+        h.lend_document(
+            browser_dom::parse_html(
+                b"<!DOCTYPE html><body><form id=f><input id=a name=g type=radio value=x><input id=b name=g type=radio><input id=c name=solo>\
+                  <fieldset id=fs><input name=q><input id=q></fieldset></form><select id=s><option id=o1 value=1>1<option name=o2 value=2>2</select>\
+                  <meter id=me></meter><form id=f2><input id=x1 name=action><input id=x2 name=dup><input name=dup><img id=pic name=shot></form></body>",
+            ),
+            false,
+            Default::default(),
+        );
+        let mut s = |src: &str| message_step(&mut h, src);
+        s("var L = []; function t(f) { try { f(); return 'ok' } catch (e) { return e.name } } var $ = id => document.getElementById(id);");
+        // HTMLFormControlsCollection and RadioNodeList.
+        assert_eq!(
+            s("var f = $('f'), E = f.elements, r = E.g; \
+               L.push(E instanceof HTMLFormControlsCollection, E instanceof HTMLCollection, Object.prototype.toString.call(E), r instanceof RadioNodeList, r instanceof NodeList, r.length, \
+                   r.value === '', ($('b').checked = true, r.value), (r.value = 'x', $('a').checked), r.value, (r.value = 'on', $('b').checked), E.namedItem('solo') === $('c'), \
+                   String(E.namedItem('zz')), t(() => E.namedItem()), f.g instanceof RadioNodeList, HTMLCollection.prototype.namedItem.call(E, 'g') === $('a'), \
+                   $('fs').elements instanceof HTMLFormControlsCollection, $('fs').elements.q.length, E.q instanceof RadioNodeList, ($('b').removeAttribute('name'), r.length), E.g === $('a'), \
+                   t(() => Object.getOwnPropertyDescriptor(RadioNodeList.prototype, 'value').get.call(E)))"),
+            "true|true|[object HTMLFormControlsCollection]|true|true|2|true|on|true|x|true|true|null|TypeError|true|true|true|2|true|1|true|TypeError"
+        );
+        // HTMLOptionsCollection, and a scripted member's message.
+        assert_eq!(
+            s("var se = $('s'), O = se.options; \
+               L.push(O instanceof HTMLOptionsCollection, O === se.options, O.length, (O.length = 4, se.length), (O[5] = new Option('n', 'n'), se.length), O[4].value === '', O[5].value, \
+                   (O[0] = null, se.length), O[0].value, (O.add(new Option('z', 'z'), 0), O[0].value), (O.remove(0), O[0].value), (O.selectedIndex = 1, se.selectedIndex), O.o2.value, \
+                   Object.getOwnPropertyDescriptor(O, 0).writable, delete O[0], t(() => { 'use strict'; O[0] = 5 }), t(() => { 'use strict'; E[0] = 5 }), \
+                   t(() => HTMLOptionsCollection.prototype.add.call(E, new Option())), (O[0] = new Option('r', 'r'), O[0].value), se.length, t(() => O.add(new Option(), document.body)), \
+                   (function () { try { $('me').value = NaN } catch (e) { return e.message } })())"),
+            "true|true|2|4|6|true|n|5|2|z|2|1|2|true|false|TypeError|TypeError|TypeError|r|5|NotFoundError|\
+             Failed to set the 'value' property on 'HTMLMeterElement': The provided double value is non-finite."
+        );
+        // The collections as legacy platform objects.
+        assert_eq!(
+            s("var NL = document.querySelectorAll('input'); \
+               L.push(Object.getOwnPropertyNames(E).includes('length'), 'length' in E, Object.getOwnPropertyDescriptor(HTMLCollection.prototype, 'length').get.call(E), \
+                   t(() => HTMLCollection.prototype.item.call(NL, 0)), t(() => NodeList.prototype.item.call(E, 0)), t(() => E.item()), E.item(1.9) === $('b'), E.item(-1) === null, \
+                   Object.getOwnPropertyNames(E).includes('solo'), Object.keys(E).includes('solo'), (E.zz = 7, E.zz), Object.getOwnPropertyDescriptor(E, 'zz').value, \
+                   (E.solo = 9, E.solo === $('c')), delete E.solo, delete E.zz, String(E.zz), t(() => Object.preventExtensions(E)), NodeList.prototype.forEach === Array.prototype.forEach, \
+                   NodeList.prototype.propertyIsEnumerable('forEach'), [...NL].length, [...E].length, Object.getOwnPropertyDescriptor(E, 'solo').enumerable, 'solo' in E, 'nope' in E, \
+                   t(() => { 'use strict'; E.solo = 1 }), Object.keys(NL).join(''), t(() => E.namedItem.call(NL, 'a')))"),
+            "false|true|6|TypeError|TypeError|TypeError|true|true|true|false|7|7|true|false|true|undefined|TypeError|true|true|8|6|false|true|false|TypeError|01234567|TypeError"
+        );
+        // A form's indexed and named properties (over its own members,
+        // with the past names map) and a select's indexed ones.
+        assert_eq!(
+            s("var f2 = $('f2'), x1 = $('x1'); \
+               L.push(f2.action === x1, f2[0] === x1, f2.length, f2.dup instanceof RadioNodeList, f2.dup.length, f2.shot === $('pic'), 'action' in f2, \
+                   Object.getOwnPropertyNames(f2).slice(0, 8).join(), Object.keys(f2).join(), f2.getAttribute('id'), (f2.action = '/z', f2.getAttribute('action')), \
+                   (x1.name = 'other', f2.action === x1), f2.other === x1, (x1.remove(), typeof f2.action), String(f2.other), (f2.appendChild(x1), f2.other === x1), \
+                   (f2.exp = 3, f2.exp), delete f2.other, t(() => { 'use strict'; f2[0] = 1 }), f2 === document.forms[1], f2 instanceof HTMLFormElement, \
+                   se[0] === O[0], (se[0] = new Option('q', 'q'), se[0].value), se.length, Object.keys(se).length, t(() => Object.preventExtensions(se)), se.item(0) === se[0], \
+                   $('s') === se, document.querySelector('select') === se)"),
+            "true|true|3|true|2|true|true|0,1,2,x1,action,x2,dup,pic|0,1,2|f2|/z|true|true|string|undefined|true|3|false|TypeError|true|true|true|q|5|5|TypeError|true|true|true"
+        );
+    }
+
+    #[test]
     fn message_channels_deliver_in_tasks_and_ports_transfer() {
         let mut h = host();
         h.lend_document(browser_dom::parse_html(b"<!DOCTYPE html><body><div id=d></div></body>"), false, Default::default());
@@ -4172,6 +4244,128 @@ mod tests {
             Ok("\"color: red; width: 10px !important;|color: red; width: 10px !important;\"")
         );
         assert!(!h.take_dom_mutated(), "a detached element is not on screen");
+    }
+
+    #[test]
+    fn style_sheets_and_their_rules_are_objects() {
+        let mut h = host();
+        let doc = browser_dom::parse_html(
+            b"<!DOCTYPE html><html><head><style id=s media='screen and (min-width:1px)' title=main>\
+            @import url(\"http://example.test/a.css\") print;\n\
+            @namespace svg url(http://www.w3.org/2000/svg);\n\
+            .a, b > c { color: RED; margin: 1px 2px }\n\
+            @media (min-width:100px) { .m { color: blue } @supports (display:grid) { .g { top: 0 } } }\n\
+            @font-face { font-family: F; src: url(http://example.test/f.woff2) }\n\
+            @keyframes spin { from { opacity: 0 } 50%, to { opacity: 1 } }\n\
+            @layer base, top;\n\
+            @layer base { .l { left: 0 } }\n\
+            @page :first { margin: 1in }\n\
+            @property --p { syntax: \"<length>\"; inherits: false; initial-value: 0px }\n\
+            @counter-style thumbs { system: cyclic; symbols: \"x\"; suffix: \" \" }\n\
+            @container card (min-width: 10px) { .c { right: 0 } }\n\
+            @scope (.s) to (.e) { .i { bottom: 0 } }\n\
+            @starting-style { .st { opacity: 0 } }\n\
+            </style><style id=t type='text/plain'>.x{}</style><link id=l rel=stylesheet href='http://example.test/x.css'>\
+            </head><body><div id=d class=a>t</div></body></html>",
+        );
+        h.lend_document(doc, false, Default::default());
+        let mut wrong = Vec::new();
+        let mut check = |h: &mut ScriptHost, src: &str, want: &str| {
+            let got = match h.eval_to_string(src) {
+                Ok(s) => s,
+                Err(e) => format!("threw {e}"),
+            };
+            let got = got.strip_prefix('"').and_then(|g| g.strip_suffix('"')).unwrap_or(&got).replace("\\n", "\n").replace("\\\"", "\"");
+            if got != want {
+                wrong.push(format!("{src}\n   got: {got}\n  want: {want}"));
+            }
+        };
+        let prelude = "var s = document.getElementById('s'), sh = s.sheet, R = sh.cssRules; var errs = f => { try { return String(f()) } catch (e) { return e.name } };";
+        check(&mut h, &format!("{prelude} [document.styleSheets instanceof StyleSheetList, document.styleSheets.length, document.styleSheets[0] === sh, document.styleSheets.item(0) === sh, \
+            document.styleSheets === document.styleSheets, sh instanceof CSSStyleSheet, sh instanceof StyleSheet, String(document.getElementById('t').sheet), String(document.getElementById('l').sheet), \
+            sh.ownerNode === s, String(sh.href), sh.title, sh.type, sh.media.mediaText, sh.media.length, sh.media[0], sh.media instanceof MediaList, sh.media === sh.media, sh.disabled, \
+            String(sh.parentStyleSheet), String(sh.ownerRule), R === sh.cssRules, R === sh.rules, R instanceof CSSRuleList, R.length].join('|')"),
+            "true|1|true|true|true|true|true|null|null|true|null|main|text/css|screen and (min-width: 1px)|1|screen and (min-width: 1px)|true|true|false|null|null|true|true|true|14");
+        check(&mut h, "[...R].map(r => r.constructor.name).join()",
+            "CSSImportRule,CSSNamespaceRule,CSSStyleRule,CSSMediaRule,CSSFontFaceRule,CSSKeyframesRule,CSSLayerStatementRule,CSSLayerBlockRule,CSSPageRule,CSSPropertyRule,CSSCounterStyleRule,CSSContainerRule,CSSScopeRule,CSSStartingStyleRule");
+        check(&mut h, "[...R].map(r => r.type).join()", "3,10,1,4,5,7,0,0,6,0,11,0,0,0");
+        check(&mut h, "[...R].map(r => r.cssText).join('\\n')",
+            "@import url(\"http://example.test/a.css\") print;\n\
+             @namespace svg url(\"http://www.w3.org/2000/svg\");\n\
+             .a, b > c { color: red; margin: 1px 2px; }\n\
+             @media (min-width: 100px) {\n  .m { color: blue; }\n  @supports (display:grid) {\n  .g { top: 0px; }\n}\n}\n\
+             @font-face { font-family: F; src: url(\"http://example.test/f.woff2\"); }\n\
+             @keyframes spin {\n  0% { opacity: 0; }\n  50%, 100% { opacity: 1; }\n}\n\
+             @layer base, top;\n\
+             @layer base {\n  .l { left: 0px; }\n}\n\
+             @page :first { margin: 1in; }\n\
+             @property --p { syntax: \"<length>\"; inherits: false; initial-value: 0px; }\n\
+             @counter-style thumbs { system: cyclic; symbols: \"x\"; suffix: \" \"; }\n\
+             @container card (min-width: 10px) {\n  .c { right: 0px; }\n}\n\
+             @scope (.s) to (.e) {\n  .i { bottom: 0px; }\n}\n\
+             @starting-style {\n  .st { opacity: 0; }\n}");
+        // Each rule's own members.
+        check(&mut h, "var im = R[0], ns = R[1], st = R[2], me = R[3], ff = R[4], kf = R[5], ls = R[6], lb = R[7], pg = R[8], pr = R[9], cs = R[10], co = R[11], sc = R[12], ss = R[13]; \
+            [im.href, im.media.mediaText, String(im.layerName), String(im.supportsText), im.parentStyleSheet === sh, String(im.parentRule), ns.namespaceURI, ns.prefix, \
+            st.selectorText, st.style.color, st.style.margin, st.style.length, st.style === st.style, st.style.parentRule === st, st.style instanceof CSSStyleDeclaration, st.cssRules.length, st instanceof CSSGroupingRule, \
+            me.conditionText, me.media.mediaText, me.cssRules.length, me.cssRules[1].conditionText, me.cssRules[1].parentRule === me, me.cssRules[1].cssRules[0].parentRule.parentRule === me, me.cssRules[1].cssRules[0].parentStyleSheet === sh, \
+            me instanceof CSSConditionRule, me instanceof CSSRule].join('|')",
+            "http://example.test/a.css|print|null|null|true|null|http://www.w3.org/2000/svg|svg|.a, b > c|red|1px 2px|5|true|true|true|0|true|(min-width: 100px)|(min-width: 100px)|2|(display:grid)|true|true|true|true|true");
+        check(&mut h, "[ff.style.fontFamily, ff.style.getPropertyValue('src'), ff.style.length, kf.name, kf.length, kf.cssRules.length, kf[0] === kf.cssRules[0], kf[0].keyText, kf[1].keyText, kf[1].style.opacity, kf[0] instanceof CSSKeyframeRule, kf[0].parentRule === kf, \
+            kf.findRule('from') === kf[0], kf.findRule(' 50% ,100%') === kf[1], String(kf.findRule('50%')), ls.nameList.join(), ls.nameList === ls.nameList, Object.isFrozen(ls.nameList), lb.name, lb.cssRules[0].selectorText, \
+            pg.selectorText, pg.style.marginTop, pr.name, pr.syntax, pr.inherits, pr.initialValue, cs.name, cs.system, cs.symbols, JSON.stringify(cs.suffix), JSON.stringify(cs.pad), co.containerName, co.containerQuery, co.conditionText, sc.start, sc.end, ss.cssRules.length].join('|')",
+            "F|url(\"http://example.test/f.woff2\")|2|spin|2|2|true|0%|50%, 100%|1|true|true|true|true|null|base,top|true|true|base|.l|:first|1in|--p|<length>|false|0px|thumbs|cyclic|\"x\"|\"\\\\\" \\\\\"\"|\"\"|card|(min-width: 10px)|card (min-width: 10px)|.s|.e|1");
+        check(&mut h, "[CSSRule.STYLE_RULE, CSSRule.CHARSET_RULE, CSSRule.IMPORT_RULE, CSSRule.MEDIA_RULE, CSSRule.FONT_FACE_RULE, CSSRule.PAGE_RULE, CSSRule.KEYFRAMES_RULE, CSSRule.KEYFRAME_RULE, CSSRule.MARGIN_RULE, CSSRule.NAMESPACE_RULE, \
+            CSSRule.COUNTER_STYLE_RULE, CSSRule.SUPPORTS_RULE, CSSRule.FONT_FEATURE_VALUES_RULE, st.STYLE_RULE, kf.KEYFRAMES_RULE, kf[0].type, errs(() => new CSSRule()), errs(() => new CSSStyleRule()), errs(() => CSSStyleSheet()), \
+            errs(() => Object.getOwnPropertyDescriptor(CSSRule.prototype, 'cssText').get.call({})), errs(() => Object.getOwnPropertyDescriptor(CSSStyleRule.prototype, 'selectorText').get.call(me)), errs(() => CSSStyleSheet.prototype.insertRule.call({}, 'a{}'))].join()",
+            "1,2,3,4,5,6,7,8,9,10,11,12,14,1,7,8,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError");
+        // The lists are indexed: no setter, no holes.
+        check(&mut h, "[0 in R, 14 in R, '13' in R, String(R[14]), String(R.item(14)), R.item(2) === st, Object.keys(R).length, (R[0] = 1, R[0] === im), delete R[0], delete R[99], errs(() => { 'use strict'; R[0] = 1 }), \
+            Object.getOwnPropertyDescriptor(R, 2).value === st, Object.getOwnPropertyDescriptor(R, 2).writable, errs(() => R.item()), Object.prototype.toString.call(R), Object.prototype.toString.call(sh), Object.prototype.toString.call(st), String(sh.media)].join('|')",
+            "true|false|true|undefined|null|true|14|true|false|true|TypeError|true|false|TypeError|[object CSSRuleList]|[object CSSStyleSheet]|[object CSSStyleRule]|screen and (min-width: 1px)");
+        // insertRule and deleteRule: where a rule may stand, and errors.
+        check(&mut h, "[sh.insertRule('.z { color: green }', 2), R.length, R[2].selectorText, R[3] === st, errs(() => sh.insertRule('.q{}', 99)), errs(() => sh.insertRule('}garbage', 2)), errs(() => sh.insertRule('.a{} .b{}', 2)), \
+            errs(() => sh.insertRule('@import url(b.css)', 5)), errs(() => sh.insertRule('.q{}', 0)), errs(() => sh.insertRule('@namespace url(x)', 1)), errs(() => sh.insertRule('.q{}', 1)), sh.insertRule('@import url(b.css);', 1), sh.insertRule('@layer zz;'), R[0].cssText, \
+            sh.insertRule('.last{}', R.length), errs(() => sh.insertRule()), errs(() => sh.deleteRule(99)), errs(() => sh.deleteRule(3)), R.length].join('|')",
+            "2|15|.z|true|IndexSizeError|SyntaxError|SyntaxError|HierarchyRequestError|HierarchyRequestError|InvalidStateError|HierarchyRequestError|1|0|@layer zz;|17|TypeError|IndexSizeError|InvalidStateError|18");
+        check(&mut h, "var z = R[4]; sh.deleteRule(4); sh.deleteRule(0); sh.deleteRule(1); sh.deleteRule(R.length - 1); [R.length, String(z.parentStyleSheet), String(z.parentRule), z.cssText, R[2] === st, sh.addRule('.ar', 'top: 1px'), R[R.length - 1].cssText, \
+            sh.addRule('.first', 'top: 2px', 2), R[2].selectorText, (sh.removeRule(2), R[2] === st), (sh.removeRule(R.length - 1), R.length)].join('|')",
+            "14|null|null|.z { color: green; }|true|-1|.ar { top: 1px; }|-1|.first|true|14");
+        check(&mut h, "[me.insertRule('.n { color: red }', 1), me.cssRules.length, me.cssRules[1].selectorText, me.cssRules[1].parentRule === me, errs(() => me.insertRule('@import url(x.css)')), errs(() => me.insertRule('@namespace url(x)')), errs(() => me.insertRule('.q{}', 9)), \
+            errs(() => me.insertRule('nope')), (me.deleteRule(0), me.cssRules.length), errs(() => me.deleteRule(5)), me.cssText].join('|')",
+            "1|3|.n|true|HierarchyRequestError|HierarchyRequestError|IndexSizeError|SyntaxError|2|IndexSizeError|@media (min-width: 100px) {\n  .n { color: red; }\n  @supports (display:grid) {\n  .g { top: 0px; }\n}\n}");
+        // Setters: selectors, declarations, media, keyframes.
+        check(&mut h, "st.selectorText = ' div.a ,  p '; var a = [st.selectorText]; st.selectorText = '!!'; a.push(st.selectorText); st.style.color = 'blue'; st.style.setProperty('top', '1px', 'important'); st.style.color = 'nope'; \
+            a.push(st.cssText); st.style.cssText = 'left: 2px; zzz: 1'; a.push(st.cssText); st.style = 'right: 3px'; a.push(st.cssText, st.style.removeProperty('right'), st.cssText, st.style.length); st.cssText = '.changed { }'; a.push(st.selectorText); a.join('|')",
+            "div.a, p|div.a, p|div.a, p { color: blue; margin: 1px 2px; top: 1px !important; }|div.a, p { left: 2px; }|div.a, p { right: 3px; }|3px|div.a, p { }|0|div.a, p");
+        check(&mut h, "me.media.mediaText = 'PRINT, (max-width:5px)'; var a = [me.media.mediaText, me.media.length, me.media[1], me.conditionText]; me.media.appendMedium('screen'); me.media.appendMedium('print'); a.push(me.media.mediaText); \
+            me.media.deleteMedium('PRINT'); a.push(me.media.mediaText, errs(() => me.media.deleteMedium('tv')), me.media.item(1), String(me.media.item(5))); me.media = 'all'; a.push(me.media.mediaText, me.cssText.split('\\n')[0]); \
+            me.media.mediaText = null; a.push(JSON.stringify(me.media.mediaText), me.media.length); sh.media.appendMedium('print'); a.push(sh.media.mediaText); sh.media = 'screen'; a.push(sh.media.mediaText, sh.media.length); a.join('|')",
+            "print, (max-width: 5px)|2|(max-width: 5px)|print, (max-width: 5px)|print, (max-width: 5px), screen|(max-width: 5px), screen|NotFoundError|screen|null|all|@media all {|\"\"|0|screen and (min-width: 1px), print|screen|1");
+        check(&mut h, "kf.name = 'turn'; kf.appendRule('25% { opacity: .5 }'); kf.appendRule('nonsense'); var a = [kf.name, kf.length, kf[2].keyText, kf[2].parentRule === kf, kf[2].cssText]; kf[2].keyText = 'to, 10%'; a.push(kf[2].keyText, errs(() => { kf[2].keyText = 'x' }), kf[2].keyText); \
+            kf[0].style.opacity = '0.25'; kf.deleteRule('100%,10%'); kf.deleteRule('77%'); a.push(kf.length, kf.cssText); a.join('|')",
+            "turn|3|25%|true|25% { opacity: 0.5; }|100%, 10%|SyntaxError|100%, 10%|2|@keyframes turn {\n  0% { opacity: 0.25; }\n  50%, 100% { opacity: 1; }\n}");
+        check(&mut h, "ff.style.fontFamily = '\"G H\"'; ff.style.setProperty('font-weight', '700'); ff.style.setProperty('color', 'red'); var a = [ff.cssText, ff.style.length]; ff.style.removeProperty('font-weight'); a.push(ff.style.length); \
+            cs.system = 'numeric'; cs.name = 'none'; cs.name = 'hands'; pg.selectorText = ':left'; pg.style.marginTop = '2in'; a.push(cs.cssText, pg.cssText); a.join('|')",
+            "@font-face { font-family: \"G H\"; src: url(\"http://example.test/f.woff2\"); font-weight: 700; }|3|2|@counter-style hands { system: numeric; symbols: \"x\"; suffix: \" \"; }|@page :left { margin: 2in 1in 1in; }");
+        // Disabling; the element's own `disabled`.
+        check(&mut h, "var a = [s.disabled]; sh.disabled = true; a.push(sh.disabled, s.disabled); s.disabled = false; a.push(sh.disabled, document.getElementById('t').disabled, (document.getElementById('t').disabled = true, document.getElementById('t').disabled)); a.join('|')",
+            "false|true|true|false|false|false");
+        // Constructed sheets and the document's adopted ones.
+        check(&mut h, "var c = new CSSStyleSheet({ media: 'print', disabled: true }), c2 = new CSSStyleSheet(); class Mine extends CSSStyleSheet {}; var c3 = new Mine(); \
+            [c instanceof CSSStyleSheet, c.media.mediaText, c.disabled, String(c.ownerNode), String(c.href), String(c.title), c.cssRules.length, c2.disabled, JSON.stringify(c2.media.mediaText), c3 instanceof Mine, c3 instanceof CSSStyleSheet, \
+            (c.replaceSync('@import url(x.css); .r { color: red } @media print { .p { top: 0 } }'), c.cssRules.length), c.cssRules[0].cssText, c.cssRules[0].parentStyleSheet === c, errs(() => c.insertRule('@import url(y.css);')), c.insertRule('.i{}', 2), \
+            errs(() => sh.replaceSync('')), errs(() => new CSSStyleSheet({ baseURL: 'http://[' })), errs(() => new CSSStyleSheet(5)), c.replace('.x{}') instanceof Promise, c.cssRules.length, c.cssRules[0].selectorText, sh.replace('') instanceof Promise].join('|')",
+            "true|print|true|null|null|null|0|false|\"\"|true|true|2|.r { color: red; }|true|SyntaxError|2|NotAllowedError|NotAllowedError|TypeError|true|1|.x|true");
+        check(&mut h, "var ad = document.adoptedStyleSheets; var a = [Array.isArray(ad), ad.length, ad === document.adoptedStyleSheets]; document.adoptedStyleSheets = [c, c2]; a.push(ad.length, ad[0] === c, document.adoptedStyleSheets === ad); ad.push(c3); a.push(ad.length, ad[2] === c3); \
+            a.push(errs(() => ad.push(sh)), errs(() => ad.push({})), errs(() => { document.adoptedStyleSheets = [sh] }), errs(() => { document.adoptedStyleSheets = 5 }), ad.length); ad.pop(); ad.length = 1; a.push(ad.length, ad[0] === c, document.styleSheets.length); \
+            document.adoptedStyleSheets = []; a.push(ad.length); a.join('|')",
+            "true|0|true|2|true|true|3|true|NotAllowedError|TypeError|NotAllowedError|TypeError|3|1|true|1|0");
+        // A sheet whose element left the document keeps its rules and has
+        // no owner; the element has no sheet.
+        check(&mut h, "s.remove(); [String(s.sheet), String(sh.ownerNode), sh.cssRules === R, R.length, st.parentStyleSheet === sh, document.styleSheets.length, String(document.styleSheets[0]), s.disabled].join('|')",
+            "null|null|true|14|true|0|undefined|false");
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n\n"));
     }
 
     // ----- "Working sites first" line 7 -----

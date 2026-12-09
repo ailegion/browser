@@ -334,6 +334,10 @@ pub struct Document {
     /// Elements the parser associated with a form through its form
     /// element pointer, while they stay where it put them.
     parser_forms: std::collections::HashMap<NodeId, NodeId>,
+    /// Each form's past names map (HTML §4.10.3): the names its named
+    /// getter answered with one element, oldest first, until that
+    /// element's form owner changes.
+    past_names: std::collections::HashMap<NodeId, Vec<(String, NodeId)>>,
     /// Selects whose list of options changed and radios that became
     /// connected, for `settle_forms`.
     pending_selects: Vec<NodeId>,
@@ -413,6 +417,7 @@ impl Document {
             controls: Default::default(),
             forms_seen: false,
             parser_forms: Default::default(),
+            past_names: Default::default(),
             pending_selects: Vec::new(),
             pending_radios: Vec::new(),
             controls_changed: Vec::new(),
@@ -1394,6 +1399,7 @@ impl Document {
             self.images.remove(&n);
             self.controls.remove(&n);
             self.parser_forms.remove(&n);
+            self.past_names.remove(&n);
             self.style_bases.remove(&n);
             self.link_bases.remove(&n);
             self.sheet_bases.remove(&n);

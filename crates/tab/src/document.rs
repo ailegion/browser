@@ -34,11 +34,9 @@ use browser_script::{
 
 use crate::scriptnet::{Action, BlockingNet, Job, SharedPreflights};
 use crate::storage::{OriginStorage, StorageChange, TabStores};
-use browser_style::media::MediaQueryList;
-use browser_style::ua::ua_stylesheet;
 use browser_style::{
-    ElementStates, InteractionDeps, Origin, Reach, Rule, StateChange, StateKind, StyleMap, Stylesheet, Stylist,
-    compute_styles_with, restyle,
+    ElementStates, InteractionDeps, Origin, Reach, StateChange, StateKind, StyleMap, Stylesheet, Stylist, compute_styles_with,
+    restyle,
 };
 use html5ever::{local_name, ns};
 use url::Url;
@@ -53,9 +51,6 @@ mod user_events;
 use editing::Composition;
 use scrolling::{AnimationKind, BarRepeat, KeyScroll, Latch, Pan, Reveal, ScrollAnimation, ScrollDrag, ScrollTarget, element_rect};
 use user_events::{Modifiers, button_bit};
-
-/// Nested `@import` depth allowed.
-const MAX_IMPORT_DEPTH: u8 = 6;
 
 enum PendingKind {
     Main,
@@ -499,25 +494,6 @@ struct Find {
     current_ranges: SelectionRanges,
 }
 
-/// One author stylesheet in cascade order, possibly still loading.
-struct SheetSlot {
-    /// The `<style>` or `<link>` element the sheet comes from; an
-    /// `@import`'s slot carries its importer's, so they go together.
-    source: NodeId,
-    url: Option<Url>,
-    media: MediaQueryList,
-    /// Hash of a `<style>`'s text, so an edit by script is noticed.
-    text_hash: u64,
-    sheet: Option<Arc<Stylesheet>>,
-}
-
-fn text_hash(text: &str) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    text.hash(&mut h);
-    h.finish()
-}
-
 pub(crate) struct TabState {
     id: TabId,
     net: Arc<NetService>,
@@ -537,7 +513,13 @@ pub(crate) struct TabState {
     nav: Option<PendingNav>,
     next_request: u64,
     pending: HashMap<RequestId, Pending>,
-    sheets: Vec<SheetSlot>,
+    /// The document's style sheets (the external ones already parsed
+    /// among them, by URL, so a script that adds a `<link>` again does
+    /// not fetch again). Lent to the script host with the view.
+    sheets: browser_style::SheetList,
+    /// The sheets of the document being parsed, as its scripts see and
+    /// change them (the CSSOM); they become `sheets` when it is set.
+    parser_sheets: browser_style::SheetList,
     fetched_urls: std::collections::HashSet<Url>,
     /// Image URLs fetched or being fetched for the current document's
     /// `<img>` elements (one fetch per URL).
@@ -552,9 +534,6 @@ pub(crate) struct TabState {
     /// Image fetches that wait for their `<img>` to be rendered (one that
     /// allows auto-sizes, lazily loaded), with the URL they fetch.
     deferred_images: Vec<(NodeId, Url, ReferrerPolicy)>,
-    /// External sheets already parsed, by URL, so a script that adds a
-    /// `<link>` or `<style>` again does not fetch again.
-    loaded_sheets: std::collections::HashMap<Url, Arc<Stylesheet>>,
     images: ImageStore,
     web_fonts: WebFonts,
     /// How the current document's sub-resources use the HTTP cache: a
@@ -942,13 +921,13 @@ impl TabState {
             nav: None,
             next_request: 1,
             pending: HashMap::new(),
-            sheets: Vec::new(),
+            sheets: Default::default(),
+            parser_sheets: Default::default(),
             fetched_urls: Default::default(),
             fetched_images: Default::default(),
             wanted_images: Default::default(),
             failed_images: Default::default(),
             deferred_images: Vec::new(),
-            loaded_sheets: Default::default(),
             images: ImageStore::new(),
             web_fonts: WebFonts::default(),
             doc_cache: CacheMode::Default,
@@ -3840,6 +3819,8 @@ impl TabState {
             let parser = HtmlParser::with_charset(Some(final_url), charset.as_deref());
             parser.document_mut().referrer_policy = self.doc_header_policy;
             self.parser = Some(parser);
+            // A new document: its sheets start empty.
+            self.parser_sheets = Default::default();
         }
         // Other types are wrapped when the body completes.
     }
@@ -3906,18 +3887,23 @@ impl TabState {
                         policy: ReferrerPolicy::from_headers(p.headers.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
                     };
                     let sheet = Arc::new(Stylesheet::parse_external(&css, Origin::Author, &url, referrer));
-                    self.loaded_sheets.insert(url.clone(), sheet.clone());
-                    // Every slot waiting for this URL (a script may have
-                    // added the same link twice). Imports are inserted
-                    // before a slot, moving it, so each is found afresh.
-                    while let Some(slot) = self
-                        .sheets
-                        .iter()
-                        .position(|s| s.url.as_ref() == Some(&url) && s.sheet.is_none())
-                    {
-                        let slot = slot + self.queue_imports(slot, &sheet, depth);
-                        self.sheets[slot].sheet = Some(sheet.clone());
-                    }
+                    // Whether a script may read the sheet's rules (the
+                    // CSSOM's origin-clean flag): one from the document's
+                    // origin, or one a `crossorigin` link asked for that
+                    // the response allows the document to read.
+                    let cors_link = self.sheets.slots.iter().any(|s| {
+                        s.url.as_ref() == Some(&url)
+                            && s.sheet.is_none()
+                            && self.doc.as_ref().and_then(|d| d.element(s.source)).is_some_and(|e| e.attr("crossorigin").is_some())
+                    });
+                    let clean = self.cors_allows(&url, p.final_url.as_ref(), if cors_link { &p.headers } else { &[] });
+                    // Every slot waiting for this URL takes it (a script
+                    // may have added the same link twice), each with the
+                    // slots of the sheet's imports before it.
+                    let _ = depth;
+                    self.sheets.fill(&url, sheet, clean);
+                    self.sheets.changed = false;
+                    self.load_sheets();
                     self.want_style("stylesheet arrived");
                 }
             }
@@ -4090,9 +4076,12 @@ impl TabState {
     /// while it parsed (kept); else a document made here, replacing what
     /// was before.
     fn set_document(&mut self, doc: Document, from_parser: bool) {
-        self.sheets.clear();
+        // The sheets its scripts saw while it parsed stay the document's
+        // (a rule a script inserted is still there); nothing of the
+        // document before is kept.
+        self.sheets = if from_parser { std::mem::take(&mut self.parser_sheets) } else { Default::default() };
+        self.parser_sheets = Default::default();
         self.fetched_urls.clear();
-        self.loaded_sheets.clear();
         if from_parser {
             let wanted = &self.wanted_images;
             self.images.retain(|u| wanted.contains(u));
@@ -4266,7 +4255,8 @@ impl TabState {
             view.forget_rects();
         }
         view.deps = std::mem::take(&mut self.deps);
-        view.loaded_sheets = std::mem::take(&mut self.loaded_sheets);
+        // The sheets of the document lent.
+        view.sheets = std::mem::take(if parsing { &mut self.parser_sheets } else { &mut self.sheets });
         view.images = self.image_sizes.clone();
         let fresh = !parsing && !self.needs_style && !self.needs_layout && view.layout.is_some();
         view.clean_generation = if fresh { Some(host.generation()) } else { None };
@@ -4299,10 +4289,17 @@ impl TabState {
         self.layout = view.layout.take();
         self.scrolls = std::mem::take(&mut view.element_scrolls);
         self.deps = std::mem::take(&mut view.deps);
-        self.loaded_sheets = std::mem::take(&mut view.loaded_sheets);
+        *(if parsing { &mut self.parser_sheets } else { &mut self.sheets }) = std::mem::take(&mut view.sheets);
+        let generation = host.generation();
+        // A script changed a sheet through the CSSOM (or the view found a
+        // new one): the cascade runs again, and what the sheets now
+        // import is fetched.
+        if !parsing && std::mem::take(&mut self.sheets.changed) {
+            self.load_sheets();
+            self.want_style("a script changed the stylesheets");
+        }
         // A layout the script forced that nothing changed after is the
         // layout the tab would compute next: keep it.
-        let generation = host.generation();
         if view.recomputed && view.clean_generation == Some(generation) && !parsing {
             self.needs_style = false;
             self.needs_layout = false;
@@ -5035,139 +5032,37 @@ impl TabState {
     /// is parsed, an external one fetched unless already loaded), and the
     /// slots of a removed element go.
     fn sync_stylesheets(&mut self) {
-        enum Source {
-            /// The text, and the base URL it was set under.
-            Inline(String, Option<Url>),
-            Link(Url),
-        }
         let Some(doc) = &self.doc else { return };
-        let mut found: Vec<(NodeId, MediaQueryList, Source)> = Vec::new();
-        for id in doc.descendants(doc.root()) {
-            let Some(e) = doc.element(id) else { continue };
-            if e.name.ns != ns!(html) {
-                continue;
-            }
-            let media = parse_media_attr(e.attr("media"));
-            if e.name.local == local_name!("style") {
-                found.push((id, media, Source::Inline(doc.text_content(id), doc.sheet_base(id).cloned())));
-            } else if e.name.local == local_name!("link") {
-                let rel = e.attr("rel").unwrap_or("");
-                let is_sheet = rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("stylesheet"));
-                let alternate = rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("alternate"));
-                if is_sheet && !alternate
-                    && let Some(href) = e.attr("href")
-                    && let Some(url) = doc.link_url(id, href)
-                {
-                    found.push((id, media, Source::Link(url)));
-                }
-            }
-        }
-        let mut by_source: std::collections::HashMap<NodeId, Vec<SheetSlot>> = std::collections::HashMap::new();
-        for slot in std::mem::take(&mut self.sheets) {
-            by_source.entry(slot.source).or_default().push(slot);
-        }
-        let mut changed = false;
-        for (node, media, source) in found {
-            // The element's own slot is the last of its group; its
-            // imports come before it.
-            let mut same = by_source.remove(&node).unwrap_or_default();
-            let unchanged = same.last().is_some_and(|main| {
-                main.media == media
-                    && match &source {
-                        Source::Inline(css, base) => main.url == *base && main.text_hash == text_hash(css),
-                        Source::Link(url) => main.url.as_ref() == Some(url),
-                    }
-            });
-            if unchanged {
-                self.sheets.append(&mut same);
-                continue;
-            }
-            changed = true;
-            match source {
-                Source::Inline(css, base) => {
-                    tracing::debug!(tab = self.id.0, "inline stylesheet:\n{css}");
-                    let sheet = Stylesheet::parse_with_base(&css, Origin::Author, base.as_ref());
-                    let slot = self.sheets.len();
-                    self.sheets.push(SheetSlot {
-                        source: node,
-                        url: base.clone(),
-                        media,
-                        text_hash: text_hash(&css),
-                        sheet: None,
-                    });
-                    let slot = slot + self.queue_imports(slot, &sheet, 0);
-                    self.sheets[slot].sheet = Some(Arc::new(sheet));
-                }
-                Source::Link(url) => {
-                    let slot = self.sheets.len();
-                    self.sheets.push(SheetSlot {
-                        source: node,
-                        url: Some(url.clone()),
-                        media,
-                        text_hash: 0,
-                        sheet: None,
-                    });
-                    // The `<link>`'s `referrerpolicy`.
-                    let referrer = self.element_referrer(Some(node));
-                    self.load_external_sheet(slot, url, 0, referrer);
-                }
-            }
-        }
-        // Whatever is left belonged to elements that are gone (or were
-        // replaced above); a fetch still in flight for them finds no
-        // empty slot with its URL and is dropped.
-        if !by_source.is_empty() {
-            changed = true;
-        }
-        if changed {
+        self.sheets.sync(doc);
+        // A slot may wait from before (one a script's view made while
+        // the document parsed).
+        self.load_sheets();
+        if std::mem::take(&mut self.sheets.changed) {
             self.want_style("document's stylesheets changed");
         }
     }
 
-    /// Fill `slot` with the sheet at `url`: from the loaded sheets if it
-    /// came before, else by fetching it (once; a second slot with the
-    /// same URL is filled when the response comes).
-    fn load_external_sheet(&mut self, slot: usize, url: Url, depth: u8, referrer: Option<RequestReferrer>) {
-        if let Some(sheet) = self.loaded_sheets.get(&url).cloned() {
-            let slot = slot + self.queue_imports(slot, &sheet, depth);
-            self.sheets[slot].sheet = Some(sheet);
-            return;
-        }
-        if self.fetched_urls.insert(url.clone()) {
+    /// Fetch every sheet a slot still waits for (once per URL; each slot
+    /// with the URL is filled when the response comes).
+    fn load_sheets(&mut self) {
+        for (id, url, depth) in self.sheets.unloaded() {
+            if !self.fetched_urls.insert(url.clone()) {
+                continue;
+            }
+            let Some(slot) = self.sheets.slot(id) else { continue };
+            // A `<link>`'s `Referer` follows its `referrerpolicy`; an
+            // `@import`'s is its importing sheet's (the document's for an
+            // inline one).
+            let referrer = match slot.parent {
+                None => self.element_referrer(Some(slot.source)),
+                Some(parent) => {
+                    let sheet_referrer = self.sheets.slot(parent).and_then(|p| p.sheet.as_ref()).and_then(|s| s.referrer.clone());
+                    self.css_referrer(sheet_referrer.as_deref())
+                }
+            };
             let request = self.subresource(url.clone(), referrer);
             self.fetch(request, PendingKind::Stylesheet { url, depth });
         }
-    }
-
-    /// Insert slots for a sheet's `@import`s before it and fill or fetch
-    /// them. Returns how many slots were inserted before `slot`.
-    fn queue_imports(&mut self, slot: usize, sheet: &Stylesheet, depth: u8) -> usize {
-        if depth >= MAX_IMPORT_DEPTH || sheet.imports.is_empty() {
-            return 0;
-        }
-        let source = self.sheets[slot].source;
-        let mut insert_at = slot;
-        for (href, media) in &sheet.imports {
-            let Ok(url) = Url::parse(href) else { continue };
-            self.sheets.insert(
-                insert_at,
-                SheetSlot {
-                    source,
-                    url: Some(url.clone()),
-                    media: media.clone(),
-                    text_hash: 0,
-                    sheet: None,
-                },
-            );
-            let before = self.sheets.len();
-            // An `@import`'s `Referer` is its importing sheet's (the
-            // document's for an inline one).
-            let referrer = self.css_referrer(sheet.referrer.as_deref());
-            self.load_external_sheet(insert_at, url, depth + 1, referrer);
-            // A loaded import may have inserted its own imports before it.
-            insert_at += 1 + (self.sheets.len() - before);
-        }
-        insert_at - slot
     }
 
     // ----- images ("Working sites first" 6m) -----
@@ -5934,24 +5829,7 @@ impl TabState {
     // ----- rendering -----
 
     fn stylist(&self) -> Stylist {
-        let mut stylist = Stylist::new();
-        stylist.add_sheet(ua_stylesheet());
-        for slot in &self.sheets {
-            let Some(sheet) = &slot.sheet else { continue };
-            // A `media` attribute wraps the whole sheet.
-            let sheet = if slot.media == MediaQueryList::all() {
-                sheet.clone()
-            } else {
-                Arc::new(Stylesheet {
-                    origin: Origin::Author,
-                    rules: vec![Rule::Media(slot.media.clone(), sheet.rules.clone())],
-                    imports: Vec::new(),
-                    referrer: sheet.referrer.clone(),
-                })
-            };
-            stylist.add_sheet(sheet);
-        }
-        stylist
+        self.sheets.stylist()
     }
 
     /// Called after each batch of events: do the work that is due.
@@ -6200,13 +6078,6 @@ impl TabState {
         self.perf.paints += 1;
         (self.output)(self.id, TabOutput::Frame(scene));
         self.frame_in_flight = true;
-    }
-}
-
-fn parse_media_attr(attr: Option<&str>) -> MediaQueryList {
-    match attr {
-        Some(s) => MediaQueryList::parse_str(s),
-        None => MediaQueryList::all(),
     }
 }
 
@@ -7804,7 +7675,40 @@ mod tests {
         h.pump();
         h.pump_until(|h| h.rect_of(p).height == 70.0);
         assert_eq!(h.rect_of(q).height, 30.0);
-        assert_eq!(h.state.sheets.len(), 3, "import, its style, the link");
+        assert_eq!(h.state.sheets.slots.len(), 3, "import, its style, the link");
+
+        // The sheets as objects (roadmap 19b): a rule a script inserts,
+        // edits or removes, a sheet it disables, an imported sheet's rule
+        // and an adopted sheet all restyle, and computed style sees the
+        // change at once.
+        let plain = {
+            run_js(&mut h, "var ls = document.querySelector('link').sheet; ls.disabled = true;");
+            h.pump();
+            h.rect_of(p).height
+        };
+        assert!(plain != 70.0, "a disabled sheet does not apply");
+        run_js(
+            &mut h,
+            "ls.disabled = false; var imp = document.styleSheets[0].cssRules[0].styleSheet; \
+             if (document.styleSheets.length === 2 && document.styleSheets[1] === ls && ls.href.endsWith('/ext.css') && ls.cssRules[0].selectorText === '#p' \
+                 && imp.cssRules[0].selectorText === '#q' && imp.ownerRule === document.styleSheets[0].cssRules[0] && imp.parentStyleSheet === document.styleSheets[0]) \
+               ls.insertRule('#p { height: 80px }', 1); \
+             if (getComputedStyle(document.getElementById('p')).height === '80px') ls.cssRules[1].style.height = '81px';",
+        );
+        h.pump();
+        assert_eq!(h.rect_of(p).height, 81.0, "the inserted rule applies, and its edited declaration");
+        run_js(&mut h, "imp.cssRules[0].style.height = '33px';");
+        h.pump();
+        assert_eq!((h.rect_of(p).height, h.rect_of(q).height), (81.0, 33.0), "an imported sheet's rule");
+        run_js(&mut h, "var c = new CSSStyleSheet(); c.replaceSync('#q { height: 44px }'); document.adoptedStyleSheets = [c];");
+        h.pump();
+        assert_eq!(h.rect_of(q).height, 44.0, "an adopted sheet applies after the document's");
+        run_js(&mut h, "c.deleteRule(0); ls.cssRules[1].selectorText = '#q';");
+        h.pump();
+        assert_eq!((h.rect_of(p).height, h.rect_of(q).height), (70.0, 81.0), "a removed rule, a changed selector");
+        run_js(&mut h, "ls.cssRules[1].parentStyleSheet.media.mediaText = 'print';");
+        h.pump();
+        assert_eq!((h.rect_of(p).height == 70.0, h.rect_of(q).height), (false, 33.0), "a sheet whose media no longer match");
     }
 
     #[test]

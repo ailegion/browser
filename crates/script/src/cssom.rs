@@ -38,7 +38,8 @@ use browser_style::{
     serialize_declared, serialize_shorthand, shorthand_longhands,
 };
 
-use crate::dom::{Dom, DomNode, dom, dom_exception, illegal_invocation};
+use crate::dom::{Dom, dom, dom_exception, illegal_invocation};
+use crate::sheets::RulePayload;
 use crate::view::{View, with_layout_states};
 use crate::{getter, js_str, setter};
 
@@ -118,6 +119,9 @@ enum StyleKind {
     Computed(Option<Pseudo>),
     /// `getComputedStyle` of an unknown pseudo-element: empty, read-only.
     Empty,
+    /// A rule's declarations or descriptors (`CSSStyleRule.style` and
+    /// the like): in the rule itself (`StyleData::rule`).
+    Rule,
 }
 
 /// The target behind a `CSSStyleDeclaration` proxy.
@@ -130,6 +134,129 @@ struct StyleData {
     /// The attribute text last parsed and its declarations.
     #[unsafe_ignore_trace]
     cache: RefCell<Option<(String, Vec<Declaration>)>>,
+    /// For a rule's block: where it is kept.
+    rule: Option<RuleBinding>,
+}
+
+/// A rule's block: the rule's data (`sheets::RulePayload`), the rule
+/// object (`parentRule`), and what to call after a change so the sheet
+/// is styled with again.
+#[derive(Debug, Clone, Trace, Finalize)]
+struct RuleBinding {
+    payload: JsObject,
+    owner: JsValue,
+    changed: JsObject,
+}
+
+fn binding_of(target: &JsObject) -> Option<RuleBinding> {
+    target.downcast_ref::<StyleData>().and_then(|d| d.rule.clone())
+}
+
+/// The property (or descriptor) names of a rule's block, in order.
+fn rule_names(binding: &RuleBinding) -> Vec<String> {
+    let Some(payload) = binding.payload.downcast_ref::<RulePayload>() else { return Vec::new() };
+    match payload.declarations() {
+        Some(decls) => decls.iter().map(|d| d.value.property_name().to_owned()).collect(),
+        None => payload.descriptors().unwrap_or_default().iter().map(|(n, _)| n.to_string()).collect(),
+    }
+}
+
+fn rule_value(binding: &RuleBinding, name: &str) -> String {
+    let Some(payload) = binding.payload.downcast_ref::<RulePayload>() else { return String::new() };
+    match payload.declarations() {
+        Some(decls) => value_from(&decls, name),
+        None => payload
+            .descriptors()
+            .unwrap_or_default()
+            .iter()
+            .find(|(n, _)| &**n == name)
+            .map(|(_, v)| v.to_string())
+            .unwrap_or_default(),
+    }
+}
+
+fn rule_priority(binding: &RuleBinding, name: &str) -> &'static str {
+    let Some(payload) = binding.payload.downcast_ref::<RulePayload>() else { return "" };
+    payload.declarations().map_or("", |decls| priority_from(&decls, name))
+}
+
+fn rule_css_text(binding: &RuleBinding) -> String {
+    let Some(payload) = binding.payload.downcast_ref::<RulePayload>() else { return String::new() };
+    match payload.declarations() {
+        Some(decls) => serialize_block(&decls),
+        None => payload
+            .descriptors()
+            .unwrap_or_default()
+            .iter()
+            .map(|(n, v)| format!("{n}: {v};"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+/// `setProperty` on a rule's block; an empty `value` removes. Whether
+/// anything changed is told to the sheet.
+fn rule_set(binding: &RuleBinding, name: &str, value: &str, priority: &str, context: &mut Context) -> JsResult<()> {
+    let changed = {
+        let Some(payload) = binding.payload.downcast_ref::<RulePayload>() else { return Ok(()) };
+        match payload.declarations() {
+            Some(mut decls) => {
+                let important = if priority.is_empty() {
+                    Some(false)
+                } else if priority.eq_ignore_ascii_case("important") {
+                    // A keyframe takes no `!important` declaration.
+                    (!payload.is_keyframe()).then_some(true)
+                } else {
+                    None
+                };
+                let changed = if !is_supported(name) {
+                    false
+                } else if value.trim().is_empty() {
+                    remove_from(&mut decls, name)
+                } else {
+                    match (important, parse_declaration_value(name, value)) {
+                        (Some(important), Some(values)) => set_in(&mut decls, values, important),
+                        _ => false,
+                    }
+                };
+                if changed {
+                    payload.set_declarations(decls);
+                }
+                changed
+            }
+            None if value.trim().is_empty() => payload.remove_descriptor(name),
+            None => priority.is_empty() && payload.set_descriptor(name, value),
+        }
+    };
+    if changed {
+        binding.changed.call(&JsValue::undefined(), &[], context)?;
+    }
+    Ok(())
+}
+
+/// `removeProperty` on a rule's block: the old value.
+fn rule_remove(binding: &RuleBinding, name: &str, context: &mut Context) -> JsResult<String> {
+    let old = rule_value(binding, name);
+    rule_set(binding, name, "", "", context)?;
+    Ok(old)
+}
+
+/// The `cssText` setter of a rule's block.
+fn rule_set_css_text(binding: &RuleBinding, text: &str, context: &mut Context) -> JsResult<()> {
+    {
+        let Some(payload) = binding.payload.downcast_ref::<RulePayload>() else { return Ok(()) };
+        if payload.declarations().is_some() {
+            let mut decls = parse_cssom_block(text);
+            if payload.is_keyframe() {
+                decls.retain(|d| !d.important);
+            }
+            payload.set_declarations(decls);
+        } else {
+            payload.replace_descriptors(text);
+        }
+    }
+    binding.changed.call(&JsValue::undefined(), &[], context)?;
+    Ok(())
 }
 
 #[derive(Debug, Trace, Finalize, JsData)]
@@ -387,8 +514,10 @@ fn remove_from(decls: &mut Vec<Declaration>, name: &str) -> bool {
 }
 
 /// CSSOM "set a CSS declaration" for each value: an unchanged
-/// declaration is left where it is; a changed one is removed and the new
-/// one appended. Whether anything changed.
+/// declaration is left as it is; a changed one is updated where it
+/// stands (no property here is in a logical property group, the one
+/// case that moves it to the end); a new one is appended. Whether
+/// anything changed.
 fn set_in(decls: &mut Vec<Declaration>, values: Vec<DeclaredValue>, important: bool) -> bool {
     let mut changed = false;
     for value in values {
@@ -397,11 +526,11 @@ fn set_in(decls: &mut Vec<Declaration>, values: Vec<DeclaredValue>, important: b
             (None, None) => d.value.property_name() == value.property_name(),
             _ => false,
         };
-        if let Some(pos) = decls.iter().position(same) {
-            if decls[pos].value == value && decls[pos].important == important {
-                continue;
-            }
-            decls.remove(pos);
+        if let Some(pos) = decls.iter().position(same)
+            && decls[pos].value == value
+            && decls[pos].important == important
+        {
+            continue;
         }
         // A `var()` under a shorthand's name stands for its longhands:
         // setting it drops the longhands it covers, and vice versa.
@@ -416,7 +545,15 @@ fn set_in(decls: &mut Vec<Declaration>, values: Vec<DeclaredValue>, important: b
                     if is_shorthand(name) && longhands_of(name).unwrap_or_default().contains(&id))
             });
         }
-        decls.push(Declaration { value, important });
+        let same = |d: &Declaration| match (d.value.id(), value.id()) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => d.value.property_name() == value.property_name(),
+            _ => false,
+        };
+        match decls.iter().position(same) {
+            Some(pos) => decls[pos] = Declaration { value, important },
+            None => decls.push(Declaration { value, important }),
+        }
         changed = true;
     }
     changed
@@ -550,6 +687,7 @@ fn item_names(target: &JsObject, context: &mut Context) -> JsResult<Vec<String>>
             None => Vec::new(),
         },
         StyleKind::Empty => Vec::new(),
+        StyleKind::Rule => binding_of(target).map(|b| rule_names(&b)).unwrap_or_default(),
     })
 }
 
@@ -568,12 +706,17 @@ fn property_value(target: &JsObject, name: &str, context: &mut Context) -> JsRes
             None => String::new(),
         },
         StyleKind::Empty => String::new(),
+        StyleKind::Rule => binding_of(target).map(|b| rule_value(&b, &name)).unwrap_or_default(),
     })
 }
 
 /// `setProperty(name, value, priority)` per CSSOM.
 fn set_property(target: &JsObject, name: &str, value: &str, priority: &str, context: &mut Context) -> JsResult<()> {
     let (_, kind) = kind_of(target)?;
+    if kind == StyleKind::Rule {
+        let Some(binding) = binding_of(target) else { return Ok(()) };
+        return rule_set(&binding, &normalize_name(name), value, priority, context);
+    }
     if kind != StyleKind::Inline {
         return Err(no_modification(context));
     }
@@ -611,6 +754,10 @@ fn set_property(target: &JsObject, name: &str, value: &str, priority: &str, cont
 /// `removeProperty(name)`: the old value.
 fn remove_property(target: &JsObject, name: &str, context: &mut Context) -> JsResult<String> {
     let (_, kind) = kind_of(target)?;
+    if kind == StyleKind::Rule {
+        let Some(binding) = binding_of(target) else { return Ok(String::new()) };
+        return rule_remove(&binding, &normalize_name(name), context);
+    }
     if kind != StyleKind::Inline {
         return Err(no_modification(context));
     }
@@ -641,10 +788,11 @@ fn member_get(this: &JsValue, _: &[JsValue], member: &Member, context: &mut Cont
                 let dom = shared.borrow();
                 js_str(&serialize_block(&inline_declarations(&target, &dom)))
             }
+            StyleKind::Rule => js_str(&binding_of(&target).map(|b| rule_css_text(&b)).unwrap_or_default()),
             _ => js_str(""),
         },
         Member::Length => (item_names(&target, context)?.len() as i32).into(),
-        Member::ParentRule => JsValue::null(),
+        Member::ParentRule => binding_of(&target).map_or(JsValue::null(), |b| b.owner.clone()),
         _ => JsValue::undefined(),
     })
 }
@@ -659,6 +807,12 @@ fn member_set(this: &JsValue, args: &[JsValue], member: &Member, context: &mut C
     match member {
         Member::Property(i) => set_property(&target, names().css[*i as usize], &text, "", context)?,
         Member::CssText => {
+            if kind == StyleKind::Rule {
+                if let Some(binding) = binding_of(&target) {
+                    rule_set_css_text(&binding, &text, context)?;
+                }
+                return Ok(JsValue::undefined());
+            }
             if kind != StyleKind::Inline {
                 return Err(no_modification(context));
             }
@@ -695,6 +849,7 @@ fn member_call(this: &JsValue, args: &[JsValue], member: &Member, context: &mut 
                     let dom = shared.borrow();
                     js_str(priority_from(&inline_declarations(&target, &dom), &name))
                 }
+                StyleKind::Rule => js_str(binding_of(&target).map_or("", |b| rule_priority(&b, &name))),
                 _ => js_str(""),
             }
         }
@@ -807,7 +962,18 @@ fn style_descriptor(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
         .into())
 }
 
+/// The declaration object of a rule (`sheets.rs`): its block is in
+/// `payload`, `owner` is its `parentRule`, and `changed` is called after
+/// every change to it.
+pub(crate) fn rule_declaration(payload: JsObject, owner: JsValue, changed: JsObject, context: &mut Context) -> JsResult<JsObject> {
+    declaration(NodeId::default(), StyleKind::Rule, Some(RuleBinding { payload, owner, changed }), context)
+}
+
 fn new_declaration(id: NodeId, kind: StyleKind, context: &mut Context) -> JsResult<JsObject> {
+    declaration(id, kind, None, context)
+}
+
+fn declaration(id: NodeId, kind: StyleKind, rule: Option<RuleBinding>, context: &mut Context) -> JsResult<JsObject> {
     let proto = context
         .get_global_class::<StyleDeclarationClass>()
         .map(|c| c.prototype())
@@ -818,6 +984,7 @@ fn new_declaration(id: NodeId, kind: StyleKind, context: &mut Context) -> JsResu
             id,
             kind,
             cache: RefCell::new(None),
+            rule,
         },
     );
     let proxy = JsProxy::builder(target)
@@ -836,7 +1003,7 @@ fn new_declaration(id: NodeId, kind: StyleKind, context: &mut Context) -> JsResu
 fn element_style(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let node = this
         .as_object()
-        .and_then(|o| o.downcast_ref::<DomNode>().map(|d| d.clone()))
+        .and_then(|o| crate::dom::node_of(&o, context))
         .ok_or_else(illegal_invocation)?;
     let Some(id) = node.id else { return Err(illegal_invocation()) };
     let shared = dom(context)?;
@@ -860,7 +1027,7 @@ fn get_computed_style(_: &JsValue, args: &[JsValue], context: &mut Context) -> J
     let node = args
         .first()
         .and_then(JsValue::as_object)
-        .and_then(|o| o.downcast_ref::<DomNode>().map(|d| d.clone()))
+        .and_then(|o| crate::dom::node_of(&o, context))
         .ok_or_else(|| JsNativeError::typ().with_message("parameter 1 is not of type 'Element'"))?;
     let Some(id) = node.id else {
         return Err(JsNativeError::typ().with_message("parameter 1 is not of type 'Element'").into());
@@ -903,7 +1070,15 @@ fn get_computed_style(_: &JsValue, args: &[JsValue], context: &mut Context) -> J
 /// `Element.prototype.style`.
 pub(crate) fn add_style_accessor(class: &mut ClassBuilder<'_>) {
     let get = getter(class.context(), "style", NativeFunction::from_fn_ptr(element_style));
-    class.accessor(js_string!("style"), Some(get), None, Attribute::ENUMERABLE | Attribute::CONFIGURABLE);
+    let set = setter(class.context(), "style", NativeFunction::from_fn_ptr(set_element_style));
+    class.accessor(js_string!("style"), Some(get), Some(set), Attribute::ENUMERABLE | Attribute::CONFIGURABLE);
+}
+
+/// `element.style = text` (`[PutForwards=cssText]`): the declaration's
+/// `cssText` is set.
+fn set_element_style(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let style = element_style(this, &[], context)?;
+    member_set(&style, args, &Member::CssText, context)
 }
 
 /// The `CSSStyleDeclaration` class and `window.getComputedStyle`.
