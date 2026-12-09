@@ -41,12 +41,14 @@ mod custom;
 mod cssom;
 mod dom;
 mod elements;
+mod errors;
 mod events;
 mod fetch;
 mod fonts;
 mod forms;
 mod history;
 mod media;
+mod messaging;
 mod mime;
 mod observers;
 mod perf;
@@ -56,6 +58,7 @@ mod sort;
 mod storage;
 mod urlapi;
 mod view;
+mod window;
 mod xhr;
 
 pub use events::{EventTargetRef, MOUSE_POINTER_ID, UiClass, UiEventInit, forwarded_to_window};
@@ -207,7 +210,7 @@ fn first_frame(stack: &str) -> Option<String> {
 /// `prefix` and an error as the console shows it (the engine's text
 /// carries its position and stack), and its first frame.
 fn uncaught_text(prefix: &str, err: &JsError, _context: &mut Context) -> (String, Option<String>) {
-    let text = format!("{prefix} {err}");
+    let text = format!("{prefix} {}", errors::describe(err));
     let source = first_frame(&text);
     (text, source)
 }
@@ -275,8 +278,13 @@ impl WebExecutor {
         self.timers.borrow_mut().insert((due, seq), job);
     }
 
-    fn report(&self, what: &str, err: &boa_engine::JsError) {
-        self.errors.borrow_mut().push(format!("Uncaught {what}{err}"));
+    /// HTML's "report an exception" for what a job threw: the `error`
+    /// event, then the console unless a listener handled it.
+    fn report(&self, what: &str, err: &boa_engine::JsError, context: &mut Context) {
+        if errors::fire_error_event(err, context) {
+            return;
+        }
+        self.errors.borrow_mut().push(format!("Uncaught {what}{}", errors::describe(err)));
     }
 
     /// A microtask checkpoint: run promise jobs and generic jobs until none
@@ -290,20 +298,20 @@ impl WebExecutor {
             let ran_async = !async_jobs.is_empty();
             for job in async_jobs {
                 if let Some(Err(err)) = poll_to_completion(job, context) {
-                    self.report("(in async job) ", &err);
+                    self.report("(in async job) ", &err, context);
                 }
             }
             let next = self.microtasks.borrow_mut().pop_front();
             if let Some(job) = next {
                 if let Err(err) = job.call(context) {
-                    self.report("(in promise) ", &err);
+                    self.report("(in promise) ", &err, context);
                 }
                 continue;
             }
             let next = self.generic.borrow_mut().pop_front();
             if let Some(job) = next {
                 if let Err(err) = job.call(context) {
-                    self.report("", &err);
+                    self.report("", &err, context);
                 }
                 continue;
             }
@@ -348,7 +356,7 @@ impl WebExecutor {
                         continue;
                     }
                     if let Err(err) = t.call(context) {
-                        self.report("", &err);
+                        self.report("", &err, context);
                     }
                 }
                 ClockJob::Interval(i) => {
@@ -356,7 +364,7 @@ impl WebExecutor {
                         continue;
                     }
                     if let Err(err) = i.call(context) {
-                        self.report("", &err);
+                        self.report("", &err, context);
                     }
                     // The callback may have cleared its own interval.
                     if !i.cancelled() {
@@ -785,7 +793,7 @@ impl ModuleMap {
             }
             for job in jobs {
                 if let Some(Err(err)) = poll_to_completion(job, context) {
-                    self.executor.report("(in async job) ", &err);
+                    self.executor.report("(in async job) ", &err, context);
                 }
             }
         }
@@ -1474,6 +1482,7 @@ fn register_window(context: &mut Context) -> JsResult<()> {
     context.register_global_property(js_string!("navigator"), navigator, fixed)?;
     // `document` and the node classes; `Document.prototype` carries the
     // document properties of item 3.1 and reads `location` from the global.
+    errors::register_exception(context)?;
     dom::register(context)?;
     custom::register(context)?;
     attrs::register(context)?;
@@ -1491,6 +1500,9 @@ fn register_window(context: &mut Context) -> JsResult<()> {
     xhr::register(context)?;
     storage::register(context)?;
     history::register(context)?;
+    errors::register(context)?;
+    messaging::register(context)?;
+    window::register(context)?;
     observers::register(context)?;
     Ok(())
 }
@@ -1501,6 +1513,11 @@ fn register_window(context: &mut Context) -> JsResult<()> {
 #[derive(Default)]
 struct RejectionTracker {
     rejected: RefCell<Vec<boa_engine::JsObject>>,
+    /// The promises `unhandledrejection` was fired for and that have no
+    /// handler yet (HTML's outstanding rejected promises).
+    notified: RefCell<Vec<boa_engine::JsObject>>,
+    /// Those of them that got a handler since: `rejectionhandled` is due.
+    handled_later: RefCell<Vec<boa_engine::JsObject>>,
 }
 
 impl boa_engine::context::HostHooks for RejectionTracker {
@@ -1508,7 +1525,14 @@ impl boa_engine::context::HostHooks for RejectionTracker {
         let promise = promise.clone().upcast();
         match operation {
             boa_engine::builtins::promise::OperationType::Reject => self.rejected.borrow_mut().push(promise),
-            boa_engine::builtins::promise::OperationType::Handle => self.rejected.borrow_mut().retain(|p| !boa_engine::JsObject::equals(p, &promise)),
+            boa_engine::builtins::promise::OperationType::Handle => {
+                self.rejected.borrow_mut().retain(|p| !boa_engine::JsObject::equals(p, &promise));
+                let mut notified = self.notified.borrow_mut();
+                if let Some(at) = notified.iter().position(|p| boa_engine::JsObject::equals(p, &promise)) {
+                    notified.remove(at);
+                    self.handled_later.borrow_mut().push(promise);
+                }
+            }
         }
     }
 }
@@ -1516,6 +1540,8 @@ impl boa_engine::context::HostHooks for RejectionTracker {
 impl RejectionTracker {
     /// A rejection the host reports itself (a module's evaluation).
     fn forget(&self, promise: &boa_engine::JsObject) {
+        self.notified.borrow_mut().retain(|p| !boa_engine::JsObject::equals(p, promise));
+        self.handled_later.borrow_mut().retain(|p| !boa_engine::JsObject::equals(p, promise));
         self.rejected.borrow_mut().retain(|p| !boa_engine::JsObject::equals(p, promise));
     }
 }
@@ -2277,9 +2303,14 @@ impl ScriptHost {
 
     /// Run promise jobs until none are left.
     pub fn microtask_checkpoint(&mut self) {
-        self.executor.checkpoint(&mut self.context);
-        self.collect_job_errors();
-        self.report_unhandled_rejections();
+        loop {
+            self.executor.checkpoint(&mut self.context);
+            self.collect_job_errors();
+            // The rejection events' listeners ran: their microtasks next.
+            if !self.report_unhandled_rejections() {
+                break;
+            }
+        }
     }
 
     /// A promise whose outcome the host reads itself: never reported as
@@ -2291,15 +2322,32 @@ impl ScriptHost {
     }
 
     /// The promises rejected with no handler by the end of a checkpoint.
-    fn report_unhandled_rejections(&mut self) {
+    /// `unhandledrejection` is fired at `window` for each, and it is
+    /// logged unless a listener cancelled the event; `rejectionhandled`
+    /// for those that got a handler after that. Returns whether an event
+    /// was fired.
+    fn report_unhandled_rejections(&mut self) -> bool {
         let rejected = std::mem::take(&mut *self.rejections.rejected.borrow_mut());
+        let handled = std::mem::take(&mut *self.rejections.handled_later.borrow_mut());
+        let fired = !rejected.is_empty() || !handled.is_empty();
         for promise in rejected {
-            let Ok(p) = boa_engine::object::builtins::JsPromise::from_object(promise) else { continue };
+            let Ok(p) = boa_engine::object::builtins::JsPromise::from_object(promise.clone()) else { continue };
             if let PromiseState::Rejected(reason) = p.state() {
+                self.rejections.notified.borrow_mut().push(promise.clone());
+                if errors::fire_rejection_event("unhandledrejection", &promise, &reason, &mut self.context) {
+                    continue;
+                }
                 let (text, source) = uncaught_text("Uncaught (in promise)", &JsError::from_opaque(reason), &mut self.context);
                 self.console.borrow_mut().push(ConsoleLine { level: ConsoleLevel::Error, text, source });
             }
         }
+        for promise in handled {
+            let Ok(p) = boa_engine::object::builtins::JsPromise::from_object(promise.clone()) else { continue };
+            if let PromiseState::Rejected(reason) = p.state() {
+                errors::fire_rejection_event("rejectionhandled", &promise, &reason, &mut self.context);
+            }
+        }
+        fired
     }
 
     /// When the earliest timer is due, if any.
@@ -2310,7 +2358,8 @@ impl ScriptHost {
     /// Run the timers due at `now`. Returns whether any ran.
     pub fn run_timers(&mut self, now: Instant) -> bool {
         let ran = self.executor.run_due_timers(&mut self.context, now);
-        self.collect_job_errors();
+        // What the timers rejected or handled: the rejection events.
+        self.microtask_checkpoint();
         ran > 0
     }
 
@@ -2342,6 +2391,9 @@ impl ScriptHost {
     /// An uncaught error: Uncaught and the error, its stack under it
     /// (as the engine writes it), the first frame as the source.
     fn report_uncaught(&mut self, err: &boa_engine::JsError) {
+        if errors::fire_error_event(err, &mut self.context) {
+            return;
+        }
         let (text, source) = uncaught_text("Uncaught", err, &mut self.context);
         self.console.borrow_mut().push(ConsoleLine {
             level: ConsoleLevel::Error,
@@ -2510,10 +2562,11 @@ mod tests {
         // Live with the tree; the prototype object refuses definitions.
         assert_eq!(
             s(&mut h, "var e = document.createElement('i'); e.id = 'late'; document.body.append(e); var a = typeof late; e.remove(); \
-                       var names = Object.getOwnPropertyNames(Object.getPrototypeOf(window)); \
-                       var refused = false; try { Object.defineProperty(Object.getPrototypeOf(window), 'x', { value: 1 }); } catch (err) { refused = err instanceof TypeError; } \
-                       [a, typeof late, names.includes('pic'), names.includes('dup'), refused].join('|')").as_deref(),
-            Ok("\"object|undefined|true|true|true\"")
+                       var named = Object.getPrototypeOf(Window.prototype), names = Object.getOwnPropertyNames(named); \
+                       var refused = false; try { Object.defineProperty(named, 'x', { value: 1 }); } catch (err) { refused = err instanceof TypeError; } \
+                       [a, typeof late, names.includes('pic'), names.includes('dup'), refused, Object.getPrototypeOf(window) === Window.prototype, \
+                        Object.getPrototypeOf(named) === EventTarget.prototype, window instanceof Window, window instanceof EventTarget].join('|')").as_deref(),
+            Ok("\"object|undefined|true|true|true|true|true|true|true\"")
         );
     }
 
@@ -2537,7 +2590,7 @@ mod tests {
             s(&mut h, "var p = document.body.firstElementChild, b = p.firstElementChild, svg = p.nextElementSibling; \
                        [document instanceof Document, document instanceof Node, !(document instanceof Element), document.body instanceof HTMLElement, document.body instanceof Element, \
                         p.firstChild instanceof Text, p.firstChild instanceof CharacterData, p.firstChild instanceof Node, p.lastChild instanceof Comment, \
-                        svg instanceof Element, !(svg instanceof HTMLElement), p.classList instanceof DOMTokenList, Object.getPrototypeOf(document) === Document.prototype].every(Boolean)").as_deref(),
+                        svg instanceof Element, !(svg instanceof HTMLElement), p.classList instanceof DOMTokenList, Object.getPrototypeOf(document) === HTMLDocument.prototype, document instanceof HTMLDocument].every(Boolean)").as_deref(),
             Ok("true")
         );
         // One wrapper per node.
@@ -3253,6 +3306,322 @@ mod tests {
         let l = lines(&mut h);
         assert_eq!(l.len(), 1, "{l:?}");
         assert!(l[0].contains("RangeError: boom"), "{l:?}");
+    }
+
+    /// Web messaging, after WPT's `webmessaging/` tests: run `setup`,
+    /// then every task that is due, and give what the page logged in `L`.
+    fn message_step(h: &mut ScriptHost, setup: &str) -> String {
+        if let Err(err) = h.eval_to_string(setup) {
+            return format!("threw {err}");
+        }
+        for _ in 0..5000 {
+            if !h.run_timers(Instant::now()) {
+                break;
+            }
+        }
+        h.eval_to_string("L.splice(0).join('|')").unwrap_or_else(|e| format!("threw {e}")).trim_matches('"').to_owned()
+    }
+
+    #[test]
+    fn message_channels_deliver_in_tasks_and_ports_transfer() {
+        let mut h = host();
+        h.lend_document(browser_dom::parse_html(b"<!DOCTYPE html><body><div id=d></div></body>"), false, Default::default());
+        let mut s = |src: &str| message_step(&mut h, src);
+        s("var L = []; function t(f) { try { f(); return 'ok' } catch (e) { return e.name } }");
+        // A message is a task; the event's fields.
+        assert_eq!(
+            s("var c = new MessageChannel(); \
+               c.port2.onmessage = function (e) { L.push([e.data, e instanceof MessageEvent, e.type, e.bubbles, e.cancelable, e.isTrusted, JSON.stringify(e.origin), \
+                   e.source, JSON.stringify(e.lastEventId), e.ports.length, Object.isFrozen(e.ports), e.target === c.port2, e.currentTarget === c.port2, \
+                   this === c.port2, e.ports === e.ports].join()) }; \
+               c.port1.postMessage(1); L.push('sync')"),
+            "sync|1,true,message,false,false,true,\\\"\\\",,\\\"\\\",0,true,true,true,true,true"
+        );
+        // A port is not started by a listener; `start()` delivers what waits.
+        assert_eq!(s("var c = new MessageChannel(); c.port2.addEventListener('message', e => L.push('got' + e.data)); c.port1.postMessage(1); c.port1.postMessage(2)"), "");
+        assert_eq!(s("c.port2.start(); c.port2.start(); L.push('started')"), "started|got1|got2");
+        // Setting `onmessage` starts it, once, whatever is set.
+        assert_eq!(
+            s("var c = new MessageChannel(); c.port1.postMessage(1); c.port2.onmessage = function () { L.push('h1'); c.port2.onmessage = function () { L.push('h2') } }"),
+            "h1"
+        );
+        assert_eq!(s("var c = new MessageChannel(); c.port2.addEventListener('message', e => L.push('l' + e.data)); c.port2.onmessage = null; c.port1.postMessage(5)"), "l5");
+        // close(): nothing to or from a closed port; what is on its way arrives.
+        assert_eq!(s("var c = new MessageChannel(); c.port1.onmessage = () => L.push('bad'); c.port1.close(); c.port2.postMessage('TEST')"), "");
+        assert_eq!(s("var c = new MessageChannel(); c.port1.onmessage = () => L.push('bad'); c.port2.close(); c.port2.postMessage('TEST')"), "");
+        assert_eq!(
+            s("var c = new MessageChannel(); c.port1.onmessage = () => L.push('bad'); c.port1.close(); var c2 = new MessageChannel(); \
+               c2.port1.onmessage = e => { L.push('c2'); e.ports[0].postMessage('TESTMSG') }; c2.port2.postMessage('TEST', [c.port2])"),
+            "c2"
+        );
+        assert_eq!(s("var c = new MessageChannel(); c.port1.onmessage = e => L.push(e.data); c.port2.postMessage('TEST'); c.port2.close()"), "TEST");
+        assert_eq!(
+            s("var c = new MessageChannel(); c.port1.onmessage = e => { L.push(e.data); c.port1.close() }; c.port2.postMessage('TEST'); c.port2.postMessage('DONE')"),
+            "TEST|DONE"
+        );
+        assert_eq!(
+            s("var c1 = new MessageChannel(), c2 = new MessageChannel(); c1.port1.close(); L.push(t(() => c2.port1.postMessage(null, [c1.port1]))); \
+               c2.port1.postMessage(null, [c1.port2]); L.push('ok')"),
+            "DataCloneError|ok"
+        );
+        // A transferred port is a new object with the old one's messages.
+        assert_eq!(
+            s("var A = new MessageChannel(), B = new MessageChannel(), orig = B.port2; \
+               A.port2.onmessage = function (e) { var p = e.ports[0]; L.push(e.data, p !== orig, p instanceof MessagePort, e.ports.length); p.onmessage = function (e) { L.push(e.data) } }; \
+               A.port1.postMessage('ports', [orig]); B.port1.postMessage('ping')"),
+            "ports|true|true|1|ping"
+        );
+        assert_eq!(
+            s("var c1 = new MessageChannel(), c2 = new MessageChannel(), n = 0, sender; c1.port1.postMessage(1); \
+               c2.port1.postMessage('transfer', [c1.port1]); c2.port1.postMessage('transfer', [c1.port2]); \
+               c2.port2.onmessage = function (e) { if (n++ == 0) { sender = e.ports[0]; return } sender.postMessage(2); e.ports[0].onmessage = m => L.push(m.data); sender.postMessage(3) }"),
+            "1|2|3"
+        );
+        assert_eq!(
+            s("var c1 = new MessageChannel(), c2 = new MessageChannel(), c3 = new MessageChannel(); \
+               c2.port2.onmessage = function (e) { c3.port1.onmessage = function (e) { e.ports[0].onmessage = m => L.push(m.data); c1.port2.postMessage('Fourth') }; \
+                   c1.port2.postMessage('Second'); c1.port2.postMessage('Third'); c3.port2.postMessage('2', e.ports) }; \
+               c1.port2.postMessage('First'); c2.port1.postMessage('1', [c1.port1])"),
+            "First|Second|Third|Fourth"
+        );
+        assert_eq!(
+            s("var c1 = new MessageChannel(), c2 = new MessageChannel(), c3 = new MessageChannel(); \
+               c2.port2.onmessage = function (e) { e.ports[0].postMessage('Second'); e.ports[0].postMessage('Third'); \
+                   c3.port1.onmessage = function (e) { e.ports[0].postMessage('Fourth') }; c3.port2.postMessage('2', e.ports) }; \
+               c1.port1.postMessage('First'); c2.port1.postMessage('1', [c1.port1]); c1.port2.onmessage = m => L.push(m.data)"),
+            "First|Second|Third|Fourth"
+        );
+        // What waits on a started port goes with it when it is transferred.
+        assert_eq!(
+            s("var c = new MessageChannel(); \
+               onmessage = function (e) { if (e.data === 'ports') e.ports[0].onmessage = function (m) { L.push('new' + m.data); e.ports[0].postMessage(m.data) } }; \
+               c.port1.onmessage = function (e) { L.push('old' + e.data); c.port2.postMessage(1); postMessage('ports', '*', [c.port1]) }; \
+               c.port2.postMessage(0); c.port2.onmessage = function (e) { L.push('back' + e.data) }"),
+            "old0|new1|back1"
+        );
+        // The old port is of no use on the sending side.
+        assert_eq!(
+            s("onmessage = null; var c = new MessageChannel(), d = new MessageChannel(); c.port2.onmessage = e => L.push('p2:' + e.data); \
+               d.port1.postMessage(0, [c.port1]); c.port1.postMessage('dead'); c.port1.close(); c.port1.start(); c.port2.postMessage('x'); L.push('fine')"),
+            "fine"
+        );
+        // What cannot be posted, and the overloads.
+        assert_eq!(
+            s("var c = new MessageChannel(), d = new MessageChannel(); \
+               L.push(t(() => c.port1.postMessage(1, [c.port1])), t(() => c.port1.postMessage(1, [d.port1, d.port1])), t(() => c.port1.postMessage(d.port1)), \
+                   t(() => c.port1.postMessage(window)), t(() => c.port1.postMessage(() => 1)), t(() => c.port1.postMessage()), t(() => c.port1.postMessage(1, 5)), \
+                   t(() => c.port1.postMessage(1, {transfer: null})), t(() => c.port1.postMessage(1, null)), t(() => c.port1.postMessage(1, {})), \
+                   t(() => c.port1.postMessage(1, undefined)), t(() => new MessagePort()), t(() => MessageChannel()), t(() => c.port1.postMessage(1, [{}])), \
+                   t(() => c.port1.postMessage(1, [d.port1])), t(() => MessagePort.prototype.start.call({})))"),
+            "DataCloneError|DataCloneError|DataCloneError|DataCloneError|DataCloneError|TypeError|TypeError|TypeError|ok|ok|ok|TypeError|TypeError|DataCloneError|ok|TypeError"
+        );
+        // A port posted through its own channel: the channel is lost.
+        assert_eq!(
+            s("var c = new MessageChannel(); c.port2.onmessage = () => L.push('bad'); c.port1.postMessage(1, [c.port2]); L.push(t(() => c.port1.postMessage(1, [c.port2])))"),
+            "DataCloneError"
+        );
+        assert_eq!(
+            s("var c = new MessageChannel(), ab = new ArrayBuffer(1); c.port2.onmessage = e => L.push(e.data.byteLength, ab.byteLength); c.port1.postMessage(ab, {transfer: [ab]})"),
+            "1|0"
+        );
+        // `structuredClone` transfers a port too.
+        assert_eq!(
+            s("var c = new MessageChannel(), p = structuredClone(c.port1, {transfer: [c.port1]}); p.onmessage = e => L.push('sc' + e.data); c.port2.postMessage(9); \
+               L.push(p !== c.port1, p instanceof MessagePort, t(() => structuredClone(c.port2)))"),
+            "true|true|DataCloneError|sc9"
+        );
+        // Ports share one order; a timer is not starved by messages that answer each other.
+        assert_eq!(
+            s("var a = new MessageChannel(), b = new MessageChannel(); a.port2.addEventListener('message', e => L.push(e.data)); b.port2.onmessage = e => L.push(e.data); \
+               a.port1.postMessage('m1'); b.port1.postMessage('m2'); a.port1.postMessage('m3'); a.port2.start(); setTimeout(() => L.push('timer'), 0)"),
+            "m1|m2|m3|timer"
+        );
+        assert_eq!(
+            s("var n = 0, stop = false, c = new MessageChannel(); c.port1.onmessage = () => { n++; if (!stop) c.port2.postMessage(0) }; c.port2.postMessage(0); \
+               setTimeout(() => { stop = true; L.push('timeout', n < 1000) }, 0)"),
+            "timeout|true"
+        );
+        // The interfaces.
+        assert_eq!(
+            s("var c = new MessageChannel(); \
+               L.push(Object.keys(MessagePort.prototype).sort().join(), Object.prototype.toString.call(c.port1), Object.prototype.toString.call(c), String(new MessageEvent('m')), \
+                   Object.getPrototypeOf(MessagePort.prototype) === EventTarget.prototype, Object.getPrototypeOf(MessageEvent) === Event, c.port1 === c.port1, \
+                   Object.keys(MessageEvent.prototype).sort().join(), Object.keys(MessageChannel.prototype).join(), postMessage.length, \
+                   Object.prototype.propertyIsEnumerable.call(window, 'postMessage'), MessageEvent.length, MessageChannel.length, c.port1.onmessage, c.port1.onmessageerror)"),
+            "close,onmessage,onmessageerror,postMessage,start|[object MessagePort]|[object MessageChannel]|[object MessageEvent]|true|true|true|\
+             data,initMessageEvent,lastEventId,origin,ports,source|port1,port2|1|true|1|0||"
+        );
+        assert_eq!(lines(&mut h), Vec::<String>::new());
+    }
+
+    #[test]
+    fn window_messages_and_message_events() {
+        let mut h = host();
+        h.lend_document(
+            browser_dom::parse_html(b"<!DOCTYPE html><body onmessageerror=\"L.push('attr:' + event.type)\"><div id=d></div></body>"),
+            false,
+            Default::default(),
+        );
+        let mut s = |src: &str| message_step(&mut h, src);
+        s("var L = []; function t(f) { try { f(); return 'ok' } catch (e) { return e.name } }");
+        // Every form that reaches this window, in order, as tasks.
+        assert_eq!(
+            s("function seen(e) { L.push([e.data, e.origin, e.source === window, e.ports.length, e.isTrusted, e.target === window, e.lastEventId === '', e.type].join()) } \
+               addEventListener('message', seen); \
+               postMessage('a'); postMessage('b', '/'); postMessage('c', '*'); postMessage('d', 'https://example.test'); postMessage('e', 'HTTPS://EXAMPLE.TEST/x/y'); \
+               postMessage('f', {targetOrigin: 'https://example.test/'}); postMessage('g', {}); postMessage('h', '*', undefined); postMessage('no', 'https://example.org'); \
+               postMessage('no2', {targetOrigin: 'http://example.test'}); postMessage('i', null); postMessage('j', {unknown: 1}); postMessage('k', {transfer: undefined}); \
+               postMessage('no3', 'https://example.test:8443'); L.push('sync')"),
+            "sync|".to_owned()
+                + &["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"].map(|m| format!("{m},https://example.test,true,0,true,true,true,message")).join("|")
+        );
+        assert_eq!(
+            s("var er = new Error('x'); \
+               L.push(t(() => postMessage()), t(() => postMessage('', 'http://foo bar')), t(() => postMessage('', 'example.org')), t(() => postMessage('', '*', null)), \
+                   t(() => postMessage('', '*', 1)), t(() => postMessage('', '*', {length: 1})), t(() => postMessage('', {transfer: null})), \
+                   t(() => postMessage('', {targetOrigin: 'http://foo bar'})), t(() => postMessage({f() {}}, '*')), t(() => postMessage('x', undefined, undefined)), \
+                   t(() => postMessage('', 'InvalidOrigin')), t(() => postMessage.call(document, 'x'))); \
+               try { postMessage({get a() { throw er }}, '*') } catch (e) { L.push(e === er) }"),
+            "TypeError|SyntaxError|SyntaxError|TypeError|TypeError|TypeError|TypeError|SyntaxError|DataCloneError|SyntaxError|SyntaxError|TypeError|true"
+        );
+        // The clone keeps the value's shape; ports arrive in `ports`.
+        assert_eq!(
+            s("removeEventListener('message', seen); var o = {}; o.self = o; \
+               onmessage = function (e) { L.push(e.data[0] === e.data[1], e.data[0].self === e.data[0], e.data[0] !== o, this === window) }; postMessage([o, o], '*')"),
+            "true|true|true|true"
+        );
+        assert_eq!(
+            s("var c = new MessageChannel(); \
+               onmessage = function (e) { L.push(e.ports.length, e.data[0] === e.ports[0], e.ports[1] instanceof MessagePort, Object.isFrozen(e.ports), t(() => e.ports.push(1))) }; \
+               postMessage([c.port1], '*', [c.port1, c.port2])"),
+            "2|true|true|true|TypeError"
+        );
+        // `body` forwards the two handlers to `window`; no other node has them.
+        assert_eq!(
+            s("onmessage = null; var d = document.getElementById('d'), f = function () {}; document.body.onmessage = f; \
+               L.push(window.onmessage === f, document.body.onmessage === f, t(() => Object.getOwnPropertyDescriptor(HTMLBodyElement.prototype, 'onmessage').get.call(d)), \
+                   'onmessage' in d, 'onmessage' in document, 'onmessage' in window, 'onmessageerror' in document.body, typeof window.onmessageerror, \
+                   'onmessage' in document.createElement('frameset')); \
+               window.onmessage = null; dispatchEvent(new MessageEvent('messageerror'))"),
+            "true|true|TypeError|false|false|true|true|function|true|attr:messageerror"
+        );
+        // `MessageEvent` from script.
+        assert_eq!(
+            s("var c = new MessageChannel(), e = new MessageEvent('x', {data: 5, origin: 'o', lastEventId: 'i', source: c.port1, ports: [c.port2], bubbles: true}); \
+               L.push(e.type, e.data, e.origin, e.lastEventId, e.source === c.port1, e.ports[0] === c.port2, Object.isFrozen(e.ports), e.bubbles, e.isTrusted); \
+               var d = new MessageEvent('y'); L.push(d.data, d.origin === '' && d.lastEventId === '', d.source, d.ports.length, d.ports === d.ports)"),
+            "x|5|o|i|true|true|true|true|false||true||0|true"
+        );
+        assert_eq!(
+            s("L.push(t(() => new MessageEvent()), t(() => new MessageEvent('x', {source: {}})), t(() => new MessageEvent('x', {ports: [1]})), \
+                   t(() => new MessageEvent('x', {ports: null})), t(() => d.initMessageEvent()), t(() => MessageEvent('x')), t(() => new MessageEvent('x', 5)), \
+                   new MessageEvent('x', {source: window}).source === window, new MessageEvent('x', {data: undefined}).data, \
+                   t(() => MessageEvent.prototype.initMessageEvent.call(new Event('x'), 'y')), t(() => Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'data').get.call(new Event('x'))), \
+                   'initMessageEvent' in d, 'webkitInitMessageEvent' in d)"),
+            "TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|true||TypeError|TypeError|true|false"
+        );
+        assert_eq!(
+            s("d.initMessageEvent('z', true, true, 7, 'org', 'id', window, [c.port1]); \
+               L.push(d.type, d.bubbles, d.cancelable, d.data, d.origin, d.lastEventId, d.source === window, d.ports[0] === c.port1, Object.isFrozen(d.ports)); \
+               d.initMessageEvent('w'); L.push(d.type, d.bubbles, d.data, d.origin === '', d.source, d.ports.length); \
+               class Sub extends MessageEvent {} var sub = new Sub('s', {data: 1}); L.push(sub instanceof Sub, sub.data)"),
+            "z|true|true|7|org|id|true|true|true|w|false||true||0|true|1"
+        );
+        assert_eq!(lines(&mut h), Vec::<String>::new());
+    }
+
+    /// The window surface of roadmap 19q: `DOMException`, the `error`
+    /// and rejection events, idle callbacks, the window's members and
+    /// interface objects, the SVG interfaces and the small event classes.
+    #[test]
+    fn the_window_reports_errors_and_has_its_interfaces() {
+        let mut h = host();
+        h.lend_document(
+            browser_dom::parse_html(b"<!DOCTYPE html><body><div id=d></div><svg id=s class=k><g><circle id=c /></g></svg><math id=m></math></body>"),
+            false,
+            Default::default(),
+        );
+        let mut s = |src: &str| message_step(&mut h, src);
+        s("var L = []; function t(f) { try { f(); return 'ok' } catch (e) { return e.name } }");
+        // DOMException: a class, and what the platform throws.
+        assert_eq!(
+            s("var x = new DOMException('m', 'NotFoundError'), y = new DOMException(), z; try { document.body.removeChild(document.createElement('p')) } catch (e) { z = e } \
+               L.push(x.name, x.message, x.code, x instanceof Error, x instanceof DOMException, String(x), Object.prototype.toString.call(x), y.name, y.message === '', y.code, \
+                   DOMException.NOT_FOUND_ERR, x.DATA_CLONE_ERR, z instanceof DOMException, z.name, z.code, typeof z.stack, t(() => DOMException('m')), \
+                   t(() => structuredClone(() => 1)), Object.keys(DOMException.prototype).slice(0, 3).join(), new DOMException('q', 'AbortError').code)"),
+            "NotFoundError|m|8|true|true|NotFoundError: m|[object DOMException]|Error|true|0|8|25|true|NotFoundError|8|string|TypeError|DataCloneError|name,message,code|20"
+        );
+        // An uncaught error is an `error` event at `window`; `onerror`
+        // takes its parts and handles it by returning true.
+        assert_eq!(
+            s("addEventListener('error', function seen(e) { L.push([e instanceof ErrorEvent, e.type, e.cancelable, e.message, e.error && e.error.message, typeof e.filename, typeof e.lineno, e.isTrusted, window.event === e].join()) }); \
+               setTimeout(() => { throw new Error('boom') }, 0)"),
+            "true,error,true,Uncaught Error: boom,boom,string,number,true,true"
+        );
+        assert_eq!(lines(&mut h).len(), 1, "not handled: logged");
+        let mut s = |src: &str| message_step(&mut h, src);
+        assert_eq!(
+            s("onerror = function (message, file, line, column, error) { L.push('onerror', arguments.length, message, error.message, typeof line); return true }; \
+               setTimeout(() => { throw new TypeError('two') }, 0); document.getElementById('d').addEventListener('click', () => { throw new RangeError('three') }); \
+               document.getElementById('d').click(); reportError(new Error('four')); L.push(t(() => reportError()))"),
+            "true,error,true,Uncaught RangeError: three,three,string,number,true,true|onerror|5|Uncaught RangeError: three|three|number|\
+             true,error,true,Uncaught Error: four,four,string,number,true,true|onerror|5|Uncaught Error: four|four|number|TypeError|\
+             true,error,true,Uncaught TypeError: two,two,string,number,true,true|onerror|5|Uncaught TypeError: two|two|number"
+        );
+        assert_eq!(lines(&mut h), Vec::<String>::new(), "handled: not logged");
+        let mut s = |src: &str| message_step(&mut h, src);
+        // Rejections nobody handles, and one handled late.
+        assert_eq!(
+            s("onerror = null; var p; onunhandledrejection = function (e) { L.push([e instanceof PromiseRejectionEvent, e.type, e.cancelable, e.reason, e.promise === p].join()); e.preventDefault() }; \
+               addEventListener('rejectionhandled', e => L.push('handled:' + e.reason + ':' + (e.promise === p) + ':' + e.cancelable)); \
+               p = Promise.reject('why'); Promise.reject('caught').catch(() => {}); setTimeout(() => p.catch(() => {}), 0)"),
+            "true,unhandledrejection,true,why,true|handled:why:true:false"
+        );
+        assert_eq!(
+            s("onunhandledrejection = null; var q = Promise.resolve(); \
+               L.push(t(() => new PromiseRejectionEvent('x')), t(() => new PromiseRejectionEvent('x', {})), new PromiseRejectionEvent('x', {promise: q, reason: 1}).reason, \
+                   new ErrorEvent('e', {message: 'm', lineno: 3, colno: 4, filename: 'f', error: q}).lineno, new ErrorEvent('e').error, new ErrorEvent('e').message === '', \
+                   'onrejectionhandled' in window, 'onunhandledrejection' in document.body, 'onunhandledrejection' in document.getElementById('d'))"),
+            "TypeError|TypeError|1|3||true|true|true|false"
+        );
+        // Idle callbacks: tasks, in order, cancellable.
+        assert_eq!(
+            s("var a = requestIdleCallback(d => L.push(['idle', d instanceof IdleDeadline, d.didTimeout, d.timeRemaining() > 0 && d.timeRemaining() <= 50].join())); \
+               var b = requestIdleCallback(() => L.push('cancelled')); requestIdleCallback(() => L.push('second'), {timeout: 10}); cancelIdleCallback(b); \
+               L.push(a > 0 && b > a, t(() => requestIdleCallback()), t(() => requestIdleCallback(1)), t(() => new IdleDeadline()))"),
+            "true|TypeError|TypeError|TypeError|idle,true,false,true|second"
+        );
+        // The window's own members and the interface objects.
+        assert_eq!(
+            s("name = 5; status = 7; \
+               L.push(name === '5', status === '7', origin, isSecureContext, crossOriginIsolated, length, opener, closed, frameElement, window.event, alert('x'), confirm('x'), prompt('x'), \
+                   open('https://example.test/'), focus(), blur(), print(), window instanceof Window, navigator instanceof Navigator, location instanceof Location, \
+                   screen instanceof Screen, visualViewport instanceof VisualViewport, visualViewport instanceof EventTarget, document instanceof HTMLDocument, \
+                   String(window), String(navigator), document.firstChild instanceof DocumentType, document.firstChild instanceof Node, t(() => new Window()), \
+                   (origin = 3, origin), (length = 4, length))"),
+            "true|true|https://example.test|true|false|0||false||||false||||||true|true|true|true|true|true|true|[object Window]|[object Navigator]|true|true|TypeError|3|4"
+        );
+        // SVG and MathML elements have their interfaces.
+        assert_eq!(
+            s("var sv = document.getElementById('s'), c = document.getElementById('c'), m = document.getElementById('m'), d = document.getElementById('d'); \
+               L.push(sv instanceof SVGSVGElement, sv instanceof SVGGraphicsElement, sv instanceof SVGElement, sv instanceof Element, sv instanceof HTMLElement, \
+                   c instanceof SVGCircleElement, c instanceof SVGGeometryElement, Object.prototype.toString.call(c), c.ownerSVGElement === sv, sv.ownerSVGElement, \
+                   sv.className instanceof SVGAnimatedString, sv.className.baseVal, sv.className === sv.className, (sv.className.baseVal = 'z', sv.getAttribute('class')), sv.className.animVal, \
+                   typeof d.className, m instanceof MathMLElement, d instanceof SVGElement, document.createElementNS('http://www.w3.org/2000/svg', 'path') instanceof SVGPathElement, \
+                   t(() => Object.getOwnPropertyDescriptor(SVGElement.prototype, 'className').get.call(d)), typeof sv.style, t(() => new SVGElement()))"),
+            "true|true|true|true|false|true|true|[object SVGCircleElement]|true||true|k|true|z|z|string|true|false|true|TypeError|object|TypeError"
+        );
+        // The small event classes.
+        assert_eq!(
+            s("var an = new AnimationEvent('animationend', {animationName: 'spin', elapsedTime: 1.5, bubbles: true}), tr = new TransitionEvent('transitionend', {propertyName: 'top'}), \
+                   cl = new CloseEvent('close', {code: 65537, reason: 'r', wasClean: 1}); \
+               L.push(an.animationName, an.elapsedTime, an.pseudoElement === '', an.bubbles, an instanceof Event, tr.propertyName, tr.elapsedTime, cl.code, cl.reason, cl.wasClean, \
+                   new PageTransitionEvent('pageshow', {persisted: true}).persisted, new ToggleEvent('toggle', {newState: 'open'}).newState, new ToggleEvent('toggle').oldState === '', \
+                   t(() => new AnimationEvent()), t(() => AnimationEvent('x')), t(() => new AnimationEvent('x', {elapsedTime: NaN})), \
+                   t(() => Object.getOwnPropertyDescriptor(AnimationEvent.prototype, 'elapsedTime').get.call(tr)), 'onanimationend' in d, 'ontransitionend' in window, String(an))"),
+            "spin|1.5|true|true|true|top|0|1|r|true|true|open|true|TypeError|TypeError|TypeError|TypeError|true|true|[object AnimationEvent]"
+        );
+        assert_eq!(lines(&mut h), Vec::<String>::new());
     }
 
     #[test]
@@ -4780,7 +5149,7 @@ mod tests {
               <img id=i src=pic.png alt=Alt srcset='a.png 2x' sizes=100vw usemap=#m ismap crossorigin loading=LAZY width=40></body>",
         );
         h.lend_document(doc, false, Default::default());
-        h.run_script("var $ = id => document.getElementById(id), name = f => { try { f(); return 'no' } catch (e) { return e.name } };");
+        h.run_script("var $ = id => document.getElementById(id), nameOf = f => { try { f(); return 'no' } catch (e) { return e.name } };");
         // The hyperlink: its URL against the base, and each part.
         assert_eq!(
             eval(
@@ -4814,7 +5183,7 @@ mod tests {
              rel.html,https://example.test/app/rel.html,1,new,t,r,de,text/html,origin,ORIGIN,true,false"
         );
         assert_eq!(
-            eval(&mut h, "var ar = $('ar'); [ar.href, ar.pathname, ar.alt, ar.shape, ar.coords, ar.noHref, String(ar), 'text' in ar, name(() => HTMLAnchorElement.prototype.__lookupGetter__('href').call(ar) && 'no')].join()"),
+            eval(&mut h, "var ar = $('ar'); [ar.href, ar.pathname, ar.alt, ar.shape, ar.coords, ar.noHref, String(ar), 'text' in ar, nameOf(() => HTMLAnchorElement.prototype.__lookupGetter__('href').call(ar) && 'no')].join()"),
             "https://example.test/area,/area,Area,rect,0,0,1,1,false,https://example.test/area,false,no"
         );
         // img: what reflects an attribute; with no image and no layout,
@@ -4837,7 +5206,7 @@ mod tests {
                 &mut h,
                 "var im = new Image(), sized = new Image(30, 20), blank = document.createElement('img'); \
                  [im instanceof HTMLImageElement, im instanceof Image, im.localName, im.getAttributeNames().length, sized.getAttribute('width'), sized.getAttribute('height'), \
-                  Image.prototype === HTMLImageElement.prototype, Image.name, Image.length, name(() => Image()), blank.complete, im.complete, im.src === '', \
+                  Image.prototype === HTMLImageElement.prototype, Image.name, Image.length, nameOf(() => Image()), blank.complete, im.complete, im.src === '', \
                   (im.src = '/z.png', im.src), Object.keys(window).includes('Image')].join()"
             ),
             "true,true,img,0,30,20,true,Image,0,TypeError,true,true,true,https://example.test/z.png,false"
@@ -4847,7 +5216,7 @@ mod tests {
                 &mut h,
                 "var o = new Option('Text', 'v', true, false), plain = new Option(), sel = new Option('s', undefined, false, true); \
                  [o instanceof HTMLOptionElement, o.textContent, o.getAttribute('value'), o.hasAttribute('selected'), o.selected, plain.childNodes.length, plain.hasAttribute('value'), \
-                  sel.selected, sel.hasAttribute('selected'), Option.prototype === HTMLOptionElement.prototype, name(() => Option())].join()"
+                  sel.selected, sel.hasAttribute('selected'), Option.prototype === HTMLOptionElement.prototype, nameOf(() => Option())].join()"
             ),
             "true,Text,v,true,false,0,false,true,false,true,TypeError"
         );
@@ -4867,7 +5236,7 @@ mod tests {
               <form id=f><input type=checkbox id=c><button id=sub></button></form></body>",
         );
         h.lend_document(doc, false, Default::default());
-        h.run_script("var $ = id => document.getElementById(id), name = f => { try { f(); return 'no' } catch (e) { return e.name } };");
+        h.run_script("var $ = id => document.getElementById(id), nameOf = f => { try { f(); return 'no' } catch (e) { return e.name } };");
         // Reading: strings, keywords in their canonical case, flags.
         assert_eq!(
             eval(
@@ -4917,7 +5286,7 @@ mod tests {
                   (q.spellcheck = false, q.getAttribute('spellcheck')), (q.translate = false, q.getAttribute('translate')), (q.translate = true, q.getAttribute('translate')), \
                   e.contentEditable, e.isContentEditable, $('in').contentEditable, $('in').isContentEditable, $('out').contentEditable, $('out').isContentEditable, \
                   $('deep').isContentEditable, q.isContentEditable, (q.contentEditable = 'PLAINTEXT-ONLY', q.getAttribute('contenteditable')), q.isContentEditable, \
-                  (q.contentEditable = 'inherit', q.hasAttribute('contenteditable')), name(() => { q.contentEditable = 'maybe' }), (q.isContentEditable = true, q.isContentEditable)].join()"
+                  (q.contentEditable = 'inherit', q.hasAttribute('contenteditable')), nameOf(() => { q.contentEditable = 'maybe' }), (q.isContentEditable = true, q.isContentEditable)].join()"
             ),
             "true,false,true,true,0,false,false,false,true,true,false,no,yes,true,true,inherit,true,false,false,false,false,plaintext-only,true,false,SyntaxError,false"
         );
@@ -4949,7 +5318,7 @@ mod tests {
                  c.addEventListener('click', ev => ev.preventDefault(), { once: true }); c.click(); first.push(c.checked, seen.length); seen = []; \
                  $('dis').click(); first.push(seen.length); var again = 0; p.addEventListener('click', () => { again++; p.click(); }); p.click(); first.push(again); \
                  var submitted = 0; $('f').addEventListener('submit', ev => { submitted++; ev.preventDefault(); }); $('sub').click(); first.push(submitted, typeof p.click, \
-                 name(() => HTMLElement.prototype.click.call($('svg')))); first.join()"
+                 nameOf(() => HTMLElement.prototype.click.call($('svg')))); first.join()"
             ),
             "true,c/false/true/true/true/true/0/true,true,1,0,1,1,function,TypeError"
         );
@@ -4970,12 +5339,12 @@ mod tests {
         assert_eq!(
             eval(
                 &mut h,
-                "var name = f => { try { f(); return 'no' } catch (e) { return e.name } }; \
+                "var nameOf = f => { try { f(); return 'no' } catch (e) { return e.name } }; \
                  var d = document.getElementById('d'), m = d.attributes; \
                  [m === d.attributes, m instanceof NamedNodeMap, Object.prototype.toString.call(m), m.length, Array.from(m).map(a => a.name).join('+'), [...m].length, \
                   m[0].name, m[0] === m[0], m.id === m[0], m.item(1).value, m.item(9), m[9], m.getNamedItem('CLASS') === m[1], m.getNamedItem('nope'), \
                   'id' in m, 0 in m, 9 in m, 'nope' in m, Object.keys(m).join('+'), Object.getOwnPropertyNames(m).join('+'), typeof m.item, \
-                  name(() => new NamedNodeMap()), name(() => new Attr())].join()"
+                  nameOf(() => new NamedNodeMap()), nameOf(() => new Attr())].join()"
             ),
             "true,true,[object NamedNodeMap],4,id+class+data-x+title,4,id,true,true,a b,,,true,,true,true,false,false,0+1+2+3,0+1+2+3+id+class+data-x+title,function,TypeError,TypeError"
         );
@@ -5010,10 +5379,10 @@ mod tests {
                 "var n = document.createAttribute('CLASS'); n.value = 'c'; var was = m.class; var old = d.setAttributeNode(n); \
                  var other = document.getElementById('other'); \
                  [n.name, old === was, old.value, String(old.ownerElement), d.className, m.class === n, Array.from(m).map(x => x.name).join('+'), \
-                  name(() => other.setAttributeNode(n)), String(other.setAttributeNode(n.cloneNode())), other.className, n.cloneNode().isEqualNode(n), n.cloneNode() === n, \
+                  nameOf(() => other.setAttributeNode(n)), String(other.setAttributeNode(n.cloneNode())), other.className, n.cloneNode().isEqualNode(n), n.cloneNode() === n, \
                   n.isEqualNode(a), n.isEqualNode(null), n.isSameNode(n), d.removeAttributeNode(n) === n, d.hasAttribute('class'), String(n.ownerElement), \
-                  name(() => d.removeAttributeNode(n)), name(() => m.removeNamedItem('nope')), m.removeNamedItem('data-x').value, m.length, \
-                  name(() => d.setAttributeNode({})), name(() => m.setNamedItem())].join()"
+                  nameOf(() => d.removeAttributeNode(n)), nameOf(() => m.removeNamedItem('nope')), m.removeNamedItem('data-x').value, m.length, \
+                  nameOf(() => d.setAttributeNode({})), nameOf(() => m.setNamedItem())].join()"
             ),
             "class,true,a b,null,c,true,class+data-x+title+id,InUseAttributesError,null,c,true,false,false,false,true,true,false,null,NotFoundError,NotFoundError,1,2,TypeError,TypeError"
         );
@@ -5041,10 +5410,10 @@ mod tests {
             eval(
                 &mut h,
                 "var q = document.createAttributeNS('http://example.test/ns', 'p:Loc'); \
-                 [q.name, q.prefix, q.localName, q.namespaceURI, q.value, String(q.ownerElement), name(() => document.createAttribute('')), name(() => document.createAttribute()), \
-                  name(() => document.createAttributeNS('', 'a:b')), name(() => document.createAttributeNS('http://example.test/', 'xmlns')), \
-                  name(() => document.createAttributeNS('http://example.test/', 'xml:a')), name(() => document.createAttributeNS('http://www.w3.org/2000/xmlns/', 'a')), \
-                  name(() => document.createAttributeNS(null, 'a b')), document.createAttributeNS(null, 'Plain').name, \
+                 [q.name, q.prefix, q.localName, q.namespaceURI, q.value, String(q.ownerElement), nameOf(() => document.createAttribute('')), nameOf(() => document.createAttribute()), \
+                  nameOf(() => document.createAttributeNS('', 'a:b')), nameOf(() => document.createAttributeNS('http://example.test/', 'xmlns')), \
+                  nameOf(() => document.createAttributeNS('http://example.test/', 'xml:a')), nameOf(() => document.createAttributeNS('http://www.w3.org/2000/xmlns/', 'a')), \
+                  nameOf(() => document.createAttributeNS(null, 'a b')), document.createAttributeNS(null, 'Plain').name, \
                   (s.setAttributeNodeNS(q), s.getAttributeNS('http://example.test/ns', 'Loc') === ''), s.attributes['p:Loc'] === q].join()"
             ),
             "p:Loc,p,Loc,http://example.test/ns,,null,InvalidCharacterError,TypeError,NamespaceError,NamespaceError,NamespaceError,NamespaceError,InvalidCharacterError,Plain,true,true"
@@ -5061,10 +5430,10 @@ mod tests {
         assert_eq!(
             eval(
                 &mut h,
-                "var name = f => { try { f(); return 'no' } catch (e) { return e.name } }; \
+                "var nameOf = f => { try { f(); return 'no' } catch (e) { return e.name } }; \
                  [typeof customElements, customElements instanceof CustomElementRegistry, Object.prototype.toString.call(customElements), \
                   customElements === window.customElements, Object.keys(CustomElementRegistry.prototype).sort().join('+'), customElements.define.length, \
-                  name(() => customElements.define.call({}, 'a-b', class extends HTMLElement {}))].join()"
+                  nameOf(() => customElements.define.call({}, 'a-b', class extends HTMLElement {}))].join()"
             ),
             "object,true,[object CustomElementRegistry],true,define+get+getName+upgrade+whenDefined,2,TypeError"
         );
@@ -5074,17 +5443,17 @@ mod tests {
                 &mut h,
                 "class Used extends HTMLElement {} customElements.define('x-used', Used); \
                  var proto = cb => { var C = function () {}; C.prototype = cb; return C; }; \
-                 [name(() => customElements.define('x-a')), name(() => customElements.define('x-a', 1)), name(() => customElements.define('x-a', () => {})), \
-                  name(() => customElements.define('nohyphen', class extends HTMLElement {})), name(() => customElements.define('X-a', class extends HTMLElement {})), \
-                  name(() => customElements.define('font-face', class extends HTMLElement {})), name(() => customElements.define('x-used', class extends HTMLElement {})), \
-                  name(() => customElements.define('x-again', Used)), name(() => customElements.define('x-a', class extends HTMLElement {}, { extends: 'x-used' })), \
-                  name(() => customElements.define('x-a', class extends HTMLElement {}, { extends: 'nosuchelement' })), \
-                  name(() => customElements.define('x-a', class extends HTMLElement {}, 5)), name(() => customElements.define('x-a', proto(1))), \
-                  name(() => customElements.define('x-a', proto({ connectedCallback: 1 }))), \
-                  name(() => customElements.define('x-a', class extends HTMLElement { static observedAttributes = 5; attributeChangedCallback() {} })), \
-                  name(() => customElements.define('x-a', class extends HTMLElement { static get disabledFeatures() { throw new RangeError('mine') } })), \
-                  name(() => customElements.define('x-a', class extends HTMLElement { static get formAssociated() { customElements.define('x-nested', class extends HTMLElement {}); } })), \
-                  customElements.get('x-a'), customElements.get('x-nested'), name(() => customElements.define('x-a', class extends HTMLElement {})), typeof customElements.get('x-a')].join()"
+                 [nameOf(() => customElements.define('x-a')), nameOf(() => customElements.define('x-a', 1)), nameOf(() => customElements.define('x-a', () => {})), \
+                  nameOf(() => customElements.define('nohyphen', class extends HTMLElement {})), nameOf(() => customElements.define('X-a', class extends HTMLElement {})), \
+                  nameOf(() => customElements.define('font-face', class extends HTMLElement {})), nameOf(() => customElements.define('x-used', class extends HTMLElement {})), \
+                  nameOf(() => customElements.define('x-again', Used)), nameOf(() => customElements.define('x-a', class extends HTMLElement {}, { extends: 'x-used' })), \
+                  nameOf(() => customElements.define('x-a', class extends HTMLElement {}, { extends: 'nosuchelement' })), \
+                  nameOf(() => customElements.define('x-a', class extends HTMLElement {}, 5)), nameOf(() => customElements.define('x-a', proto(1))), \
+                  nameOf(() => customElements.define('x-a', proto({ connectedCallback: 1 }))), \
+                  nameOf(() => customElements.define('x-a', class extends HTMLElement { static observedAttributes = 5; attributeChangedCallback() {} })), \
+                  nameOf(() => customElements.define('x-a', class extends HTMLElement { static get disabledFeatures() { throw new RangeError('mine') } })), \
+                  nameOf(() => customElements.define('x-a', class extends HTMLElement { static get formAssociated() { customElements.define('x-nested', class extends HTMLElement {}); } })), \
+                  customElements.get('x-a'), customElements.get('x-nested'), nameOf(() => customElements.define('x-a', class extends HTMLElement {})), typeof customElements.get('x-a')].join()"
             ),
             "TypeError,TypeError,TypeError,SyntaxError,SyntaxError,SyntaxError,NotSupportedError,NotSupportedError,NotSupportedError,NotSupportedError,\
              TypeError,TypeError,TypeError,TypeError,RangeError,NotSupportedError,,,no,function"
@@ -5118,7 +5487,7 @@ mod tests {
             eval(
                 &mut h,
                 "[customElements.get('x-used') === Used, customElements.get('x-none'), customElements.getName(Used), customElements.getName(class {}), \
-                  name(() => customElements.getName(1)), name(() => customElements.get())].join()"
+                  nameOf(() => customElements.getName(1)), nameOf(() => customElements.get())].join()"
             ),
             "true,,x-used,,TypeError,TypeError"
         );
@@ -5153,7 +5522,7 @@ mod tests {
         assert_eq!(
             eval(
                 &mut h,
-                "var name = f => { try { f(); return 'no' } catch (e) { return e.name } }; var log = []; \
+                "var nameOf = f => { try { f(); return 'no' } catch (e) { return e.name } }; var log = []; \
                  var first = document.querySelector('x-early'), before = Object.getPrototypeOf(first) === HTMLElement.prototype; \
                  class Early extends HTMLElement { static observedAttributes = ['a']; \
                    constructor() { super(); log.push('new:' + (this instanceof Early) + ':' + this.getAttribute('a')); } \
@@ -5171,8 +5540,8 @@ mod tests {
                 &mut h,
                 "log = []; var made = new Early(); var created = document.createElement('X-Early'); \
                  [made instanceof Early, made.localName, made.isConnected, made.ownerDocument === document, made.getAttributeNames().length, created instanceof Early, \
-                  created !== made, created.localName, log.join(' '), name(() => new HTMLElement()), name(() => HTMLElement()), \
-                  name(() => new (class extends HTMLElement {})())].join()"
+                  created !== made, created.localName, log.join(' '), nameOf(() => new HTMLElement()), nameOf(() => HTMLElement()), \
+                  nameOf(() => new (class extends HTMLElement {})())].join()"
             ),
             "true,x-early,false,true,0,true,true,x-early,new:true:null new:true:null,TypeError,TypeError,TypeError"
         );
@@ -5184,7 +5553,7 @@ mod tests {
                 "var loose = document.createElement('div'); loose.innerHTML = '<x-late></x-late>'; var late = loose.firstChild; \
                  var alone = document.createElement('x-late'); class Late extends HTMLElement {} customElements.define('x-late', Late); \
                  var a = [late instanceof Late, alone instanceof Late]; customElements.upgrade(loose); customElements.upgrade(alone); \
-                 a.concat([late instanceof Late, alone instanceof Late, name(() => customElements.upgrade(1)), name(() => customElements.upgrade())]).join()"
+                 a.concat([late instanceof Late, alone instanceof Late, nameOf(() => customElements.upgrade(1)), nameOf(() => customElements.upgrade())]).join()"
             ),
             "false,false,true,true,TypeError,TypeError"
         );
@@ -5422,10 +5791,10 @@ mod tests {
         assert_eq!(
             eval(
                 &mut h,
-                "var name = f => { try { f(); return 'no' } catch (e) { return e.name } }; \
+                "var nameOf = f => { try { f(); return 'no' } catch (e) { return e.name } }; \
                  [typeof crypto, crypto instanceof Crypto, Object.prototype.toString.call(crypto), crypto === self.crypto, Object.keys(Crypto.prototype).sort().join('+'), \
-                  crypto.getRandomValues.length, crypto.randomUUID.length, name(() => new Crypto()), name(() => crypto.getRandomValues.call({}, new Uint8Array(1))), \
-                  name(() => crypto.randomUUID.call({})), name(() => crypto.getRandomValues())].join()"
+                  crypto.getRandomValues.length, crypto.randomUUID.length, nameOf(() => new Crypto()), nameOf(() => crypto.getRandomValues.call({}, new Uint8Array(1))), \
+                  nameOf(() => crypto.randomUUID.call({})), nameOf(() => crypto.getRandomValues())].join()"
             ),
             "object,true,[object Crypto],true,getRandomValues+randomUUID,1,0,TypeError,TypeError,TypeError,TypeError"
         );
@@ -5435,15 +5804,15 @@ mod tests {
                 "var bad = []; \
                  for (var T of [Int8Array, Int16Array, Int32Array, BigInt64Array, Uint8Array, Uint8ClampedArray, Uint16Array, Uint32Array, BigUint64Array]) { \
                    var a = new T(8); var r = crypto.getRandomValues(a); if (r !== a || r.constructor !== T) bad.push(T.name + ' returned'); \
-                   var q = name(() => crypto.getRandomValues(new T(65536 / T.BYTES_PER_ELEMENT + 1))); if (q !== 'QuotaExceededError') bad.push(T.name + ' quota ' + q); \
-                   if (name(() => crypto.getRandomValues(new T(65536 / T.BYTES_PER_ELEMENT))) !== 'no') bad.push(T.name + ' at the quota'); \
+                   var q = nameOf(() => crypto.getRandomValues(new T(65536 / T.BYTES_PER_ELEMENT + 1))); if (q !== 'QuotaExceededError') bad.push(T.name + ' quota ' + q); \
+                   if (nameOf(() => crypto.getRandomValues(new T(65536 / T.BYTES_PER_ELEMENT))) !== 'no') bad.push(T.name + ' at the quota'); \
                    if (crypto.getRandomValues(new T(0)).length !== 0) bad.push(T.name + ' empty'); \
-                   var Sub = class extends T {}; if (name(() => crypto.getRandomValues(new Sub(256))) !== 'no') bad.push(T.name + ' subclass'); \
+                   var Sub = class extends T {}; if (nameOf(() => crypto.getRandomValues(new Sub(256))) !== 'no') bad.push(T.name + ' subclass'); \
                  } \
                  var floats = [Float32Array, Float64Array]; if (typeof Float16Array === 'function') floats.push(Float16Array); \
-                 for (var F of floats) for (var n of [6, 65536]) { var m = name(() => crypto.getRandomValues(new F(n))); if (m !== 'TypeMismatchError') bad.push(F.name + ' ' + m); } \
-                 for (var n of [6, 65537]) { var m = name(() => crypto.getRandomValues(new DataView(new ArrayBuffer(n)))); if (m !== 'TypeMismatchError') bad.push('DataView ' + m); } \
-                 for (var v of [{}, [1, 2], 1, 'x', null, undefined, new ArrayBuffer(8)]) { var m = name(() => crypto.getRandomValues(v)); if (m !== 'TypeError') bad.push(String(v) + ' ' + m); } \
+                 for (var F of floats) for (var n of [6, 65536]) { var m = nameOf(() => crypto.getRandomValues(new F(n))); if (m !== 'TypeMismatchError') bad.push(F.name + ' ' + m); } \
+                 for (var n of [6, 65537]) { var m = nameOf(() => crypto.getRandomValues(new DataView(new ArrayBuffer(n)))); if (m !== 'TypeMismatchError') bad.push('DataView ' + m); } \
+                 for (var v of [{}, [1, 2], 1, 'x', null, undefined, new ArrayBuffer(8)]) { var m = nameOf(() => crypto.getRandomValues(v)); if (m !== 'TypeError') bad.push(String(v) + ' ' + m); } \
                  var big = new Uint8Array(1024); crypto.getRandomValues(big); if (!big.some(x => x !== 0)) bad.push('not filled'); \
                  var whole = new Uint8Array(64); crypto.getRandomValues(whole.subarray(16, 32)); \
                  if (!whole.slice(0, 16).every(x => x === 0) || !whole.slice(32).every(x => x === 0) || !whole.slice(16, 32).some(x => x !== 0)) bad.push('the view only'); \

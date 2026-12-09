@@ -145,6 +145,9 @@ fn with_listeners<R>(
         if let Some(mut own) = object.downcast_mut::<crate::xhr::UploadData>() {
             return Ok(f(&mut own.listeners));
         }
+        if let Some(mut own) = object.downcast_mut::<crate::messaging::PortData>() {
+            return Ok(f(&mut own.listeners));
+        }
     }
     let shared = dom(context)?;
     let mut dom = shared.borrow_mut();
@@ -173,6 +176,8 @@ pub(crate) struct Events {
     /// For `timeStamp`.
     started: Instant,
     next_plain: u64,
+    /// The event whose listener is running: `window.event`.
+    pub(crate) current: Option<JsObject>,
 }
 
 /// What the handler slot of a node was last set from: the content
@@ -192,6 +197,7 @@ impl Default for Events {
             errors: Vec::new(),
             started: Instant::now(),
             next_plain: 1,
+            current: None,
         }
     }
 }
@@ -280,8 +286,18 @@ impl EventData {
         }
     }
 
-    /// `new Event(type, init)`: the arguments of any event constructor.
+    /// `new Event(type, init)`: the arguments of any event constructor,
+    /// and `CustomEvent`'s `detail`.
     fn from_args(args: &[JsValue], context: &mut Context) -> JsResult<Self> {
+        let mut data = Self::from_event_init(args, context)?;
+        if let Some(o) = args.get_or_undefined(1).as_object() {
+            data.detail = o.get(js_string!("detail"), context)?;
+        }
+        Ok(data)
+    }
+
+    /// The type and `EventInit`'s members, nothing else read.
+    fn from_event_init(args: &[JsValue], context: &mut Context) -> JsResult<Self> {
         let kind = args.get_or_undefined(0).to_string(context)?.to_std_string_escaped();
         let init = args.get_or_undefined(1);
         let flag = |name: &str, context: &mut Context| -> JsResult<bool> {
@@ -294,11 +310,7 @@ impl EventData {
         let cancelable = flag("cancelable", context)?;
         let composed = flag("composed", context)?;
         let now = now_ms(context)?;
-        let mut data = Self::new(kind, bubbles, cancelable, composed, false, now);
-        if let Some(o) = init.as_object() {
-            data.detail = o.get(js_string!("detail"), context)?;
-        }
-        Ok(data)
+        Ok(Self::new(kind, bubbles, cancelable, composed, false, now))
     }
 }
 
@@ -335,6 +347,37 @@ pub(crate) fn constructed_event_with_value(args: &[JsValue], proto: JsObject, va
     let mut data = EventData::from_args(args, context)?;
     data.detail = value;
     Ok(JsObject::from_proto_and_data(proto, data))
+}
+
+/// `constructed_event_with_value` for a class that reads its own init
+/// members: only `EventInit`'s are read here, and `value` is made by
+/// `members` after them (WebIDL reads the inherited members first).
+pub(crate) fn constructed_event_with(
+    args: &[JsValue],
+    proto: JsObject,
+    members: impl FnOnce(&mut Context) -> JsResult<JsValue>,
+    context: &mut Context,
+) -> JsResult<JsObject> {
+    let mut data = EventData::from_event_init(args, context)?;
+    data.detail = members(context)?;
+    Ok(JsObject::from_proto_and_data(proto, data))
+}
+
+/// The `init<X>Event(type, bubbles, cancelable, ...)` of such a class:
+/// `initEvent`'s part, and `value` in the value slot. Nothing while the
+/// event is being dispatched.
+pub(crate) fn init_event_with_value(event: &JsObject, kind: String, bubbles: bool, cancelable: bool, value: JsValue) -> JsResult<()> {
+    let mut data = event.downcast_mut::<EventData>().ok_or_else(illegal_invocation)?;
+    if !data.flags.dispatching {
+        data.kind = kind;
+        data.flags.bubbles = bubbles;
+        data.flags.cancelable = cancelable;
+        data.flags.default_prevented = false;
+        data.flags.is_trusted = false;
+        data.target = None;
+        data.detail = value;
+    }
+    Ok(())
 }
 
 /// The value slot of an event made by the two functions above.
@@ -1246,6 +1289,14 @@ const HANDLER_NAMES: &[&str] = &[
     "oncompositionupdate",
     "oncompositionend",
     "onstorage",
+    "onanimationstart",
+    "onanimationiteration",
+    "onanimationend",
+    "onanimationcancel",
+    "ontransitionrun",
+    "ontransitionstart",
+    "ontransitionend",
+    "ontransitioncancel",
 ];
 
 /// The handlers a `body` element forwards to `window`: `<body
@@ -1265,6 +1316,10 @@ const WINDOW_FORWARDED: &[&str] = &[
     "beforeunload",
     "pagehide",
     "pageshow",
+    "message",
+    "messageerror",
+    "unhandledrejection",
+    "rejectionhandled",
 ];
 
 /// Whether `body`'s `on<kind>` attribute is `window`'s handler for
@@ -1355,6 +1410,9 @@ fn this_target(this: &JsValue, context: &mut Context) -> JsResult<EventTargetRef
     }
     if let Some(upload) = o.downcast_ref::<crate::xhr::UploadData>() {
         return Ok(EventTargetRef::Plain(upload.id));
+    }
+    if let Some(port) = o.downcast_ref::<crate::messaging::PortData>() {
+        return Ok(EventTargetRef::Plain(port.id));
     }
     Err(illegal_invocation())
 }
@@ -1629,7 +1687,17 @@ fn invoke(
         {
             d.flags.in_passive = true;
         }
-        let result = if listener.callback.is_callable() {
+        // `window.onerror` takes the error's parts, and cancels by
+        // returning true.
+        let previous = dom(context)?.borrow_mut().events.current.replace(event.clone());
+        let onerror = (listener.handler && target == EventTargetRef::Window && kind == "error")
+            .then(|| crate::errors::onerror_arguments(event))
+            .flatten();
+        let result = if let Some(arguments) = &onerror
+            && listener.callback.is_callable()
+        {
+            listener.callback.call(&object.clone().into(), arguments, context)
+        } else if listener.callback.is_callable() {
             listener.callback.call(&object.clone().into(), &[event.clone().into()], context)
         } else {
             match listener.callback.get(js_string!("handleEvent"), context)?.as_object() {
@@ -1642,21 +1710,19 @@ fn invoke(
         if let Some(mut d) = event.downcast_mut::<EventData>() {
             d.flags.in_passive = false;
         }
+        dom(context)?.borrow_mut().events.current = previous;
         match result {
             Ok(value) => {
                 // An `on<type>` handler returning false cancels.
                 if listener.handler
-                    && value.as_boolean() == Some(false)
+                    && value.as_boolean() == Some(onerror.is_some())
                     && let Some(mut d) = event.downcast_mut::<EventData>()
                     && d.flags.cancelable
                 {
                     d.flags.default_prevented = true;
                 }
             }
-            Err(err) => {
-                let shared = dom(context)?;
-                shared.borrow_mut().events.errors.push(format!("Uncaught {err}"));
-            }
+            Err(err) => crate::errors::report_exception(&err, context),
         }
     }
     Ok(())
@@ -1683,7 +1749,30 @@ const OWN_HANDLER_NAMES: &[&str] = &[
     "onprogress",
     "ontimeout",
     "onloadend",
+    // `MessageEventTarget`'s (a `MessagePort`) and `window`'s, which
+    // `body` and `frameset` forward.
+    "onmessage",
+    "onmessageerror",
+    "onunhandledrejection",
+    "onrejectionhandled",
 ];
+
+/// The kinds whose handlers only `window` has, with `body` and
+/// `frameset` to forward them (and a port, for the message ones).
+const WINDOW_ONLY: &[&str] = &["message", "messageerror", "unhandledrejection", "rejectionhandled"];
+
+/// Put `on<type>` accessors of `WindowEventHandlers` on `window` and on
+/// `body` and `frameset`, which forward them.
+pub(crate) fn add_window_handlers(names: &[&str], context: &mut Context) -> JsResult<()> {
+    let global = context.global_object();
+    add_handler_properties(&global, names, context)?;
+    for name in ["HTMLBodyElement", "HTMLFrameSetElement"] {
+        if let Some(proto) = crate::elements::prototype(name, context) {
+            add_handler_properties(&proto, names, context)?;
+        }
+    }
+    Ok(())
+}
 
 /// Put the `on<type>` accessors named on a class's prototype
 /// (`XMLHttpRequestEventTarget`, `XMLHttpRequest`); the names must be
@@ -1759,7 +1848,7 @@ fn ensure_attribute_handler(target: EventTargetRef, kind: &str, context: &mut Co
                 Err(err) => {
                     // A syntax error leaves no handler, as in browsers.
                     set_handler(target, None, kind, None, context)?;
-                    shared.borrow_mut().events.errors.push(format!("Uncaught {err}"));
+                    crate::errors::report_exception(&err, context);
                 }
             }
         }
@@ -1807,9 +1896,33 @@ fn set_handler(
     })
 }
 
+/// `onmessage` and `onmessageerror` are `window`'s, a port's, and (to
+/// forward them) `body`'s and `frameset`'s: on any other node or the
+/// document their accessors are an illegal invocation.
+fn check_message_receiver(target: EventTargetRef, kind: &str, context: &mut Context) -> JsResult<()> {
+    if !WINDOW_ONLY.contains(&kind) {
+        return Ok(());
+    }
+    match target {
+        EventTargetRef::Window | EventTargetRef::Plain(_) => Ok(()),
+        EventTargetRef::Document => Err(illegal_invocation()),
+        EventTargetRef::Node(id) => {
+            let shared = dom(context)?;
+            let dom = shared.borrow();
+            let forwards = dom
+                .doc
+                .element(id)
+                .is_some_and(|e| e.is_html() && matches!(&*e.name.local, "body" | "frameset"));
+            if forwards { Ok(()) } else { Err(illegal_invocation()) }
+        }
+    }
+}
+
 fn handler_get(this: &JsValue, _: &[JsValue], index: &u8, context: &mut Context) -> JsResult<JsValue> {
     let kind = handler_kind(*index);
-    let target = forward_body(this_target(this, context)?, kind, context)?;
+    let target = this_target(this, context)?;
+    check_message_receiver(target, kind, context)?;
+    let target = forward_body(target, kind, context)?;
     ensure_attribute_handler(target, kind, context)?;
     with_listeners(target, this.as_object().as_ref(), context, |list| {
         list.iter()
@@ -1820,7 +1933,9 @@ fn handler_get(this: &JsValue, _: &[JsValue], index: &u8, context: &mut Context)
 
 fn handler_set(this: &JsValue, args: &[JsValue], index: &u8, context: &mut Context) -> JsResult<JsValue> {
     let kind = handler_kind(*index);
-    let target = forward_body(this_target(this, context)?, kind, context)?;
+    let target = this_target(this, context)?;
+    check_message_receiver(target, kind, context)?;
+    let target = forward_body(target, kind, context)?;
     let callback = args.get_or_undefined(0).as_object().filter(JsObject::is_callable);
     // A property set wins over the attribute until the attribute changes.
     let shared = dom(context)?;
@@ -1842,6 +1957,12 @@ fn handler_set(this: &JsValue, args: &[JsValue], index: &u8, context: &mut Conte
         );
     }
     set_handler(target, this.as_object().as_ref(), kind, callback, context)?;
+    // Setting a port's `onmessage` starts it.
+    if kind == "message"
+        && let Some(port) = this.as_object().filter(|o| o.is::<crate::messaging::PortData>())
+    {
+        crate::messaging::start_port(&port, context)?;
+    }
     Ok(JsValue::undefined())
 }
 

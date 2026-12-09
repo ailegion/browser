@@ -510,6 +510,9 @@ pub(crate) fn flush_images(context: &mut Context) {
 /// `HierarchyRequestError`, ...). Boa has no `DOMException` class; this is
 /// an `Error` whose `name` is set, which is what code checks.
 pub(crate) fn dom_exception(name: &str, message: &str, context: &mut Context) -> boa_engine::JsError {
+    if let Some(exception) = crate::errors::new_dom_exception(name, message, context) {
+        return boa_engine::JsError::from_opaque(exception.into());
+    }
     let error = JsNativeError::error().with_message(message.to_owned()).into_opaque(context);
     let _ = error.set(js_string!("name"), js_str(name), false, context);
     boa_engine::JsError::from_opaque(error.into())
@@ -740,8 +743,15 @@ pub(crate) fn register(context: &mut Context) -> JsResult<()> {
     crate::forms::register::<HtmlElementClass>(context)?;
     // The rest of HTML's element interfaces, under `HTMLElement`; and the
     // `Object.prototype.toString` names of those with classes here.
-    if let Some(html) = context.get_global_class::<HtmlElementClass>() {
-        crate::elements::register((html.prototype(), html.constructor().into()), context)?;
+    if let (Some(html), Some(element), Some(node)) =
+        (context.get_global_class::<HtmlElementClass>(), context.get_global_class::<ElementClass>(), context.get_global_class::<NodeClass>())
+    {
+        crate::elements::register(
+            (html.prototype(), html.constructor()),
+            (element.prototype(), element.constructor()),
+            (node.prototype(), node.constructor()),
+            context,
+        )?;
     }
     for (proto, name) in [
         (prototype_of::<HtmlElementClass>(context)?, "HTMLElement"),
@@ -1188,7 +1198,10 @@ pub(crate) fn wrap(id: NodeId, context: &mut Context) -> JsResult<JsValue> {
                     name => Proto::Made(name),
                 },
             },
+            NodeKind::Element(e) if &*e.name.ns == "http://www.w3.org/2000/svg" => Proto::Made(crate::elements::svg_interface_for(&e.name.local)),
+            NodeKind::Element(e) if &*e.name.ns == "http://www.w3.org/1998/Math/MathML" => Proto::Made("MathMLElement"),
             NodeKind::Element(_) => Proto::Element,
+            NodeKind::Doctype { .. } => Proto::Made("DocumentType"),
             NodeKind::Text(_) => Proto::Text,
             NodeKind::Comment(_) => Proto::Comment,
             NodeKind::DocumentFragment => Proto::DocumentFragment,
@@ -3191,7 +3204,9 @@ pub(crate) fn register_window_named_properties(context: &mut Context) -> JsResul
     };
     dom(context)?.borrow_mut().reflect = Some(fns);
     let target = JsObject::with_null_proto();
-    target.set_prototype(global.prototype());
+    // Under it, EventTarget.prototype (window is an event target).
+    let under = context.get_global_class::<crate::events::EventTargetClass>().map(|c| c.prototype()).or_else(|| global.prototype());
+    target.set_prototype(under);
     let proxy = JsProxy::builder(target)
         .get(named_get)
         .has(named_has)

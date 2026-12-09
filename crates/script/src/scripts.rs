@@ -82,10 +82,9 @@ fn run_inline(element: NodeId, source: &str, context: &mut Context) -> JsResult<
     let previous = shared.borrow_mut().current_script.replace(element);
     let source = Source::from_bytes(source.as_bytes()).with_path(Path::new(name.as_str()));
     let result = Script::parse(source, None, context).and_then(|script| script.evaluate(context));
-    let mut dom = shared.borrow_mut();
-    dom.current_script = previous;
+    shared.borrow_mut().current_script = previous;
     if let Err(err) = result {
-        dom.events.errors.push(format!("Uncaught {err}"));
+        crate::errors::report_exception(&err, context);
     }
     Ok(())
 }

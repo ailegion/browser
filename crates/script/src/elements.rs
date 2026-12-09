@@ -177,7 +177,90 @@ const MADE: &[(&str, &str)] = &[
     ("HTMLTrackElement", "HTMLElement"),
     ("HTMLUListElement", "HTMLElement"),
     ("HTMLUnknownElement", "HTMLElement"),
+    // SVG 2's element interfaces and MathML Core's, under `Element`
+    // (their own members come with inline SVG geometry, roadmap 19l).
+    ("SVGElement", "Element"),
+    ("SVGGraphicsElement", "SVGElement"),
+    ("SVGGeometryElement", "SVGGraphicsElement"),
+    ("SVGSVGElement", "SVGGraphicsElement"),
+    ("SVGGElement", "SVGGraphicsElement"),
+    ("SVGDefsElement", "SVGGraphicsElement"),
+    ("SVGUseElement", "SVGGraphicsElement"),
+    ("SVGImageElement", "SVGGraphicsElement"),
+    ("SVGSwitchElement", "SVGGraphicsElement"),
+    ("SVGForeignObjectElement", "SVGGraphicsElement"),
+    ("SVGAElement", "SVGGraphicsElement"),
+    ("SVGSymbolElement", "SVGGraphicsElement"),
+    ("SVGPathElement", "SVGGeometryElement"),
+    ("SVGRectElement", "SVGGeometryElement"),
+    ("SVGCircleElement", "SVGGeometryElement"),
+    ("SVGEllipseElement", "SVGGeometryElement"),
+    ("SVGLineElement", "SVGGeometryElement"),
+    ("SVGPolygonElement", "SVGGeometryElement"),
+    ("SVGPolylineElement", "SVGGeometryElement"),
+    ("SVGTextContentElement", "SVGGraphicsElement"),
+    ("SVGTextPositioningElement", "SVGTextContentElement"),
+    ("SVGTextElement", "SVGTextPositioningElement"),
+    ("SVGTSpanElement", "SVGTextPositioningElement"),
+    ("SVGTextPathElement", "SVGTextContentElement"),
+    ("SVGGradientElement", "SVGElement"),
+    ("SVGLinearGradientElement", "SVGGradientElement"),
+    ("SVGRadialGradientElement", "SVGGradientElement"),
+    ("SVGStopElement", "SVGElement"),
+    ("SVGClipPathElement", "SVGElement"),
+    ("SVGMaskElement", "SVGElement"),
+    ("SVGPatternElement", "SVGElement"),
+    ("SVGMarkerElement", "SVGElement"),
+    ("SVGFilterElement", "SVGElement"),
+    ("SVGTitleElement", "SVGElement"),
+    ("SVGDescElement", "SVGElement"),
+    ("SVGMetadataElement", "SVGElement"),
+    ("SVGStyleElement", "SVGElement"),
+    ("SVGScriptElement", "SVGElement"),
+    ("SVGViewElement", "SVGElement"),
+    ("MathMLElement", "Element"),
+    ("DocumentType", "Node"),
 ];
+
+/// The interface of an SVG element by its local name.
+pub(crate) fn svg_interface_for(local: &str) -> &'static str {
+    match local {
+        "svg" => "SVGSVGElement",
+        "g" => "SVGGElement",
+        "defs" => "SVGDefsElement",
+        "use" => "SVGUseElement",
+        "image" => "SVGImageElement",
+        "switch" => "SVGSwitchElement",
+        "foreignObject" => "SVGForeignObjectElement",
+        "a" => "SVGAElement",
+        "symbol" => "SVGSymbolElement",
+        "path" => "SVGPathElement",
+        "rect" => "SVGRectElement",
+        "circle" => "SVGCircleElement",
+        "ellipse" => "SVGEllipseElement",
+        "line" => "SVGLineElement",
+        "polygon" => "SVGPolygonElement",
+        "polyline" => "SVGPolylineElement",
+        "text" => "SVGTextElement",
+        "tspan" => "SVGTSpanElement",
+        "textPath" => "SVGTextPathElement",
+        "linearGradient" => "SVGLinearGradientElement",
+        "radialGradient" => "SVGRadialGradientElement",
+        "stop" => "SVGStopElement",
+        "clipPath" => "SVGClipPathElement",
+        "mask" => "SVGMaskElement",
+        "pattern" => "SVGPatternElement",
+        "marker" => "SVGMarkerElement",
+        "filter" => "SVGFilterElement",
+        "title" => "SVGTitleElement",
+        "desc" => "SVGDescElement",
+        "metadata" => "SVGMetadataElement",
+        "style" => "SVGStyleElement",
+        "script" => "SVGScriptElement",
+        "view" => "SVGViewElement",
+        _ => "SVGElement",
+    }
+}
 
 /// The prototypes of the interfaces made here, by name.
 #[derive(Debug, Clone, Trace, Finalize, JsData)]
@@ -211,9 +294,11 @@ pub(crate) fn tag(prototype: &JsObject, name: &str, context: &mut Context) -> Js
 
 /// Make the interfaces under `HTMLElement` (its prototype and its
 /// constructor) and put them on the global object.
-pub(crate) fn register(html_element: (JsObject, JsObject), context: &mut Context) -> JsResult<()> {
+pub(crate) fn register(html_element: (JsObject, JsObject), element: (JsObject, JsObject), node: (JsObject, JsObject), context: &mut Context) -> JsResult<()> {
     let mut made: HashMap<&'static str, (JsObject, JsObject)> = HashMap::new();
     made.insert("HTMLElement", html_element);
+    made.insert("Element", element);
+    made.insert("Node", node);
     let mut names = HashMap::new();
     let mut prototypes = Vec::new();
     for &(name, parent) in MADE {

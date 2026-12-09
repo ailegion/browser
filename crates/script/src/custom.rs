@@ -131,9 +131,7 @@ fn type_error(message: impl Into<String>) -> JsError {
 
 /// "Report the exception": the console line an uncaught error gets.
 fn report(err: &JsError, context: &mut Context) {
-    if let Ok(shared) = dom(context) {
-        shared.borrow_mut().events.errors.push(format!("Uncaught {err}"));
-    }
+    crate::errors::report_exception(err, context);
 }
 
 impl Registry {

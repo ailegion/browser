@@ -8201,8 +8201,8 @@ mod tests {
              <script>\
                var log = []; var cancel = {}; var capture = false; \
                var a = document.getElementById('a'), b = document.getElementById('b'); \
-               var name = ev => ev.target.id || ev.target.tagName.toLowerCase(); \
-               var note = ev => log.push(ev.type + ':' + name(ev) + ':' + (ev.pointerId === undefined ? 'm' : ev.pointerId) + ':' + ev.button + ':' + ev.buttons); \
+               var who = ev => ev.target.id || ev.target.tagName.toLowerCase(); \
+               var note = ev => log.push(ev.type + ':' + who(ev) + ':' + (ev.pointerId === undefined ? 'm' : ev.pointerId) + ':' + ev.button + ':' + ev.buttons); \
                ['pointerdown', 'pointerup', 'pointermove', 'pointerover', 'pointerout', 'pointerenter', 'pointerleave', 'gotpointercapture', 'lostpointercapture', \
                 'mousedown', 'mouseup', 'mousemove', 'mouseover', 'mouseout', 'mouseenter', 'mouseleave', 'click'].forEach(t => document.addEventListener(t, note, true)); \
                a.addEventListener('pointerdown', ev => { if (cancel.pointerdown) ev.preventDefault(); if (capture) a.setPointerCapture(ev.pointerId); }); \
@@ -11226,6 +11226,30 @@ mod tests {
                  [before, mid, l.length, document.getElementsByName('none').length, document.getElementsByName('').length, document.getElementsByName.length, e, typeof document.createElement('div').getElementsByName].join(' ')"),
             "\"2,a,b,true,false,true,undefined,undefined 3 2 0 0 1 TypeError undefined\""
         );
+    }
+
+    /// A page that schedules its work through a `MessageChannel` (as
+    /// scheduler libraries do) and talks to itself with
+    /// `window.postMessage`: the tab runs each message as a task, and the
+    /// work reaches the document.
+    #[test]
+    fn a_page_scheduling_through_a_message_channel_gets_its_tasks() {
+        let html = "<!DOCTYPE html><body onmessage=\"got.push(event.data + '@' + event.origin + ':' + (event.source === window))\"><ul id=list></ul>\
+             <script>var got = [], order = [], left = 5, channel = new MessageChannel(); \
+               channel.port1.onmessage = function () { \
+                 var li = document.createElement('li'); li.textContent = 'item ' + left; document.getElementById('list').append(li); \
+                 var n = left; Promise.resolve().then(() => order.push('micro' + n)); order.push('task' + n); \
+                 if (--left) channel.port2.postMessage(null); else { postMessage('hello', location.origin); postMessage('dropped', 'https://elsewhere.test'); \
+                   setTimeout(() => console.log('done'), 0); } }; \
+               channel.port2.postMessage(null); order.push('script');</script></body>";
+        let server = Server::start(&[("/page", "text/html; charset=utf-8", html)], &[]);
+        let mut h = Harness::load_url(server.url("/page"));
+        h.pump_polling(|h| console_texts(h).iter().any(|t| t == "done"));
+        assert_eq!(js_text(&mut h, "order.join()"), "script,task5,micro5,task4,micro4,task3,micro3,task2,micro2,task1,micro1");
+        assert_eq!(run_js(&mut h, "document.querySelectorAll('#list li').length + ':' + document.getElementById('list').lastChild.textContent"), "\"5:item 1\"");
+        let origin = server.url("/page").origin().ascii_serialization();
+        assert_eq!(js_text(&mut h, "got.join()"), format!("hello@{origin}:true"));
+        assert_eq!(console_texts(&h), vec!["done".to_owned()]);
     }
 
     /// A `MutationObserver` made while the page parses hears of what the

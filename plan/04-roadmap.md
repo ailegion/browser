@@ -2594,11 +2594,12 @@ remaining lists as they stand.
         build before).
         Sites after: cloudflare.com runs the probe to the end, twice
         (load 2.17-2.48 s, heap 132-137 MiB), no panic.
-      - [ ] 19k. `ResizeObserver` (from 19g) and
-        `document.getElementsByName` (from 19c). Built 2026-12-09; not
-        ticked until the owner confirms the fourth ELSEWHERE below (the
-        first three were put to the owner, who answered "go with what
-        you think is right"; the fourth was found while testing).
+      - [x] 19k. `ResizeObserver` (from 19g) and
+        `document.getElementsByName` (from 19c). Built 2026-12-09. Of
+        the four ELSEWHERE below, the first three were put to the
+        owner, who answered "go with what you think is right"; the
+        fourth was found while testing and confirmed by the owner on
+        2026-12-09.
         `ResizeObserver`, `ResizeObserverEntry` (`target`,
         `contentRect`, `borderBoxSize`, `contentBoxSize`,
         `devicePixelContentBoxSize`, frozen arrays of one
@@ -2635,7 +2636,7 @@ remaining lists as they stand.
         bounding box) - item 19l owns it.
         ELSEWHERE: `inlineSize`/`blockSize` swapped under a vertical
         `writing-mode` - item 19m owns it.
-        ELSEWHERE (not yet confirmed by the owner): fractional sizes -
+        ELSEWHERE: fractional sizes -
         layout sizes every box in whole pixels (a `width: 100.5px` box
         is 101 wide, in `getBoundingClientRect` too), so the sizes
         reported are whole; item 19n owns it.
@@ -2673,6 +2674,149 @@ remaining lists as they stand.
       - [ ] 19n. Fractional box sizes: layout keeps the fraction of a
         box's size and position instead of whole pixels (needs the
         owner's go: a change to the engine's core).
+      - [ ] 19o. Web messaging (from 19d): `window.postMessage`,
+        `MessageChannel`, `MessagePort`, `MessageEvent`, the `onmessage`
+        and `onmessageerror` handlers (`crates/script/src/messaging.rs`).
+        Not ticked until the owner confirms the ELSEWHERE lines below.
+        Built: a port is an object the collector owns whole (its
+        listeners, its entangled port and its queue are traced with
+        it); only a port with a message to deliver is held from outside.
+        A message is serialized when posted and deserialized in its
+        task; the tasks are executor jobs due at once, one per message,
+        each with its microtask checkpoint, and each delivers the oldest
+        message any started port has (HTML's unshipped port message
+        queue order). `start()`, the `onmessage` setter starting the
+        port (any value, once), `close()` (what is on its way still
+        arrives), both `postMessage` overloads on a port and on `window`
+        by WebIDL's overload resolution, `targetOrigin` (`/`, `*`, a URL;
+        `SyntaxError` when it does not parse; dropped at delivery when
+        the document's origin differs), `origin`/`source`/`ports`
+        (frozen) on the event, `new MessageEvent` and `initMessageEvent`,
+        the handlers on `window`, `body` and `frameset` (an illegal
+        invocation on another node), ports through the structured clone
+        serializer (`postMessage` and `structuredClone`).
+        Decisions:
+        - A transferred port becomes the new port when it is serialized
+          (HTML words it at deserialization): the old port is detached
+          and out of the channel at once, the new one has its queue,
+          not started. Checked against WPT
+          `Channel_postMessage_with_transfer_{entangled,incoming_messages,outgoing_messages}`,
+          `Channel_postMessage_transfer_xsite_incoming_messages` and
+          `message-channels/close.any.js`, and MDN ("no longer usable on
+          the sending side"). A message posted to a port that was
+          transferred meanwhile goes to what it became.
+        - No `close` event on a port and no `userActivation` on the
+          event: neither is in HTML (read 2026-12-09); WPT has
+          `userActivation` as a tentative test only. Which browsers
+          ship either was not verified.
+        - `constructed_event_with_value` no longer reads `detail` from
+          the init of events that are not `CustomEvent`.
+        ELSEWHERE (need the owner's confirmation):
+        - the errors are `Error`s with the `DOMException` name
+          (`DataCloneError`, `SyntaxError`), not `DOMException`
+          objects - item 19d owns `DOMException`.
+        - another window as the target or the source (`iframe`,
+          `window.open`): there is one window - "Web APIs" `iframe`.
+        - ports to workers - "Web APIs" `Web Workers`.
+        - `onmessage`/`onmessageerror` as a content attribute or
+          property on a `body`/`frameset` element that is not the
+          document's body: the existing forwarding (all 15 forwarded
+          handlers) knows the document's body only - item 19p.
+        Tests: script `message_channels_deliver_in_tasks_and_ports_transfer`,
+        `window_messages_and_message_events`; tab
+        `a_page_scheduling_through_a_message_channel_gets_its_tasks`.
+        Timings (release, twice; before in brackets): Wikipedia Main
+        Page load 758-790 ms (780-784), restyle 45.8-49.1 ms
+        (43.5-44.5), relayout 1.52-2.28 ms (1.71-1.85), heap 45.9-46.8
+        MiB; iana.org load 869-898 ms (913-946), restyle 2.30-2.58 ms,
+        relayout 303-410 us, heap 23.3-23.4 MiB. The restyle number is
+        higher with the block's registration switched off too
+        (45.7-46.1 ms, one 51.6), on the same day's page.
+      - [ ] 19p. Window event handlers on any `body`/`frameset`
+        element: the property and the content attribute of one that is
+        not the document's body set `window`'s handler too (HTML's
+        "window-reflecting body element event handler set").
+      - [ ] 19q. The window surface that stops a bundle at startup
+        (from 19d, built 2026-12-09 as one block; not ticked: SKIPPED
+        parts below). `crates/script/src/errors.rs`, `window.rs`.
+        Built:
+        - `DOMException`: a class under `Error` (`name`, `message`,
+          `code`, the constants, a `stack` string); everything the
+          platform throws through `dom_exception` is one now (19o's
+          `DataCloneError` and `SyntaxError` included).
+        - HTML's "report an exception": every uncaught error (scripts,
+          modules, listeners, timers, jobs, observers, custom element
+          reactions, inserted scripts) fires `error` at `window`
+          (`ErrorEvent`: `message`, `filename`, `lineno`, `colno`,
+          `error`), is logged only when no listener cancelled it;
+          `window.onerror` gets the five arguments and handles by
+          returning true; `reportError`; `window.event`.
+        - `unhandledrejection` (cancelable; logged unless cancelled)
+          and `rejectionhandled` with `PromiseRejectionEvent`, and
+          their handlers on `window`, `body`, `frameset`. A timer's
+          rejections are now reported right after the timers run.
+        - `requestIdleCallback`, `cancelIdleCallback`, `IdleDeadline`:
+          each callback is a task of its own, due at once, with a
+          deadline 50 ms away.
+        - `window`: `name`, `status`, `origin`, `isSecureContext`,
+          `crossOriginIsolated`, `length`, `opener`, `closed`,
+          `frameElement`, `event`; `focus()`, `blur()`, `close()` do
+          nothing (a tab's own window).
+        - Interface objects: `Window` (the global's prototype, over the
+          named properties object, over `EventTarget.prototype`),
+          `Navigator`, `Location`, `Screen`, `VisualViewport`,
+          `HTMLDocument` (the document's prototype), `DocumentType`,
+          `SVGElement` and 38 SVG element interfaces, `MathMLElement`;
+          SVG and MathML elements and the doctype are wrapped with
+          theirs. `SVGElement`: `className` (`SVGAnimatedString`),
+          `ownerSVGElement`.
+        - `AnimationEvent`, `TransitionEvent`, `PageTransitionEvent`,
+          `CloseEvent`, `ToggleEvent`, and the `onanimation*` /
+          `ontransition*` handlers.
+        Decisions:
+        - `alert`, `print` return at once, `confirm` is false, `prompt`
+          and `open` are null: what a browser answers when it may not
+          show a dialog or a popup. No dialog is shown.
+        - `ErrorEvent.message` is "Uncaught " and the thrown value as
+          a string (Chrome's wording).
+        - Tests that used a global `var name = function` as a helper
+          were renamed: `window.name` makes it a string, as in
+          browsers.
+        SKIPPED:
+        - real `alert`/`confirm`/`prompt`/`print` UI; `stop()`;
+          `getSelection` (19e).
+        - `focus()`/`blur()` on elements, `document.activeElement`,
+          `hasFocus` (the tab owns focus; a script call must change it
+          synchronously): not built.
+        - `Navigator`'s and `Screen`'s members are own properties of
+          the objects, not accessors on the prototypes.
+        - `window.name` does not survive a navigation.
+        - `SVGElement`: `tabIndex`, `nonce`, `autofocus`, `focus`,
+          `blur`, `viewportElement`, and every per-interface member
+          (19l).
+        - `DocumentType`: `name`, `publicId`, `systemId` and the
+          `ChildNode` methods.
+        - `DOMException` is not structured-cloneable.
+        - `BeforeUnloadEvent`, `ClipboardEvent`, `DragEvent`,
+          `TouchEvent`.
+        - idle callbacks do not wait for an idle period; `timeout` is
+          read and never needed.
+        - the promises `unhandledrejection` was fired for are held
+          until handled (HTML holds them weakly).
+        Tests: script `the_window_reports_errors_and_has_its_interfaces`
+        (48 script, 119 tab passing; dom 27, style 92, layout 119,
+        paint 25 + 2).
+        Timings (release, twice; 19o's in brackets): slower: Wikipedia
+        Main Page load 800-835 ms (758-790), restyle 49.8-50.9 ms
+        (45.8-49.1), relayout 1.78-2.17 ms (1.52-2.28), heap 46.7-46.8
+        MiB, nodes 4220 (4197); not attributed. iana.org load 884-892
+        ms (869-898), restyle 2.35-2.59 ms, relayout 371-502 us, heap
+        23.5-23.6 MiB.
+        Sites after: cloudflare.com has no "SVGElement is not defined"
+        (4 before); 10 error lines left: "not a callable function"
+        seven times (index, rotating-text, ai-search-modal, an inline
+        script, WebGL detection), one "Illegal constructor", one in
+        the insights beacon.
       Not here because they have lines or are out of scope: shadow DOM
       (after line 17), canvas, media, workers, `WebSocket`,
       `indexedDB`, `WebAssembly`, `crypto.subtle`, navigation and

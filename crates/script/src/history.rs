@@ -58,6 +58,7 @@ pub(crate) struct HistoryState {
     manual_scroll: bool,
     serialize: Option<JsObject>,
     deserialize: Option<JsObject>,
+    to_list: Option<JsObject>,
 }
 
 pub(crate) type SharedHistory = Rc<RefCell<HistoryState>>;
@@ -364,6 +365,55 @@ fn clone_is_detached(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult
     Ok(array_buffer_arg(args)?.data().is_none().into())
 }
 
+/// A value serialized with its transfers done (HTML's
+/// StructuredSerializeWithTransfer), until it is deserialized: what a
+/// posted message is while it waits for its task. `moved` holds what each
+/// transferred object became, in the transfer list's order.
+#[derive(Debug, Clone, Trace, Finalize)]
+pub(crate) struct Transferred {
+    nodes: JsValue,
+    pub(crate) moved: JsValue,
+    root: JsValue,
+}
+
+/// WebIDL's `sequence<object>` conversion of a transfer list; `method`
+/// is the value's `@@iterator` method when the caller read it already
+/// (to choose an overload).
+pub(crate) fn transfer_list(value: &JsValue, what: &str, method: Option<JsValue>, context: &mut Context) -> JsResult<JsValue> {
+    let to_list = history(context)?.borrow().to_list.clone().ok_or_else(illegal_invocation)?;
+    let mut args = vec![value.clone(), js_str(what)];
+    args.extend(method);
+    to_list.call(&JsValue::undefined(), &args, context)
+}
+
+/// StructuredSerializeWithTransfer: `transfer` is the list of objects to
+/// transfer (an array), none when `None`. `method` names the call in a
+/// `DataCloneError`.
+pub(crate) fn serialize_with_transfer(value: &JsValue, transfer: Option<JsValue>, method: &str, context: &mut Context) -> JsResult<Transferred> {
+    let serialize = history(context)?.borrow().serialize.clone().ok_or_else(illegal_invocation)?;
+    let ordinary = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(is_ordinary)).build();
+    let fail = FunctionObjectBuilder::new(
+        context.realm(),
+        NativeFunction::from_copy_closure_with_captures(clone_error_named, JsString::from(method)),
+    )
+    .build();
+    let transfer = match transfer {
+        Some(list) => list,
+        None => JsArray::from_iter(std::iter::empty::<JsValue>(), context).into(),
+    };
+    let made = serialize.call(&JsValue::undefined(), &[value.clone(), ordinary.into(), fail.into(), transfer], context)?;
+    let Some(made) = made.as_object() else {
+        return Err(dom_exception("DataCloneError", &format!("Failed to execute '{}': the value could not be cloned.", method), context));
+    };
+    Ok(Transferred { nodes: made.get(0, context)?, moved: made.get(1, context)?, root: made.get(2, context)? })
+}
+
+/// StructuredDeserializeWithTransfer in this realm: the value.
+pub(crate) fn deserialize_transferred(message: &Transferred, context: &mut Context) -> JsResult<JsValue> {
+    let deserialize = history(context)?.borrow().deserialize.clone().ok_or_else(illegal_invocation)?;
+    deserialize.call(&JsValue::undefined(), &[message.nodes.clone(), message.moved.clone(), message.root.clone()], context)
+}
+
 /// The clone within the realm: `transfer` is the list of objects to
 /// transfer (an array), none when `None`.
 fn structured_clone_with(value: &JsValue, transfer: Option<JsValue>, method: &str, context: &mut Context) -> JsResult<JsValue> {
@@ -560,7 +610,7 @@ pub(crate) fn fire_hashchange(old: &Url, new: &Url, context: &mut Context) -> Js
 /// nothing becomes text, a `Blob` shares its bytes, a transferred
 /// `ArrayBuffer` is detached and its bytes moved); `toList(value, what)`
 /// is WebIDL's `sequence<object>` conversion.
-const CLONE_SOURCE: &str = r#"(function (blobOut, blobIn, takeBuffer, isDetached) {
+const CLONE_SOURCE: &str = r#"(function (blobOut, blobIn, takeBuffer, isDetached, isPort, takePort) {
     const TE = TypeError, iteratorSymbol = Symbol.iterator;
     const isObject = function (v) { return v !== null && (typeof v === 'object' || typeof v === 'function'); };
     const apply = Reflect.apply, keysOf = Object.keys, isArray = Array.isArray, is = Object.is;
@@ -593,9 +643,9 @@ const CLONE_SOURCE: &str = r#"(function (blobOut, blobIn, takeBuffer, isDetached
     function num(n) { return is(n, -0) ? '-0' : '' + n; }
     function describeValue(v) { try { return apply(objectToString, v, []); } catch (e) { return 'The object'; } }
 
-    function toList(sequence, what) {
+    function toList(sequence, what, known) {
         if (!isObject(sequence)) throw new TE(what + ': The provided value cannot be converted to a sequence.');
-        const method = sequence[iteratorSymbol];
+        const method = known === undefined ? sequence[iteratorSymbol] : known;
         if (method === undefined || method === null) throw new TE(what + ': The provided value cannot be converted to a sequence.');
         const it = apply(method, sequence, []);
         if (!isObject(it)) throw new TE(what + ': The iterator is not an object.');
@@ -621,7 +671,7 @@ const CLONE_SOURCE: &str = r#"(function (blobOut, blobIn, takeBuffer, isDetached
             // walked: a reference to it is a reference to what it becomes.
             for (let i = 0; i < transfer.length; i++) {
                 const t = transfer[i];
-                if (!brand(abLength, t)) fail(describeValue(t));
+                if (!brand(abLength, t) && !isPort(t)) fail(describeValue(t));
                 if (apply(mapHas, memory, [t])) fail(describeValue(t));
                 apply(mapSet, memory, [t, add(['x', i])]);
             }
@@ -721,8 +771,16 @@ const CLONE_SOURCE: &str = r#"(function (blobOut, blobIn, takeBuffer, isDetached
         // move to a new buffer and the old one is detached.
         const moved = [];
         for (let i = 0; i < transfer.length; i++) {
-            if (isDetached(transfer[i])) fail('An ArrayBuffer that is detached');
-            moved[i] = takeBuffer(transfer[i]);
+            const t = transfer[i];
+            if (isPort(t)) {
+                // What the port becomes, or null for one that is detached.
+                const port = takePort(t);
+                if (port === null) fail('A MessagePort that is detached');
+                moved[i] = port;
+                continue;
+            }
+            if (isDetached(t)) fail('An ArrayBuffer that is detached');
+            moved[i] = takeBuffer(t);
         }
         return [nodes, moved, root];
     }
@@ -818,6 +876,8 @@ pub(crate) fn register(context: &mut Context) -> JsResult<()> {
         NativeFunction::from_fn_ptr(clone_blob_in),
         NativeFunction::from_fn_ptr(clone_take_buffer),
         NativeFunction::from_fn_ptr(clone_is_detached),
+        NativeFunction::from_fn_ptr(crate::messaging::clone_is_port),
+        NativeFunction::from_fn_ptr(crate::messaging::clone_take_port),
     ]
     .into_iter()
     .map(|f| FunctionObjectBuilder::new(context.realm(), f).build().into())
@@ -834,6 +894,7 @@ pub(crate) fn register(context: &mut Context) -> JsResult<()> {
     let to_list = function(2, context)?;
     // `structuredClone` (HTML §8.7): ours in place of the engine
     // runtime's, which knows no platform object.
+    shared.borrow_mut().to_list = Some(to_list.clone());
     let clone = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_copy_closure_with_captures(structured_clone_global, to_list))
         .name(js_string!("structuredClone"))
         .length(1)

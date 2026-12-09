@@ -656,10 +656,8 @@ fn notify(context: &mut Context) {
             continue;
         }
         let array = JsArray::from_iter(records.into_iter().map(JsValue::from), context);
-        if let Err(err) = callback.call(&object.clone().into(), &[array.into(), object.into()], context)
-            && let Ok(shared_dom) = dom(context)
-        {
-            shared_dom.borrow_mut().events.errors.push(format!("Uncaught {err}"));
+        if let Err(err) = callback.call(&object.clone().into(), &[array.into(), object.into()], context) {
+            crate::errors::report_exception(&err, context);
         }
         // The callback's own changes are for the next notification.
         drain(context);
