@@ -1057,6 +1057,7 @@ fn init_document(class: &mut ClassBuilder<'_>) -> JsResult<()> {
     init_parent_node(class);
     crate::events::add_handler_attributes(class);
     add_query(class, "getElementById", QueryMethod::GetElementById);
+    add_query(class, "getElementsByName", QueryMethod::GetElementsByName);
     let get = getter(
         class.context(),
         "scrollingElement",
@@ -2924,10 +2925,16 @@ enum QueryMethod {
     GetElementById,
     GetElementsByClassName,
     GetElementsByTagName,
+    GetElementsByName,
 }
 
 fn query_call(this: &JsValue, args: &[JsValue], method: &QueryMethod, context: &mut Context) -> JsResult<JsValue> {
     let node = this_node(this)?;
+    if args.is_empty() && matches!(method, QueryMethod::GetElementsByName) {
+        return Err(JsNativeError::typ()
+            .with_message("Failed to execute 'getElementsByName' on 'Document': 1 argument required, but only 0 present.")
+            .into());
+    }
     let arg = args.get_or_undefined(0).to_string(context)?.to_std_string_escaped();
     let shared = dom(context)?;
     let result = {
@@ -2948,12 +2955,13 @@ fn query(dom: &mut Dom, node: &DomNode, method: &QueryMethod, arg: &str) -> Resu
             QuerySelectorAll => Out::Nodes(Vec::new()),
             GetElementsByClassName => Out::Live(CollectionKind::ByClass(node.clone(), arg.to_owned())),
             GetElementsByTagName => Out::Live(CollectionKind::ByTag(node.clone(), arg.to_owned())),
+            GetElementsByName => Out::Live(CollectionKind::ByName(arg.to_owned())),
             _ => Out::Value(JsValue::null()),
         });
     };
     let receiver = match method {
         Matches | Closest => Receiver::Element,
-        GetElementById => Receiver::Document,
+        GetElementById | GetElementsByName => Receiver::Document,
         _ => Receiver::ParentNode,
     };
     check_receiver(&dom.doc, id, receiver)?;
@@ -2982,6 +2990,7 @@ fn query(dom: &mut Dom, node: &DomNode, method: &QueryMethod, arg: &str) -> Resu
         )),
         GetElementsByClassName => Ok(Out::Live(CollectionKind::ByClass(node.clone(), arg.to_owned()))),
         GetElementsByTagName => Ok(Out::Live(CollectionKind::ByTag(node.clone(), arg.to_owned()))),
+        GetElementsByName => Ok(Out::Live(CollectionKind::ByName(arg.to_owned()))),
     }
 }
 
@@ -3011,6 +3020,9 @@ pub(crate) enum CollectionKind {
     ByTag(DomNode, String),
     ByTagNs(DomNode, String, String),
     Static(Vec<NodeId>),
+    /// `document.getElementsByName`: the document's HTML elements with
+    /// this `name`, a live `NodeList`.
+    ByName(String),
     /// The window's named objects with this name (`window[name]` when
     /// several elements have it).
     WindowNamed(String),
@@ -3085,6 +3097,10 @@ fn collection_members(dom: &Dom, kind: &CollectionKind) -> Vec<NodeId> {
                     .collect()
             })
             .unwrap_or_default(),
+        CollectionKind::ByName(name) => doc
+            .descendants(doc.root())
+            .filter(|&d| doc.element(d).is_some_and(|e| e.is_html() && e.attr("name") == Some(name.as_str())))
+            .collect(),
         CollectionKind::WindowNamed(name) => window_named(doc, name),
     }
 }
@@ -3253,7 +3269,7 @@ fn named_keys(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<
 /// `length` come from the document at the time of the read.
 pub(crate) fn collection_proxy(kind: CollectionKind, context: &mut Context) -> JsResult<JsValue> {
     let proto = match kind {
-        CollectionKind::ChildNodes(_) | CollectionKind::Static(_) => prototype_of::<NodeListClass>(context)?,
+        CollectionKind::ChildNodes(_) | CollectionKind::Static(_) | CollectionKind::ByName(_) => prototype_of::<NodeListClass>(context)?,
         _ => prototype_of::<HtmlCollectionClass>(context)?,
     };
     let target = JsObject::from_proto_and_data(
@@ -3329,7 +3345,7 @@ fn collection_get(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsRes
     // interface's own properties.
     let html = target
         .downcast_ref::<CollectionTarget>()
-        .is_some_and(|d| !matches!(d.kind, CollectionKind::ChildNodes(_) | CollectionKind::Static(_)));
+        .is_some_and(|d| !matches!(d.kind, CollectionKind::ChildNodes(_) | CollectionKind::Static(_) | CollectionKind::ByName(_)));
     if html
         && let Some(name) = name.filter(|n| !n.is_empty())
         && !target.has_property(key.clone(), context)?

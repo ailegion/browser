@@ -17,6 +17,13 @@
 //! (`View::intersection_geometry`), entries are queued for the targets
 //! whose threshold or intersecting state changed, and the observers are
 //! notified, each callback a task.
+//!
+//! Resizes (`ResizeObserver`, Resize Observer §3): the tab runs the
+//! loop when it updates the rendering, after layout: a round gathers the
+//! observations whose box changed size since it was last reported
+//! (`View::observed_boxes`) and whose target is deeper than the depth
+//! already reached, and delivers them; the tab lays out what the
+//! callbacks changed and runs the next round, until none is active.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -31,7 +38,7 @@ use browser_dom::{NodeId, TreeMutation};
 use browser_layout::Rect;
 
 use crate::dom::{dom, dom_exception, illegal_invocation, node_id_of, static_node_list, wrap};
-use crate::view::{IntersectionGeometry, Margin, new_rect_read_only, rect_of_value, with_layout};
+use crate::view::{IntersectionGeometry, Margin, ObservedBoxes, new_rect_read_only, rect_of_value, with_layout};
 use crate::{getter, js_str};
 
 const ATTR: Attribute = Attribute::ENUMERABLE.union(Attribute::CONFIGURABLE);
@@ -109,6 +116,44 @@ pub(crate) struct Observers {
     /// An `observe()` since the last update: the next one must run even
     /// when nothing was laid out or scrolled.
     pub(crate) intersection_dirty: bool,
+    /// The resize observers with observations, in the order they were
+    /// made (the document's list, less the ones with nothing to watch).
+    resize: Vec<ResizeEntry>,
+    next_observation: u64,
+    /// An `observe()` since the last update: a new observation is
+    /// always due.
+    pub(crate) resize_dirty: bool,
+}
+
+/// What a resize observation watches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObservedBox {
+    Content,
+    Border,
+    DevicePixelContent,
+}
+
+/// Resize Observer's ResizeObservation.
+#[derive(Clone)]
+struct ResizeObservation {
+    /// Tells it from a later observation of the same target.
+    serial: u64,
+    node: NodeId,
+    /// The element, held while it is observed.
+    target: JsValue,
+    observed: ObservedBox,
+    /// The last reported size of the observed box; (-1, -1) until the
+    /// first report, so that one is always made.
+    last: (f32, f32),
+}
+
+struct ResizeEntry {
+    id: u64,
+    object: JsObject,
+    callback: JsObject,
+    observations: Vec<ResizeObservation>,
+    active: Vec<ResizeObservation>,
+    skipped: bool,
 }
 
 pub(crate) type SharedObservers = Rc<RefCell<Observers>>;
@@ -1154,6 +1199,396 @@ pub(crate) fn notify_intersection_observer(id: u64, context: &mut Context) -> Js
     Ok(())
 }
 
+// ----- ResizeObserver -----
+
+#[derive(Debug, Trace, Finalize, JsData)]
+struct ResizeObserverData {
+    #[unsafe_ignore_trace]
+    id: u64,
+    callback: JsObject,
+}
+
+#[derive(Debug, Trace, Finalize, JsData)]
+struct ResizeObserverClass;
+
+impl Class for ResizeObserverClass {
+    const NAME: &'static str = "ResizeObserver";
+    const LENGTH: usize = 1;
+
+    /// The operations are defined in `register`, enumerable.
+    fn init(_: &mut ClassBuilder<'_>) -> JsResult<()> {
+        Ok(())
+    }
+
+    fn data_constructor(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<Self> {
+        Err(type_error("Illegal constructor"))
+    }
+
+    fn construct(new_target: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsObject> {
+        const WHAT: &str = "Failed to construct 'ResizeObserver'";
+        if new_target.is_undefined() {
+            return Err(type_error(format!("{WHAT}: Please use the 'new' operator")));
+        }
+        if args.is_empty() {
+            return Err(type_error(format!("{WHAT}: 1 argument required, but only 0 present.")));
+        }
+        let Some(callback) = args.get_or_undefined(0).as_object().filter(JsObject::is_callable) else {
+            return Err(type_error(format!("{WHAT}: parameter 1 is not of type 'Function'.")));
+        };
+        let id = {
+            let shared = observers(context)?;
+            let mut state = shared.borrow_mut();
+            state.next_id += 1;
+            state.next_id
+        };
+        let proto = match new_target.as_object() {
+            Some(o) => o.get(js_string!("prototype"), context)?.as_object(),
+            None => None,
+        };
+        let proto = match proto {
+            Some(p) => p,
+            None => prototype::<Self>(context)?,
+        };
+        Ok(JsObject::from_proto_and_data(proto, ResizeObserverData { id, callback }))
+    }
+}
+
+/// The observer behind `this`: the object, its id and its callback.
+fn this_resize_observer(this: &JsValue) -> JsResult<(JsObject, u64, JsObject)> {
+    let object = this.as_object().ok_or_else(illegal_invocation)?;
+    let (id, callback) = {
+        let data = object.downcast_ref::<ResizeObserverData>().ok_or_else(illegal_invocation)?;
+        (data.id, data.callback.clone())
+    };
+    Ok((object, id, callback))
+}
+
+/// The element argument of `observe`/`unobserve`.
+fn resize_target(args: &[JsValue], method: &str, context: &mut Context) -> JsResult<NodeId> {
+    if args.is_empty() {
+        return Err(type_error(format!("Failed to execute '{method}' on 'ResizeObserver': 1 argument required, but only 0 present.")));
+    }
+    let node = node_id_of(args.get_or_undefined(0), context)?;
+    let shared = dom(context)?;
+    let dom = shared.borrow();
+    match node {
+        Some(id) if id != dom.doc.root() && dom.doc.get(id).is_element() => Ok(id),
+        _ => Err(type_error(format!("Failed to execute '{method}' on 'ResizeObserver': parameter 1 is not of type 'Element'."))),
+    }
+}
+
+fn resize_observe(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    const WHAT: &str = "Failed to execute 'observe' on 'ResizeObserver'";
+    let (object, id, callback) = this_resize_observer(this)?;
+    let node = resize_target(args, "observe", context)?;
+    let observed = match args.get_or_undefined(1) {
+        v if v.is_null_or_undefined() => ObservedBox::Content,
+        v => {
+            let options = v.as_object().ok_or_else(|| type_error(format!("{WHAT}: The provided value is not of type 'ResizeObserverOptions'.")))?;
+            let value = options.get(js_string!("box"), context)?;
+            if value.is_undefined() {
+                ObservedBox::Content
+            } else {
+                let text = value.to_string(context)?.to_std_string_escaped();
+                match text.as_str() {
+                    "content-box" => ObservedBox::Content,
+                    "border-box" => ObservedBox::Border,
+                    "device-pixel-content-box" => ObservedBox::DevicePixelContent,
+                    _ => {
+                        return Err(type_error(format!(
+                            "{WHAT}: Failed to read the 'box' property from 'ResizeObserverOptions': The provided value '{text}' is not a valid enum value of type ResizeObserverBoxOptions."
+                        )));
+                    }
+                }
+            }
+        }
+    };
+    let target = args.get_or_undefined(0).clone();
+    let shared = observers(context)?;
+    let mut state = shared.borrow_mut();
+    state.next_observation += 1;
+    let serial = state.next_observation;
+    let at = match state.resize.iter().position(|o| o.id == id) {
+        Some(at) => at,
+        None => {
+            let at = state.resize.iter().position(|o| o.id > id).unwrap_or(state.resize.len());
+            state.resize.insert(
+                at,
+                ResizeEntry {
+                    id,
+                    object,
+                    callback,
+                    observations: Vec::new(),
+                    active: Vec::new(),
+                    skipped: false,
+                },
+            );
+            at
+        }
+    };
+    let entry = &mut state.resize[at];
+    // Observing again starts over: the size is reported anew.
+    entry.observations.retain(|o| o.node != node);
+    entry.observations.push(ResizeObservation {
+        serial,
+        node,
+        target,
+        observed,
+        last: (-1.0, -1.0),
+    });
+    state.resize_dirty = true;
+    Ok(JsValue::undefined())
+}
+
+fn resize_unobserve(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (_, id, _) = this_resize_observer(this)?;
+    let node = resize_target(args, "unobserve", context)?;
+    let shared = observers(context)?;
+    let mut state = shared.borrow_mut();
+    if let Some(entry) = state.resize.iter_mut().find(|o| o.id == id) {
+        entry.observations.retain(|o| o.node != node);
+    }
+    state.resize.retain(|o| !o.observations.is_empty() || !o.active.is_empty());
+    Ok(JsValue::undefined())
+}
+
+fn resize_disconnect(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (_, id, _) = this_resize_observer(this)?;
+    let shared = observers(context)?;
+    shared.borrow_mut().resize.retain(|o| o.id != id);
+    Ok(JsValue::undefined())
+}
+
+/// A `ResizeObserverSize`.
+#[derive(Debug, Trace, Finalize, JsData)]
+struct ResizeSizeData {
+    #[unsafe_ignore_trace]
+    inline: f64,
+    #[unsafe_ignore_trace]
+    block: f64,
+}
+
+#[derive(Debug, Trace, Finalize, JsData)]
+struct ResizeObserverSizeClass;
+
+impl Class for ResizeObserverSizeClass {
+    const NAME: &'static str = "ResizeObserverSize";
+    const LENGTH: usize = 0;
+
+    fn init(class: &mut ClassBuilder<'_>) -> JsResult<()> {
+        for (index, name) in ["inlineSize", "blockSize"].into_iter().enumerate() {
+            let get = getter(class.context(), name, NativeFunction::from_copy_closure_with_captures(resize_size_get, index as u8));
+            class.accessor(JsString::from(name), Some(get), None, ATTR);
+        }
+        Ok(())
+    }
+
+    fn data_constructor(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<Self> {
+        Err(type_error("Illegal constructor"))
+    }
+
+    fn construct(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsObject> {
+        Err(type_error("Illegal constructor"))
+    }
+}
+
+fn resize_size_get(this: &JsValue, _: &[JsValue], index: &u8, _: &mut Context) -> JsResult<JsValue> {
+    let object = this.as_object().ok_or_else(illegal_invocation)?;
+    let data = object.downcast_ref::<ResizeSizeData>().ok_or_else(illegal_invocation)?;
+    Ok(if *index == 0 { data.inline } else { data.block }.into())
+}
+
+/// A `ResizeObserverEntry`.
+#[derive(Debug, Trace, Finalize, JsData)]
+struct ResizeEntryData {
+    target: JsValue,
+    content_rect: JsValue,
+    border: JsValue,
+    content: JsValue,
+    device: JsValue,
+}
+
+#[derive(Debug, Trace, Finalize, JsData)]
+struct ResizeObserverEntryClass;
+
+impl Class for ResizeObserverEntryClass {
+    const NAME: &'static str = "ResizeObserverEntry";
+    const LENGTH: usize = 0;
+
+    fn init(class: &mut ClassBuilder<'_>) -> JsResult<()> {
+        for (index, name) in ["target", "contentRect", "borderBoxSize", "contentBoxSize", "devicePixelContentBoxSize"].into_iter().enumerate() {
+            let get = getter(class.context(), name, NativeFunction::from_copy_closure_with_captures(resize_entry_get, index as u8));
+            class.accessor(JsString::from(name), Some(get), None, ATTR);
+        }
+        Ok(())
+    }
+
+    fn data_constructor(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<Self> {
+        Err(type_error("Illegal constructor"))
+    }
+
+    fn construct(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsObject> {
+        Err(type_error("Illegal constructor"))
+    }
+}
+
+fn resize_entry_get(this: &JsValue, _: &[JsValue], index: &u8, _: &mut Context) -> JsResult<JsValue> {
+    let object = this.as_object().ok_or_else(illegal_invocation)?;
+    let data = object.downcast_ref::<ResizeEntryData>().ok_or_else(illegal_invocation)?;
+    Ok(match *index {
+        0 => data.target.clone(),
+        1 => data.content_rect.clone(),
+        2 => data.border.clone(),
+        3 => data.content.clone(),
+        _ => data.device.clone(),
+    })
+}
+
+/// The boxes of `node` in the current layout (laid out now if a script
+/// changed the tree since).
+fn observed_boxes(node: NodeId, context: &mut Context) -> JsResult<ObservedBoxes> {
+    Ok(with_layout(context, |view, doc, _| view.observed_boxes(doc, node))?.unwrap_or_default())
+}
+
+/// The size an observation compares and reports.
+fn observed_size(boxes: &ObservedBoxes, observed: ObservedBox) -> (f32, f32) {
+    match observed {
+        ObservedBox::Content => boxes.content,
+        ObservedBox::Border => boxes.border,
+        ObservedBox::DevicePixelContent => boxes.device,
+    }
+}
+
+/// Resize Observer's "calculate depth for node": how many nodes lie on
+/// the way from the node to the root of its tree.
+fn depth_of(node: NodeId, context: &mut Context) -> JsResult<u32> {
+    let shared = dom(context)?;
+    let dom = shared.borrow();
+    let mut depth = 0;
+    let mut at = Some(node);
+    while let Some(n) = at {
+        if n == dom.doc.root() {
+            break;
+        }
+        depth += 1;
+        at = dom.doc.parent(n);
+    }
+    Ok(depth)
+}
+
+/// Whether any resize observer has observations, so the tab knows the
+/// step is due when it updates the rendering.
+pub(crate) fn has_resize_observers(context: &mut Context) -> bool {
+    observers(context).is_ok_and(|s| !s.borrow().resize.is_empty())
+}
+
+/// Resize Observer's "gather active resize observations at depth": every
+/// observation whose box changed size since it was last reported is
+/// active when its target is deeper than `depth`, skipped otherwise.
+/// Returns the observers with active observations, in the order they
+/// were made.
+pub(crate) fn gather_resize_observations(depth: u32, context: &mut Context) -> JsResult<Vec<u64>> {
+    let shared = observers(context)?;
+    shared.borrow_mut().resize_dirty = false;
+    let work: Vec<(u64, Vec<ResizeObservation>)> = shared.borrow().resize.iter().map(|o| (o.id, o.observations.clone())).collect();
+    let mut with_active = Vec::new();
+    for (id, observations) in work {
+        let mut active = Vec::new();
+        let mut skipped = false;
+        for observation in observations {
+            let boxes = observed_boxes(observation.node, context)?;
+            if observed_size(&boxes, observation.observed) == observation.last {
+                continue;
+            }
+            if depth_of(observation.node, context)? > depth {
+                active.push(observation);
+            } else {
+                skipped = true;
+            }
+        }
+        if !active.is_empty() {
+            with_active.push(id);
+        }
+        if let Some(entry) = shared.borrow_mut().resize.iter_mut().find(|o| o.id == id) {
+            entry.active = active;
+            entry.skipped = skipped;
+        }
+    }
+    Ok(with_active)
+}
+
+/// Whether the last gathering left observations undelivered (their
+/// targets were not deeper than the depth already reached).
+pub(crate) fn has_skipped_resize_observations(context: &mut Context) -> bool {
+    observers(context).is_ok_and(|s| s.borrow().resize.iter().any(|o| o.skipped))
+}
+
+/// One observer's part of "broadcast active resize observations": an
+/// entry per active observation, the sizes recorded as reported, then
+/// the callback. Returns the depth of its shallowest target (none when
+/// it has nothing to deliver: a callback before it disconnected it) and
+/// what the callback threw.
+pub(crate) fn notify_resize_observer(id: u64, context: &mut Context) -> JsResult<(Option<u32>, Option<boa_engine::JsError>)> {
+    let shared = observers(context)?;
+    let taken = {
+        let mut state = shared.borrow_mut();
+        state.resize.iter_mut().find(|o| o.id == id).map(|o| (std::mem::take(&mut o.active), o.callback.clone(), o.object.clone()))
+    };
+    let Some((active, callback, object)) = taken else { return Ok((None, None)) };
+    if active.is_empty() {
+        return Ok((None, None));
+    }
+    let size_proto = prototype::<ResizeObserverSizeClass>(context)?;
+    let entry_proto = prototype::<ResizeObserverEntryClass>(context)?;
+    let mut shallowest = u32::MAX;
+    let mut entries = Vec::new();
+    for observation in active {
+        let boxes = observed_boxes(observation.node, context)?;
+        let mut sizes = Vec::new();
+        for (inline, block) in [boxes.border, boxes.content, boxes.device] {
+            let size = JsObject::from_proto_and_data(
+                size_proto.clone(),
+                ResizeSizeData {
+                    inline: f64::from(inline),
+                    block: f64::from(block),
+                },
+            );
+            let array: JsObject = JsArray::from_iter([JsValue::from(size)], context).into();
+            array.set_integrity_level(boa_engine::object::IntegrityLevel::Frozen, context)?;
+            sizes.push(JsValue::from(array));
+        }
+        let content_rect = new_rect_read_only(Rect::new(boxes.padding.0, boxes.padding.1, boxes.content.0, boxes.content.1), context)?;
+        let device = sizes.pop().unwrap_or_default();
+        let content = sizes.pop().unwrap_or_default();
+        let border = sizes.pop().unwrap_or_default();
+        entries.push(JsValue::from(JsObject::from_proto_and_data(
+            entry_proto.clone(),
+            ResizeEntryData {
+                target: observation.target.clone(),
+                content_rect: content_rect.into(),
+                border,
+                content,
+                device,
+            },
+        )));
+        // Reported: the observation (if it is still this one) is quiet
+        // until the box changes again.
+        let reported = observed_size(&boxes, observation.observed);
+        if let Some(entry) = shared.borrow_mut().resize.iter_mut().find(|o| o.id == id)
+            && let Some(o) = entry.observations.iter_mut().find(|o| o.serial == observation.serial)
+        {
+            o.last = reported;
+        }
+        shallowest = shallowest.min(depth_of(observation.node, context)?);
+    }
+    shared.borrow_mut().resize.retain(|o| !o.observations.is_empty() || !o.active.is_empty());
+    let array = JsArray::from_iter(entries, context);
+    // A throw is the callback's own: the entries were delivered and the
+    // depth was reached all the same.
+    let thrown = callback.call(&object.clone().into(), &[array.into(), object.into()], context).err();
+    Ok((Some(shallowest), thrown))
+}
+
 /// Register the observer classes.
 pub(crate) fn register(context: &mut Context) -> JsResult<()> {
     let shared: SharedObservers = Rc::new(RefCell::new(Observers::default()));
@@ -1162,6 +1597,28 @@ pub(crate) fn register(context: &mut Context) -> JsResult<()> {
     context.register_global_class::<MutationRecordClass>()?;
     context.register_global_class::<IntersectionObserverClass>()?;
     context.register_global_class::<IntersectionObserverEntryClass>()?;
+    context.register_global_class::<ResizeObserverClass>()?;
+    context.register_global_class::<ResizeObserverEntryClass>()?;
+    context.register_global_class::<ResizeObserverSizeClass>()?;
+    let resize = prototype::<ResizeObserverClass>(context)?;
+    crate::elements::tag(&resize, "ResizeObserver", context)?;
+    let entry = prototype::<ResizeObserverEntryClass>(context)?;
+    crate::elements::tag(&entry, "ResizeObserverEntry", context)?;
+    let size = prototype::<ResizeObserverSizeClass>(context)?;
+    crate::elements::tag(&size, "ResizeObserverSize", context)?;
+    // The operations, enumerable as WebIDL has them.
+    for (name, length, f) in [
+        ("observe", 1, NativeFunction::from_fn_ptr(resize_observe)),
+        ("unobserve", 1, NativeFunction::from_fn_ptr(resize_unobserve)),
+        ("disconnect", 0, NativeFunction::from_fn_ptr(resize_disconnect)),
+    ] {
+        let function = boa_engine::object::FunctionObjectBuilder::new(context.realm(), f).name(JsString::from(name)).length(length).build();
+        resize.define_property_or_throw(
+            JsString::from(name),
+            boa_engine::property::PropertyDescriptor::builder().value(function).writable(true).enumerable(true).configurable(true),
+            context,
+        )?;
+    }
     // The prefixed name older pages still test for.
     let constructor = context.global_object().get(js_string!("MutationObserver"), context)?;
     context.register_global_property(js_string!("WebKitMutationObserver"), constructor, Attribute::WRITABLE | Attribute::CONFIGURABLE)?;

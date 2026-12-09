@@ -719,6 +719,9 @@ pub(crate) struct TabState {
     lifecycle: Lifecycle,
     /// When the next animation frame is due, while callbacks wait for one.
     frame_due: Option<std::time::Instant>,
+    /// Resize observations were left undelivered by the last frame's
+    /// loop: they are due at the next frame.
+    resize_pending: bool,
     /// The History and Location rate limit, shared by every document
     /// the tab shows.
     navigation_rate: std::rc::Rc<browser_script::NavigationRateLimit>,
@@ -1016,6 +1019,7 @@ impl TabState {
             main_done: false,
             lifecycle: Lifecycle::Loading,
             frame_due: None,
+            resize_pending: false,
             navigation_rate: std::rc::Rc::default(),
             doc_started: std::time::Instant::now(),
             console: Vec::new(),
@@ -3624,6 +3628,44 @@ impl TabState {
         });
     }
 
+    /// The resize observer steps of updating the rendering (HTML's
+    /// "update the rendering" with Resize Observer's algorithms): after
+    /// style and layout, gather the observations of the boxes that
+    /// changed size and deliver them; lay out what the callbacks changed
+    /// and do it again for the targets deeper than the shallowest one
+    /// delivered to, until none is active. Observations left over (their
+    /// targets were not deeper) are reported as the loop error and are
+    /// due at the next frame.
+    fn update_resize_observers(&mut self) {
+        let due = match &mut self.script {
+            Some(host) => host.has_resize_observers() && (self.needs_paint || self.resize_pending || host.resize_observers_dirty()),
+            None => false,
+        };
+        if !due || self.layout.is_none() || self.parser.is_some() {
+            return;
+        }
+        self.resize_pending = false;
+        self.sync_document_info();
+        let mut depth = 0;
+        loop {
+            let mut reached = None;
+            self.with_script(|host| reached = host.update_resize_observers(depth));
+            self.after_script();
+            self.settle();
+            let Some(reached) = reached else { break };
+            depth = reached;
+        }
+        let mut undelivered = false;
+        self.with_script(|host| undelivered = host.resize_loop_ended());
+        self.after_script();
+        if undelivered {
+            self.resize_pending = true;
+            if self.frame_due.is_none() {
+                self.frame_due = Some(std::time::Instant::now() + Self::FRAME);
+            }
+        }
+    }
+
     /// The "update intersection observations" step of updating the
     /// rendering: after layout and the scroll events, before painting.
     /// Returns whether a callback ran (it may have changed the tree).
@@ -4031,6 +4073,7 @@ impl TabState {
         // The developer console starts empty for the new document.
         self.send(TabToShell::ConsoleCleared);
         self.frame_due = None;
+        self.resize_pending = false;
         self.doc_started = std::time::Instant::now();
         self.scripts = Scripts::default();
         self.lifecycle = Lifecycle::Loading;
@@ -5815,6 +5858,9 @@ impl TabState {
         if again {
             self.settle();
         }
+        // Resize observers hear of the boxes that changed size, and what
+        // their callbacks change is laid out and looked at again.
+        self.update_resize_observers();
         // Intersection observers see the layout and scroll offsets the
         // frame will paint; what their callbacks change is laid out too.
         if self.update_intersection_observers() {
@@ -11041,6 +11087,145 @@ mod tests {
             "TypeError,RangeError,TypeError,SyntaxError,SyntaxError,TypeError,TypeError,TypeError 10px 5% 10px 5%"
         );
         assert_eq!(console_texts(&h), Vec::<String>::new());
+    }
+
+    /// `ResizeObserver` through the tab, after WPT's `resize-observer/
+    /// notify.html` and `eventloop.html`: the first report of every
+    /// observation, then one per size change of the observed box, in
+    /// observation order; the depth-limited loop within a frame, its
+    /// error and the leftovers at the next frame.
+    #[test]
+    fn resize_observers_report_box_sizes_in_the_frame_loop() {
+        let html = "<!DOCTYPE html><title>RO</title><style>body { margin: 0 } #t1 { width: 100px; height: 100px } \
+             #abs { position: absolute; top: 10.3px; left: 10.3px; width: 100.5px; height: 100.5px; padding: 10px 0 0 20px; border: 3px solid } \
+             #none { display: none } #zero { width: 0 } #sc { width: 120px; height: 80px; overflow: scroll; padding: 5px; border: 2px solid } #sc div { height: 500px } \
+             .turned { transform: scale(2, 2) rotate(90deg) }</style>\
+             <div id=t1><div id=t2><div id=t3><span id=inline></span></div></div></div><div id=abs></div><div id=none></div><div id=zero></div><div id=sc><div></div></div>\
+             <script>var log = []; var $ = id => document.getElementById(id); var t1 = $('t1'), t2 = $('t2'), t3 = $('t3'), abs = $('abs');\
+             var show = e => e.target.id + ':' + e.contentRect.width + 'x' + e.contentRect.height;\
+             var note = name => function (list, o) { log.push(name + ' ' + list.map(show).join(' ') + (this === o && list.every(e => e instanceof ResizeObserverEntry) ? '' : '!')); };\
+             var ro = new ResizeObserver(note('ro')); ro.observe(t3); ro.observe(t2); ro.observe(t1);</script>";
+        let mut h = Harness::load(html);
+        let log = |h: &mut Harness| js_text(h, "var out = log.join(' | '); log = []; out");
+        // The first report: every observation, in the order observed.
+        assert_eq!(log(&mut h), "ro t3:100x0 t2:100x0 t1:100x100");
+        run_js(&mut h, "[t1, t2, t3].forEach(e => e.style.width = '5px')");
+        assert_eq!(log(&mut h), "ro t3:5x0 t2:5x0 t1:5x100");
+        // Nothing changed size: nothing is reported.
+        run_js(&mut h, "t1.title = 'x'; scrollTo(0, 1)");
+        assert_eq!(log(&mut h), "");
+        // Not rendered, or not in the document: sized zero.
+        run_js(&mut h, "t1.style.display = 'none'");
+        assert_eq!(log(&mut h), "ro t3:0x0 t2:0x0 t1:0x0");
+        run_js(&mut h, "t1.style.display = ''");
+        assert_eq!(log(&mut h), "ro t3:5x0 t2:5x0 t1:5x100");
+        run_js(&mut h, "t1.remove()");
+        assert_eq!(log(&mut h), "ro t3:0x0 t2:0x0 t1:0x0");
+        run_js(&mut h, "document.body.prepend(t1)");
+        assert_eq!(log(&mut h), "ro t3:5x0 t2:5x0 t1:5x100");
+        run_js(&mut h, "ro.disconnect(); t1.style.width = '50px'");
+        assert_eq!(log(&mut h), "");
+
+        // The entry: the content rectangle starts at the padding, the
+        // three sizes are frozen arrays of one size each.
+        run_js(
+            &mut h,
+            "var seen; var dims = new ResizeObserver(l => { seen = l[0]; }); dims.observe(abs);",
+        );
+        assert_eq!(
+            js_text(&mut h, "var r = seen.contentRect, b = seen.borderBoxSize, c = seen.contentBoxSize, d = seen.devicePixelContentBoxSize; \
+                 [r.left, r.top, r.x, r.y, r.width, r.height, r instanceof DOMRectReadOnly, b.length, b[0].inlineSize, b[0].blockSize, c[0].inlineSize, c[0].blockSize, d[0].inlineSize, d[0].blockSize, \
+                  b[0] instanceof ResizeObserverSize, Object.isFrozen(b) && Object.isFrozen(c) && Object.isFrozen(d), b === seen.borderBoxSize, Array.isArray(c), seen.target === abs].join(',')"),
+            // Layout sizes boxes in whole pixels (browsers keep the
+            // fraction: 100.5, 126.5 by 116.5): the roadmap line on
+            // fractional box sizes owns that.
+            "20,10,20,10,101,101,true,1,127,117,101,101,101,101,true,true,true,true,true"
+        );
+        // A transform or a move changes no size.
+        run_js(&mut h, "seen = null; abs.className = 'turned'; abs.style.top = '20.33px'; abs.style.left = '20.33px'");
+        assert_eq!(js_text(&mut h, "String(seen)"), "null");
+
+        // A non-replaced inline box: reported once, as nothing, until it
+        // is a block. A hidden and an empty box are reported once too.
+        run_js(&mut h, "var inl = new ResizeObserver(note('inl')); inl.observe($('inline')); inl.observe($('none')); inl.observe($('zero'));");
+        assert_eq!(log(&mut h), "inl inline:0x0 none:0x0 zero:0x0");
+        run_js(&mut h, "$('inline').style.width = '66px'");
+        assert_eq!(log(&mut h), "");
+        run_js(&mut h, "$('inline').style.display = 'block'; $('inline').style.height = '7px'");
+        assert_eq!(log(&mut h), "inl inline:66x7");
+        run_js(&mut h, "inl.disconnect()");
+
+        // The observed box decides: a border changes the border box
+        // only. Observing again reports again; a scroll container's
+        // content box leaves out its scrollbars.
+        run_js(&mut h, "var sc = $('sc'); var cb = new ResizeObserver(note('content')); cb.observe(sc); \
+             var bb = new ResizeObserver(l => log.push('border ' + l[0].borderBoxSize[0].inlineSize + 'x' + l[0].borderBoxSize[0].blockSize)); bb.observe(sc, {box: 'border-box'}); \
+             var dp = new ResizeObserver(l => log.push('device ' + (l[0].devicePixelContentBoxSize[0].inlineSize === l[0].contentRect.width))); dp.observe(sc, {box: 'device-pixel-content-box'});");
+        assert_eq!(
+            run_js(&mut h, "var w = sc.clientWidth - 10, hh = sc.clientHeight - 10; [log.join(' | ') === 'content sc:' + w + 'x' + hh + ' | border ' + sc.offsetWidth + 'x' + sc.offsetHeight + ' | device true', w < 120 && hh < 80].join()"),
+            "\"true,true\""
+        );
+        run_js(&mut h, "log = []; sc.style.borderWidth = '6px'");
+        assert_eq!(log(&mut h), "border 142x102");
+        run_js(&mut h, "cb.observe(sc); cb.observe(sc, {box: 'content-box'})");
+        assert!(log(&mut h).starts_with("content sc:"));
+        run_js(&mut h, "cb.unobserve(sc); bb.disconnect(); dp.disconnect(); sc.style.width = '200px'");
+        assert_eq!(log(&mut h), "");
+
+        // Inside a callback: unobserve, observe, disconnect.
+        run_js(&mut h, "t1.style.width = '100px'; var n = 0; var un = new ResizeObserver(function (l) { log.push('un ' + l.map(show).join(' ')); if (n++ === 0) { t1.style.width = t2.style.width = '77px'; un.unobserve(t1); } }); un.observe(t1); un.observe(t2);");
+        assert_eq!(log(&mut h), "un t1:100x100 t2:5x7 | un t2:77x7");
+        run_js(&mut h, "un.disconnect(); var m = 0; var ob = new ResizeObserver(function (l) { log.push('ob ' + l.map(show).join(' ')); if (m++ === 0) { ob.observe(t2); t2.style.width = '88px'; } }); ob.observe(t1);");
+        assert_eq!(log(&mut h), "ob t1:77x100 | ob t2:88x7");
+        run_js(&mut h, "ob.disconnect(); var dc = new ResizeObserver(function (l) { log.push('dc'); t1.style.width = '99px'; dc.disconnect(); }); dc.observe(t1);");
+        assert_eq!(log(&mut h), "dc");
+        // Two observers: each in the order made, each with its own list;
+        // one that throws does not stop the other.
+        run_js(&mut h, "var first = new ResizeObserver(() => { log.push('first'); throw new RangeError('mine'); }); var second = new ResizeObserver(note('second')); second.observe(t2); first.observe(t1); first.observe(t3);");
+        assert_eq!(log(&mut h), "first | second t2:88x7");
+        let thrown: Vec<String> = console_texts(&h).into_iter().filter(|l| l.contains("RangeError: mine")).collect();
+        assert_eq!(thrown.len(), 1, "{:?}", console_texts(&h));
+        run_js(&mut h, "first.disconnect(); second.disconnect()");
+
+        // The loop within one frame: after a delivery only deeper targets
+        // are delivered to; the rest is an error and waits for a frame.
+        run_js(&mut h, "[t1, t2, t3].forEach(e => e.style.width = '100px'); var frames = 0; var step = 0; \
+             var loop = new ResizeObserver(function (l) { log.push('loop ' + l.map(e => e.target.id).join('+') + ' @' + frames); step++; \
+                 if (step === 1) { [t1, t2, t3].forEach(e => e.style.width = '101px'); requestAnimationFrame(() => frames++); } \
+                 if (step === 2) { [t1, t2, t3].forEach(e => e.style.width = '102px'); } }); \
+             loop.observe(t1); loop.observe(t2); loop.observe(t3);");
+        assert_eq!(log(&mut h), "loop t1+t2+t3 @0 | loop t2+t3 @0 | loop t3 @0");
+        let errors = |h: &Harness| console_texts(h).iter().filter(|l| l.as_str() == "ResizeObserver loop completed with undelivered notifications.").count();
+        assert_eq!(errors(&h), 1, "{:?}", console_texts(&h));
+        assert!(h.state.frame_due.is_some(), "the leftovers wait for a frame");
+        h.state.frame_due = Some(std::time::Instant::now());
+        h.pump();
+        assert_eq!(log(&mut h), "loop t1+t2 @1");
+        assert_eq!(errors(&h), 1);
+        run_js(&mut h, "loop.disconnect()");
+
+        // Arguments.
+        assert_eq!(
+            run_js(&mut h, "var errs = []; var q = new ResizeObserver(() => {}); for (var f of [() => new ResizeObserver(), () => new ResizeObserver(1), () => ResizeObserver(() => {}), () => q.observe(), () => q.observe(null), \
+                 () => q.observe(document), () => q.observe(t1, {box: 'padding-box'}), () => q.observe(t1, 5), () => q.unobserve(document.createTextNode('x')), () => new ResizeObserverEntry(), () => new ResizeObserverSize(), \
+                 () => q.observe(t1, null), () => q.observe(t1, {}), () => q.unobserve(t2), () => q.disconnect()]) { try { f(); errs.push('ok') } catch (e) { errs.push(e.name) } } \
+                 errs.join(',') + ' ' + [ResizeObserver.length, ResizeObserver.name, typeof q.takeRecords, Object.keys(ResizeObserver.prototype).join('+'), String(q), Object.keys(ResizeObserverEntry.prototype).join('+'), Object.keys(ResizeObserverSize.prototype).join('+')].join(',')"),
+            "\"TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,ok,ok,ok,ok 1,ResizeObserver,undefined,observe+unobserve+disconnect,[object ResizeObserver],target+contentRect+borderBoxSize+contentBoxSize+devicePixelContentBoxSize,inlineSize+blockSize\""
+        );
+    }
+
+    /// `document.getElementsByName`: a live `NodeList` of the document's
+    /// HTML elements with that `name`.
+    #[test]
+    fn get_elements_by_name_is_a_live_node_list() {
+        let mut h = Harness::load("<!DOCTYPE html><input name=q id=a><div name=q id=b></div><svg name=q></svg><input name=Q><input name=other>");
+        assert_eq!(
+            run_js(&mut h, "var l = document.getElementsByName('q'); var before = [l.length, l[0].id, l[1].id, l instanceof NodeList, l instanceof HTMLCollection, l.item(1) === l[1], String(l.q), String(l[2])].join(); \
+                 var p = document.createElement('p'); p.setAttribute('name', 'q'); document.body.append(p); var mid = l.length; p.setAttribute('name', 'z'); \
+                 var e; try { document.getElementsByName(); e = 'no'; } catch (x) { e = x.name; } \
+                 [before, mid, l.length, document.getElementsByName('none').length, document.getElementsByName('').length, document.getElementsByName.length, e, typeof document.createElement('div').getElementsByName].join(' ')"),
+            "\"2,a,b,true,false,true,undefined,undefined 3 2 0 0 1 TypeError undefined\""
+        );
     }
 
     /// A `MutationObserver` made while the page parses hears of what the

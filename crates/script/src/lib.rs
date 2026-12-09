@@ -1782,6 +1782,69 @@ impl ScriptHost {
         ran
     }
 
+    /// Whether a `ResizeObserver` has observations.
+    pub fn has_resize_observers(&mut self) -> bool {
+        observers::has_resize_observers(&mut self.context)
+    }
+
+    /// Whether `observe()` was called on a `ResizeObserver` since the
+    /// last step: the new observation is due whatever the layout did.
+    pub fn resize_observers_dirty(&mut self) -> bool {
+        self.context
+            .get_data::<observers::SharedObservers>()
+            .is_some_and(|s| s.borrow().resize_dirty)
+    }
+
+    /// One round of the resize observer loop of "update the rendering":
+    /// gather the observations of targets deeper than `depth` whose box
+    /// changed size, and deliver them, each observer's callback followed
+    /// by a microtask checkpoint. Returns the depth of the shallowest
+    /// target delivered to (the next round's `depth`), or none when
+    /// nothing was active: the loop is over, and `resize_loop_ended`
+    /// says how. The document and the view must be lent.
+    pub fn update_resize_observers(&mut self, depth: u32) -> Option<u32> {
+        let ids = match observers::gather_resize_observations(depth, &mut self.context) {
+            Ok(ids) => ids,
+            Err(err) => {
+                self.report_uncaught(&err);
+                return None;
+            }
+        };
+        if ids.is_empty() {
+            return None;
+        }
+        let mut shallowest = u32::MAX;
+        for id in ids {
+            match observers::notify_resize_observer(id, &mut self.context) {
+                Ok((reached, thrown)) => {
+                    if let Some(reached) = reached {
+                        shallowest = shallowest.min(reached);
+                    }
+                    if let Some(err) = thrown {
+                        self.report_uncaught(&err);
+                    }
+                }
+                Err(err) => self.report_uncaught(&err),
+            }
+            self.microtask_checkpoint();
+        }
+        Some(shallowest)
+    }
+
+    /// The resize observer loop ended. When observations were left
+    /// undelivered (their targets were not deeper than the depth the
+    /// loop had reached), Resize Observer's "deliver resize loop error"
+    /// reports it, and true is returned: they are due at the next
+    /// frame. The report goes where every uncaught error goes: the
+    /// console now, the window's `error` event with it once roadmap 19d
+    /// builds that for all of them.
+    pub fn resize_loop_ended(&mut self) -> bool {
+        if !observers::has_skipped_resize_observations(&mut self.context) {
+            return false;
+        }
+        self.report_error("ResizeObserver loop completed with undelivered notifications.".to_owned());
+        true
+    }
     /// Take the lent document back; the bindings keep an empty one.
     pub fn reclaim_document(&mut self) -> Document {
         self.dom.borrow_mut().reclaim()

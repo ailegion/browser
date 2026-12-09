@@ -2594,6 +2594,85 @@ remaining lists as they stand.
         build before).
         Sites after: cloudflare.com runs the probe to the end, twice
         (load 2.17-2.48 s, heap 132-137 MiB), no panic.
+      - [ ] 19k. `ResizeObserver` (from 19g) and
+        `document.getElementsByName` (from 19c). Built 2026-12-09; not
+        ticked until the owner confirms the fourth ELSEWHERE below (the
+        first three were put to the owner, who answered "go with what
+        you think is right"; the fourth was found while testing).
+        `ResizeObserver`, `ResizeObserverEntry` (`target`,
+        `contentRect`, `borderBoxSize`, `contentBoxSize`,
+        `devicePixelContentBoxSize`, frozen arrays of one
+        `ResizeObserverSize`), the three `box` options, written from
+        the Resize Observer draft and WPT's `resize-observer/
+        notify.html` and `eventloop.html` (read 2026-12-09;
+        `observe.html` was not found at the address tried). An
+        observation's last reported size starts at (-1, -1), so the
+        first report is always made (a hidden, empty or inline box
+        included, as 0x0); observing again starts over; entries come
+        in observation order, observers in the order made; a box not
+        rendered or out of the document is 0x0; a non-replaced inline
+        box is always 0x0; a transform or a move reports nothing; a
+        scroll container's content box leaves out its scrollbars;
+        `contentRect` starts at the left and top padding.
+        The loop (`Document::update_resize_observers` in the tab's
+        `flush`, after the view events and layout, before the
+        intersection observers): gather at depth, deliver (each
+        callback followed by a microtask checkpoint, a throw reported
+        and the rest delivered), lay out, again for targets deeper
+        than the shallowest delivered to. Leftovers: "ResizeObserver
+        loop completed with undelivered notifications." is reported
+        and they are delivered at the next frame (a frame is
+        scheduled). No change to the engine's flow: `View::
+        observed_boxes` reads the fragments, `FragmentBox` gained an
+        `inline` flag.
+        `getElementsByName`: a live `NodeList` of the document's HTML
+        elements with that `name`; no argument throws.
+        ELSEWHERE: the loop error as a window `error` event - item 19d
+        owns it (no uncaught error reaches `window.onerror` yet; the
+        loop error goes through the same reporter, `ScriptHost::
+        resize_loop_ended`).
+        ELSEWHERE: the size of an SVG shape inside inline `<svg>` (its
+        bounding box) - item 19l owns it.
+        ELSEWHERE: `inlineSize`/`blockSize` swapped under a vertical
+        `writing-mode` - item 19m owns it.
+        ELSEWHERE (not yet confirmed by the owner): fractional sizes -
+        layout sizes every box in whole pixels (a `width: 100.5px` box
+        is 101 wide, in `getBoundingClientRect` too), so the sizes
+        reported are whole; item 19n owns it.
+        To change with shadow DOM: the depth of a target must be
+        counted on the flattened tree.
+        Not verified against Chrome/Firefox: the console text of a
+        thrown callback; whether the loop runs while the document is
+        still parsing (here it does not, as for intersection
+        observers).
+        Found, not changed: the other lookups (`getElementById`,
+        `getElementsByClassName`, ...) do not throw with no argument;
+        `IntersectionObserver`'s and `MutationObserver`'s operations
+        are not enumerable and their prototypes have no
+        `@@toStringTag`.
+        Tests: `resize_observers_report_box_sizes_in_the_frame_loop`,
+        `get_elements_by_name_is_a_live_node_list` (tab). Counts: dom
+        27, style 92, script 45, tab 118, layout 119, paint 25 + 2.
+        Timings (release, two runs; 19j's build in brackets):
+        Wikipedia Main Page load 780-784 ms (774-785), restyle
+        43.5-44.5 ms (45.0-46.0), relayout 1.71-1.85 ms (1.48-1.83),
+        heap 46.7-46.8 MiB (45.1-46.0); iana.org load 913-946 ms
+        (851-927), restyle 2.51-3.02 ms (2.37-2.72), relayout 407-464
+        us (305-524), heap 23.3 MiB.
+        Sites after: cloudflare.com has no `ResizeObserver` line (5
+        before); new there: "SVGElement is not defined" four times
+        (19d), one "Illegal constructor"; the shadow DOM, canvas and
+        `Intl` `formatToParts` failures as found before. amazon.com
+        served a 31-node page this run: not checked.
+      - [ ] 19l. Inline SVG geometry: the shapes inside an inline
+        `<svg>` laid out, so `getBBox`, `getBoundingClientRect` and a
+        `ResizeObserver` on a shape have their bounding box.
+      - [ ] 19m. Vertical writing modes (`writing-mode`), in style and
+        layout; with it the logical sizes scripts read
+        (`ResizeObserverSize`).
+      - [ ] 19n. Fractional box sizes: layout keeps the fraction of a
+        box's size and position instead of whole pixels (needs the
+        owner's go: a change to the engine's core).
       Not here because they have lines or are out of scope: shadow DOM
       (after line 17), canvas, media, workers, `WebSocket`,
       `indexedDB`, `WebAssembly`, `crypto.subtle`, navigation and

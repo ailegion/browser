@@ -260,6 +260,9 @@ pub(crate) struct FragmentBox {
     pub(crate) padding: Sides<f32>,
     pub(crate) margin: Sides<f32>,
     pub(crate) space: Space,
+    /// A fragment of a non-replaced inline box (which has no box
+    /// dimensions of its own).
+    pub(crate) inline: bool,
 }
 
 impl FragmentBox {
@@ -582,6 +585,7 @@ impl View {
                         padding: f.padding,
                         margin: f.margin,
                         space: spaces.get(&n).copied().unwrap_or(Space::ROOT),
+                        inline: matches!(f.content, browser_layout::FragmentContent::Inline { .. }),
                     });
                     *order += 1;
                 }
@@ -772,6 +776,60 @@ fn padding_box(rect: Rect, style: &browser_style::ComputedStyle) -> Rect {
         (rect.width - b.left - b.right).max(0.0),
         (rect.height - b.top - b.bottom).max(0.0),
     )
+}
+
+// ----- box sizes (ResizeObserver) -----
+
+/// What a resize observer reads of one element (Resize Observer's
+/// "calculate box size"), in CSS pixels but `device`: the border box,
+/// the content box, the content box in whole device pixels, and the
+/// left and top padding (the origin of `contentRect`). All zero for an
+/// element with no box and for a non-replaced inline element.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct ObservedBoxes {
+    pub(crate) border: (f32, f32),
+    pub(crate) content: (f32, f32),
+    pub(crate) device: (f32, f32),
+    pub(crate) padding: (f32, f32),
+}
+
+impl View {
+    /// The boxes of `id` as layout sized them: no transform changes
+    /// them. A scroll container's content box leaves out its scrollbars.
+    pub(crate) fn observed_boxes(&mut self, doc: &Document, id: NodeId) -> ObservedBoxes {
+        if !doc.contains(id) {
+            return ObservedBoxes::default();
+        }
+        let Some(own) = self.own_box(id).filter(|b| !b.inline) else {
+            return ObservedBoxes::default();
+        };
+        let border = self.styles.get(id).map(|s| s.border_width).unwrap_or(Sides::all(0.0));
+        let rect = own.rect;
+        let (x, y, width, height) = match self.scroller(id) {
+            Some(info) => (
+                info.scrollport.x + info.padding.left,
+                info.scrollport.y + info.padding.top,
+                info.scrollport.width - info.padding.left - info.padding.right,
+                info.scrollport.height - info.padding.top - info.padding.bottom,
+            ),
+            None => (
+                rect.x + border.left + own.padding.left,
+                rect.y + border.top + own.padding.top,
+                rect.width - border.left - border.right - own.padding.left - own.padding.right,
+                rect.height - border.top - border.bottom - own.padding.top - own.padding.bottom,
+            ),
+        };
+        let (width, height) = (width.max(0.0), height.max(0.0));
+        // The content box's edges, each on a device pixel.
+        let scale = if self.scale > 0.0 { self.scale } else { 1.0 };
+        let snapped = |start: f32, length: f32| ((start + length) * scale).round() - (start * scale).round();
+        ObservedBoxes {
+            border: (rect.width, rect.height),
+            content: (width, height),
+            device: (snapped(x, width), snapped(y, height)),
+            padding: (own.padding.left, own.padding.top),
+        }
+    }
 }
 
 // ----- intersection geometry (IntersectionObserver) -----
