@@ -141,6 +141,26 @@ fn exception_field(this: &JsValue, _: &[JsValue], index: &usize, _: &mut Context
     })
 }
 
+/// For the structured clone: a `DOMException`'s name and message, or
+/// null for anything else.
+pub(crate) fn clone_exception_out(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let parts = args
+        .get_or_undefined(0)
+        .as_object()
+        .and_then(|o| o.downcast_ref::<DomExceptionData>().map(|d| (d.name.clone(), d.message.clone())));
+    Ok(match parts {
+        Some((name, message)) => boa_engine::object::builtins::JsArray::from_iter([js_str(&name), js_str(&message)], context).into(),
+        None => JsValue::null(),
+    })
+}
+
+/// For the structured clone: the `DOMException` a serialized one becomes.
+pub(crate) fn clone_exception_in(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let name = args.get_or_undefined(0).to_string(context)?.to_std_string_escaped();
+    let message = args.get_or_undefined(1).to_string(context)?.to_std_string_escaped();
+    Ok(new_dom_exception(&name, &message, context).map_or(JsValue::undefined(), JsValue::from))
+}
+
 /// An error as the console words it: the engine's text, and for a
 /// `DOMException` its name and message.
 pub(crate) fn describe(err: &JsError) -> String {

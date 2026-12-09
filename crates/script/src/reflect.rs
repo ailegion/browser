@@ -105,21 +105,58 @@ const ARIA: &[(&str, &str)] = &[
     ("ariaValueText", "aria-valuetext"),
 ];
 
+/// Added to an index into `HTML`: the member as SVG and MathML elements
+/// have it (`HTMLOrSVGElement`'s `tabIndex`, `autofocus` and `nonce`).
+const FOREIGN: usize = 1 << 16;
+
+/// The members of `HTMLOrSVGElement` that reflect.
+const FOREIGN_MEMBERS: &[&str] = &["tabIndex", "autofocus", "nonce"];
+
+const SVG: &str = "http://www.w3.org/2000/svg";
+const MATHML: &str = "http://www.w3.org/1998/Math/MathML";
+
+/// Which elements a member is on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Any,
+    Html,
+    Foreign,
+}
+
+fn scope(index: usize) -> Scope {
+    if index >= FOREIGN {
+        Scope::Foreign
+    } else if index < HTML.len() {
+        Scope::Html
+    } else {
+        Scope::Any
+    }
+}
+
 /// The member a getter or setter was made for: an index into `HTML`, or
 /// past it into `ARIA`.
 fn member(index: usize) -> (&'static str, Kind) {
+    let index = index % FOREIGN;
     match HTML.get(index) {
         Some(&(_, attr, kind)) => (attr, kind),
         None => (ARIA[index - HTML.len()].1, Kind::Nullable),
     }
 }
 
-fn this_element(this: &JsValue, html: bool, context: &mut Context) -> JsResult<NodeId> {
+fn this_element(this: &JsValue, scope: Scope, context: &mut Context) -> JsResult<NodeId> {
     let id = node_id_of(this, context)?.ok_or_else(illegal_invocation)?;
     let shared = dom(context)?;
     let dom = shared.borrow();
     match dom.doc.element(id) {
-        Some(e) if !html || e.is_html() => Ok(id),
+        Some(e)
+            if match scope {
+                Scope::Any => true,
+                Scope::Html => e.is_html(),
+                Scope::Foreign => &*e.name.ns == SVG || &*e.name.ns == MATHML,
+            } =>
+        {
+            Ok(id)
+        }
         _ => Err(illegal_invocation()),
     }
 }
@@ -161,6 +198,10 @@ fn tab_index(doc: &Document, id: NodeId) -> i32 {
     if let Some(n) = attr(doc, id, "tabindex").and_then(browser_dom::parse_html_integer).and_then(|n| i32::try_from(n).ok()) {
         return n;
     }
+    // An SVG link is focusable as an HTML one is.
+    if let Some(e) = doc.element(id).filter(|e| &*e.name.ns == SVG && &*e.name.local == "a") {
+        return if e.attr_ns("", "href").is_some() || e.attr_ns("http://www.w3.org/1999/xlink", "href").is_some() { 0 } else { -1 };
+    }
     let Some(e) = doc.element(id).filter(|e| e.is_html()) else { return -1 };
     let focusable = match &*e.name.local {
         "a" | "area" => e.attr_ns("", "href").is_some(),
@@ -175,7 +216,7 @@ fn tab_index(doc: &Document, id: NodeId) -> i32 {
 
 fn get(this: &JsValue, _: &[JsValue], index: &usize, context: &mut Context) -> JsResult<JsValue> {
     let (name, kind) = member(*index);
-    let id = this_element(this, *index < HTML.len(), context)?;
+    let id = this_element(this, scope(*index), context)?;
     let shared = dom(context)?;
     let dom = shared.borrow();
     let doc = &dom.doc;
@@ -224,7 +265,7 @@ fn get(this: &JsValue, _: &[JsValue], index: &usize, context: &mut Context) -> J
 
 fn set(this: &JsValue, args: &[JsValue], index: &usize, context: &mut Context) -> JsResult<JsValue> {
     let (name, kind) = member(*index);
-    let id = this_element(this, *index < HTML.len(), context)?;
+    let id = this_element(this, scope(*index), context)?;
     let given = args.get_or_undefined(0);
     let text = |context: &mut Context| -> JsResult<String> { Ok(given.to_string(context)?.to_std_string_escaped()) };
     // What the attribute becomes: a value, or `None` to remove it.
@@ -287,7 +328,7 @@ fn set(this: &JsValue, args: &[JsValue], index: &usize, context: &mut Context) -
 /// `click()`: nothing for a disabled form control or while one is under
 /// way on this element; else a synthetic click.
 fn click(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let id = this_element(this, true, context)?;
+    let id = this_element(this, Scope::Html, context)?;
     let shared = dom(context)?;
     {
         let mut dom = shared.borrow_mut();
@@ -318,6 +359,14 @@ pub(crate) fn register(context: &mut Context) -> JsResult<()> {
     }
     for (index, (name, _)) in ARIA.iter().enumerate() {
         define(&element, name, HTML.len() + index, false, context)?;
+    }
+    for interface in ["SVGElement", "MathMLElement"] {
+        let Some(proto) = crate::elements::prototype(interface, context) else { continue };
+        for (index, (name, _, _)) in HTML.iter().enumerate() {
+            if FOREIGN_MEMBERS.contains(name) {
+                define(&proto, name, FOREIGN + index, false, context)?;
+            }
+        }
     }
     let function = boa_engine::object::FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(click))
         .name(JsString::from("click"))

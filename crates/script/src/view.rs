@@ -2117,7 +2117,7 @@ pub(crate) fn register(context: &mut Context) -> JsResult<()> {
             context,
         )?;
     }
-    context.register_global_property(js_string!("screen"), screen, Attribute::ENUMERABLE)?;
+    context.register_global_property(js_string!("screen"), screen, Attribute::ENUMERABLE | Attribute::CONFIGURABLE)?;
 
     // visualViewport: with no pinch zoom it is the layout viewport; an
     // event target the tab fires `resize` and `scroll` on with window's.

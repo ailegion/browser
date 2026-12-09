@@ -2782,41 +2782,82 @@ remaining lists as they stand.
         - Tests that used a global `var name = function` as a helper
           were renamed: `window.name` makes it a string, as in
           browsers.
-        SKIPPED:
-        - real `alert`/`confirm`/`prompt`/`print` UI; `stop()`;
-          `getSelection` (19e).
-        - `focus()`/`blur()` on elements, `document.activeElement`,
-          `hasFocus` (the tab owns focus; a script call must change it
-          synchronously): not built.
-        - `Navigator`'s and `Screen`'s members are own properties of
-          the objects, not accessors on the prototypes.
-        - `window.name` does not survive a navigation.
-        - `SVGElement`: `tabIndex`, `nonce`, `autofocus`, `focus`,
-          `blur`, `viewportElement`, and every per-interface member
+        Second pass (2026-12-09), the first pass's skips:
+        - Focus from script (`crates/script/src/focus.rs`): `focus()`
+          (with `preventScroll`) and `blur()` on HTML, SVG and MathML
+          elements, `document.activeElement`, `document.hasFocus()`.
+          The change and its events (`change` for an edited text
+          control, `blur`, `focusout`, `focus`, `focusin`, with
+          `relatedTarget`) happen inside the call; nothing is focused
+          while `blur` runs; `:focus` and `:focus-within` match at
+          once. The tab tells the host where focus is before each task
+          (`set_focus_state`) and adopts what the task left
+          (`take_focus_change`, `adopt_script_focus`): states, caret,
+          restyle, scroll into view. The tab's own `set_focus` now has
+          nothing focused during `blur` too, and a blur listener that
+          focuses something has the last word.
+        - `DOMException` is structured-cloneable (name and message).
+        - The promises `unhandledrejection` was fired for are held
+          through `WeakRef`s.
+        - Idle callbacks run in an idle period: after the timers due,
+          until a deadline of 50 ms, the next timer, or 16 ms when a
+          frame is asked for; what does not fit waits for the next
+          period; a `timeout` runs the callback with `didTimeout` true
+          and no time remaining. `next_wake` wakes the tab for them.
+        - `window.name` is carried to the next document of the same
+          origin and cleared when the origin changes.
+        - `navigator` and `screen` have no own members: each is an
+          accessor on `Navigator.prototype` / `Screen.prototype` that
+          throws on another object.
+        - `DocumentType`: `name`, `publicId`, `systemId`, `before`,
+          `after`, `replaceWith`, `remove`.
+        - `SVGElement` and `MathMLElement`: `tabIndex`, `autofocus`,
+          `nonce`, `focus`, `blur`; `SVGElement.viewportElement`.
+        - `DataTransfer`, `DataTransferItemList`, `DataTransferItem`,
+          `FileList`, `ClipboardEvent`, `DragEvent`,
+          `BeforeUnloadEvent` (written in script over `Event` and
+          `MouseEvent`).
+        Decisions of the second pass:
+        - `TouchEvent` is not defined, as Firefox on a desktop with no
+          touch screen.
+        - A script focus shows the ring (`:focus-visible`) when the
+          element focused before had it.
+        - `document.hasFocus()` is true: the tab is not told when its
+          window loses the system focus.
+        SKIPPED (still):
+        - real `alert`/`confirm`/`prompt`/`print` UI: needs a modal in
+          the shell that blocks the tab.
+        - `window.stop()`: the tab has no way to abort a load from
+          script.
+        - `getSelection` (19e); `SVGElement`'s per-interface members
           (19l).
-        - `DocumentType`: `name`, `publicId`, `systemId` and the
-          `ChildNode` methods.
-        - `DOMException` is not structured-cloneable.
-        - `BeforeUnloadEvent`, `ClipboardEvent`, `DragEvent`,
-          `TouchEvent`.
-        - idle callbacks do not wait for an idle period; `timeout` is
-          read and never needed.
-        - the promises `unhandledrejection` was fired for are held
-          until handled (HTML holds them weakly).
+        - `ErrorEvent`'s `filename`/`lineno`/`colno` come from the
+          error's first stack frame; a thrown value that is not an
+          error has none (browsers give the throw's position).
+        - the data transfer classes and the three events are script
+          functions: `toString()` shows source, not `[native code]`;
+          the tab fires no trusted `copy`/`paste`/`drag*` event with
+          them.
+        - `window.name` is not restored when going back to a document
+          of another origin.
+        - a script focus on an element the tab's `is_focusable` does
+          not know (an editing host, `summary`, `iframe`, an SVG link)
+          is focused, but a click still does not focus it.
         Tests: script `the_window_reports_errors_and_has_its_interfaces`
         (48 script, 119 tab passing; dom 27, style 92, layout 119,
-        paint 25 + 2).
-        Timings (release, twice; 19o's in brackets): slower: Wikipedia
-        Main Page load 800-835 ms (758-790), restyle 49.8-50.9 ms
-        (45.8-49.1), relayout 1.78-2.17 ms (1.52-2.28), heap 46.7-46.8
-        MiB, nodes 4220 (4197); not attributed. iana.org load 884-892
-        ms (869-898), restyle 2.35-2.59 ms, relayout 371-502 us, heap
-        23.5-23.6 MiB.
+        paint 25 + 2; paint's `03-floats` snapshot differed by one
+        pixel in two of four runs, with no paint, layout or style code
+        touched).
+        Timings (release, twice; the first pass's in brackets):
+        Wikipedia Main Page load 760-764 ms (800-835), restyle
+        45.8-46.9 ms (49.8-50.9), relayout 1.77-2.06 ms, heap 47.0
+        MiB, nodes 4223. iana.org load 828-855 ms (884-892), restyle
+        2.39-2.58 ms, relayout 316-421 us, heap 23.6 MiB.
         Sites after: cloudflare.com has no "SVGElement is not defined"
-        (4 before); 10 error lines left: "not a callable function"
-        seven times (index, rotating-text, ai-search-modal, an inline
-        script, WebGL detection), one "Illegal constructor", one in
-        the insights beacon.
+        (4 before); the same 10 error lines after the second pass:
+        "not a callable function" seven times (index, rotating-text,
+        ai-search-modal, an inline script, WebGL detection), one
+        "Illegal constructor", one in the insights beacon.
       Not here because they have lines or are out of scope: shadow DOM
       (after line 17), canvas, media, workers, `WebSocket`,
       `indexedDB`, `WebAssembly`, `crypto.subtle`, navigation and

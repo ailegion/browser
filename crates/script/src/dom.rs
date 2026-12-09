@@ -863,6 +863,47 @@ fn init_child_node(class: &mut ClassBuilder<'_>) {
     add_mutator(class, "replaceWith", 0, MutMethod::ReplaceWith);
 }
 
+/// `DocumentType`'s members on its prototype: `name`, `publicId`,
+/// `systemId` and the `ChildNode` methods.
+pub(crate) fn define_doctype(proto: &JsObject, context: &mut Context) -> JsResult<()> {
+    use boa_engine::property::PropertyDescriptor;
+    for (index, name) in ["name", "publicId", "systemId"].into_iter().enumerate() {
+        let get = getter(context, name, NativeFunction::from_copy_closure_with_captures(doctype_get, index));
+        proto.define_property_or_throw(JsString::from(name), PropertyDescriptor::builder().get(get).enumerable(true).configurable(true), context)?;
+    }
+    for (name, method) in [
+        ("before", MutMethod::Before),
+        ("after", MutMethod::After),
+        ("replaceWith", MutMethod::ReplaceWith),
+        ("remove", MutMethod::Remove),
+    ] {
+        let function = boa_engine::object::FunctionObjectBuilder::new(context.realm(), NativeFunction::from_copy_closure_with_captures(mutate_call, method))
+            .name(JsString::from(name))
+            .length(0)
+            .build();
+        proto.define_property_or_throw(
+            JsString::from(name),
+            PropertyDescriptor::builder().value(function).writable(true).enumerable(true).configurable(true),
+            context,
+        )?;
+    }
+    Ok(())
+}
+
+fn doctype_get(this: &JsValue, _: &[JsValue], index: &usize, context: &mut Context) -> JsResult<JsValue> {
+    let id = node_id_of(this, context)?.ok_or_else(illegal_invocation)?;
+    let shared = dom(context)?;
+    let dom = shared.borrow();
+    match &dom.doc.get(id).kind {
+        NodeKind::Doctype { name, public_id, system_id } => Ok(js_str(match index {
+            0 => name,
+            1 => public_id,
+            _ => system_id,
+        })),
+        _ => Err(illegal_invocation()),
+    }
+}
+
 fn init_document_fragment(class: &mut ClassBuilder<'_>) -> JsResult<()> {
     init_parent_node(class);
     Ok(())

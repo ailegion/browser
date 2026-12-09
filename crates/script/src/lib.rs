@@ -44,6 +44,7 @@ mod elements;
 mod errors;
 mod events;
 mod fetch;
+mod focus;
 mod fonts;
 mod forms;
 mod history;
@@ -62,6 +63,7 @@ mod window;
 mod xhr;
 
 pub use events::{EventTargetRef, MOUSE_POINTER_ID, UiClass, UiEventInit, forwarded_to_window};
+pub use focus::FocusChange;
 pub use fetch::{
     CredentialsMode, NetFailure, NetOp, NetRequest, NetResponseHead, RedirectMode, RequestCache, RequestMode, ResponseKind,
     ScriptReferrer, SyncNet, is_cors_safelisted_request_header,
@@ -785,7 +787,7 @@ impl ModuleMap {
         // here: not an unhandled rejection.
         let ignore = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined()))).build();
         let _ = promise.catch(ignore, context);
-        self.rejections.forget(&boa_engine::JsObject::from(promise.clone()));
+        self.rejections.forget(&boa_engine::JsObject::from(promise.clone()), context);
         loop {
             let jobs = std::mem::take(&mut *self.executor.async_jobs.borrow_mut());
             if jobs.is_empty() {
@@ -804,7 +806,7 @@ impl ModuleMap {
             let later = std::mem::replace(&mut *jobs, waiting_jobs);
             jobs.extend(later);
         }
-        self.rejections.forget(&boa_engine::JsObject::from(promise.clone()));
+        self.rejections.forget(&boa_engine::JsObject::from(promise.clone()), context);
         match promise.state() {
             PromiseState::Fulfilled(_) => GraphLoad::Ready,
             PromiseState::Rejected(reason) => {
@@ -883,7 +885,7 @@ impl ModuleMap {
                 return;
             }
             PromiseState::Rejected(reason) => {
-                self.rejections.forget(&boa_engine::JsObject::from(promise));
+                self.rejections.forget(&boa_engine::JsObject::from(promise), context);
                 let _ = waiter.reject.call(&JsValue::undefined(), &[reason], context);
                 return;
             }
@@ -910,7 +912,7 @@ impl ModuleMap {
         .build();
         let _ = promise.then(Some(fulfilled), Some(rejected), context);
         // The rejection is passed on to the `import()` promise.
-        self.rejections.forget(&boa_engine::JsObject::from(promise));
+        self.rejections.forget(&boa_engine::JsObject::from(promise), context);
     }
 }
 
@@ -1479,7 +1481,7 @@ fn register_window(context: &mut Context) -> JsResult<()> {
         context.register_global_property(JsString::from(name), global.clone(), Attribute::all())?;
     }
     context.register_global_property(js_string!("location"), location, fixed)?;
-    context.register_global_property(js_string!("navigator"), navigator, fixed)?;
+    context.register_global_property(js_string!("navigator"), navigator, attr)?;
     // `document` and the node classes; `Document.prototype` carries the
     // document properties of item 3.1 and reads `location` from the global.
     errors::register_exception(context)?;
@@ -1503,6 +1505,7 @@ fn register_window(context: &mut Context) -> JsResult<()> {
     errors::register(context)?;
     messaging::register(context)?;
     window::register(context)?;
+    focus::register(context)?;
     observers::register(context)?;
     Ok(())
 }
@@ -1514,22 +1517,24 @@ fn register_window(context: &mut Context) -> JsResult<()> {
 struct RejectionTracker {
     rejected: RefCell<Vec<boa_engine::JsObject>>,
     /// The promises `unhandledrejection` was fired for and that have no
-    /// handler yet (HTML's outstanding rejected promises).
+    /// handler yet (HTML's outstanding rejected promises weak set): each
+    /// a `WeakRef` to its promise, so one nobody holds can be collected.
     notified: RefCell<Vec<boa_engine::JsObject>>,
     /// Those of them that got a handler since: `rejectionhandled` is due.
     handled_later: RefCell<Vec<boa_engine::JsObject>>,
+    /// The engine's own `WeakRef.prototype.deref`, taken before any
+    /// script ran.
+    deref: RefCell<Option<boa_engine::JsObject>>,
 }
 
 impl boa_engine::context::HostHooks for RejectionTracker {
-    fn promise_rejection_tracker(&self, promise: &boa_engine::JsObject<boa_engine::builtins::promise::Promise>, operation: boa_engine::builtins::promise::OperationType, _: &mut Context) {
+    fn promise_rejection_tracker(&self, promise: &boa_engine::JsObject<boa_engine::builtins::promise::Promise>, operation: boa_engine::builtins::promise::OperationType, context: &mut Context) {
         let promise = promise.clone().upcast();
         match operation {
             boa_engine::builtins::promise::OperationType::Reject => self.rejected.borrow_mut().push(promise),
             boa_engine::builtins::promise::OperationType::Handle => {
                 self.rejected.borrow_mut().retain(|p| !boa_engine::JsObject::equals(p, &promise));
-                let mut notified = self.notified.borrow_mut();
-                if let Some(at) = notified.iter().position(|p| boa_engine::JsObject::equals(p, &promise)) {
-                    notified.remove(at);
+                if self.drop_notified(&promise, context) {
                     self.handled_later.borrow_mut().push(promise);
                 }
             }
@@ -1538,9 +1543,38 @@ impl boa_engine::context::HostHooks for RejectionTracker {
 }
 
 impl RejectionTracker {
+    /// A weak reference to `promise`, for the notified list.
+    fn weak(&self, promise: &boa_engine::JsObject, context: &mut Context) -> Option<boa_engine::JsObject> {
+        let constructor = context.intrinsics().constructors().weak_ref().constructor();
+        constructor.construct(&[promise.clone().into()], None, context).ok()
+    }
+
+    /// The promise a notified entry still refers to.
+    fn target(&self, weak: &boa_engine::JsObject, context: &mut Context) -> Option<boa_engine::JsObject> {
+        let deref = self.deref.borrow().clone()?;
+        deref.call(&weak.clone().into(), &[], context).ok()?.as_object()
+    }
+
+    /// Take `promise` out of the notified list, with every entry whose
+    /// promise is gone. Returns whether it was there.
+    fn drop_notified(&self, promise: &boa_engine::JsObject, context: &mut Context) -> bool {
+        let entries = std::mem::take(&mut *self.notified.borrow_mut());
+        let mut found = false;
+        let mut kept = Vec::with_capacity(entries.len());
+        for weak in entries {
+            match self.target(&weak, context) {
+                Some(p) if boa_engine::JsObject::equals(&p, promise) => found = true,
+                Some(_) => kept.push(weak),
+                None => {}
+            }
+        }
+        self.notified.borrow_mut().extend(kept);
+        found
+    }
+
     /// A rejection the host reports itself (a module's evaluation).
-    fn forget(&self, promise: &boa_engine::JsObject) {
-        self.notified.borrow_mut().retain(|p| !boa_engine::JsObject::equals(p, promise));
+    fn forget(&self, promise: &boa_engine::JsObject, context: &mut Context) {
+        self.drop_notified(promise, context);
         self.handled_later.borrow_mut().retain(|p| !boa_engine::JsObject::equals(p, promise));
         self.rejected.borrow_mut().retain(|p| !boa_engine::JsObject::equals(p, promise));
     }
@@ -1620,6 +1654,14 @@ impl ScriptHost {
         context.insert_data(modules.clone());
         context.insert_data(host.clone());
         context.insert_data(dom.clone());
+        *rejections.deref.borrow_mut() = context
+            .intrinsics()
+            .constructors()
+            .weak_ref()
+            .prototype()
+            .get(js_string!("deref"), &mut context)
+            .ok()
+            .and_then(|f| f.as_object());
         register_window(&mut context).map_err(|e| e.to_string())?;
         context
             .register_global_builtin_callable(
@@ -2318,7 +2360,7 @@ impl ScriptHost {
     fn handled_by_host(&mut self, promise: &boa_engine::object::builtins::JsPromise) {
         let ignore = FunctionObjectBuilder::new(self.context.realm(), NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined()))).build();
         let _ = promise.catch(ignore, &mut self.context);
-        self.rejections.forget(&boa_engine::JsObject::from(promise.clone()));
+        self.rejections.forget(&boa_engine::JsObject::from(promise.clone()), &mut self.context);
     }
 
     /// The promises rejected with no handler by the end of a checkpoint.
@@ -2333,7 +2375,9 @@ impl ScriptHost {
         for promise in rejected {
             let Ok(p) = boa_engine::object::builtins::JsPromise::from_object(promise.clone()) else { continue };
             if let PromiseState::Rejected(reason) = p.state() {
-                self.rejections.notified.borrow_mut().push(promise.clone());
+                if let Some(weak) = self.rejections.weak(&promise, &mut self.context) {
+                    self.rejections.notified.borrow_mut().push(weak);
+                }
                 if errors::fire_rejection_event("unhandledrejection", &promise, &reason, &mut self.context) {
                     continue;
                 }
@@ -2350,17 +2394,72 @@ impl ScriptHost {
         fired
     }
 
-    /// When the earliest timer is due, if any.
+    /// When the earliest timer is due, if any; now when an idle callback
+    /// waits for the event loop to have nothing else due.
     pub fn next_wake(&self) -> Option<Instant> {
-        self.executor.next_timer()
+        let timer = self.executor.next_timer();
+        if window::idle_waiting(&self.context) {
+            let now = Instant::now();
+            return Some(timer.map_or(now, |t| t.min(now)));
+        }
+        timer
     }
 
-    /// Run the timers due at `now`. Returns whether any ran.
+    /// Run the timers due at `now`, then, with none due any more, an
+    /// idle period (Idle Callbacks §5): the idle callbacks requested so
+    /// far, until the period's deadline (50 ms, the next timer or the
+    /// next frame, whichever is first). Returns whether anything ran.
     pub fn run_timers(&mut self, now: Instant) -> bool {
         let ran = self.executor.run_due_timers(&mut self.context, now);
         // What the timers rejected or handled: the rejection events.
         self.microtask_checkpoint();
-        ran > 0
+        let mut idle = false;
+        if window::idle_waiting(&self.context) {
+            let start = Instant::now();
+            let mut deadline = start + window::IDLE_PERIOD;
+            if let Some(next) = self.executor.next_timer() {
+                deadline = deadline.min(next);
+            }
+            if self.has_frame_callbacks() {
+                deadline = deadline.min(start + Duration::from_millis(16));
+            }
+            window::start_idle_period(&self.context);
+            while Instant::now() < deadline && window::run_idle_callback(deadline, &mut self.context) {
+                idle = true;
+                self.microtask_checkpoint();
+            }
+        }
+        ran > 0 || idle
+    }
+
+    /// `window.name`, which the tab carries to the next document of the
+    /// same origin.
+    pub fn window_name(&self) -> String {
+        window::window_name(&self.context)
+    }
+
+    pub fn set_window_name(&mut self, name: String) {
+        window::set_window_name(&self.context, name);
+    }
+
+    /// The document's origin.
+    pub fn origin(&self) -> url::Origin {
+        current_url(&self.host.borrow().info).origin()
+    }
+
+    /// Tell the bindings where focus is before a task: the focused
+    /// element, whether it is a text control the user edited since it got
+    /// focus (`change` is due when a script takes focus away), and
+    /// whether the tab's window has the system focus.
+    pub fn set_focus_state(&mut self, focus: Option<NodeId>, edited: bool, window: bool) {
+        focus::set_state(&self.context, focus, edited, window);
+    }
+
+    /// Where a script's `focus()` or `blur()` left focus, if one moved it
+    /// since the last call. The events were fired; the tab adopts the
+    /// state.
+    pub fn take_focus_change(&mut self) -> Option<FocusChange> {
+        focus::take_change(&self.context)
     }
 
     /// Whether a frame should be scheduled: something asked for one.
@@ -3537,7 +3636,7 @@ mod tests {
     fn the_window_reports_errors_and_has_its_interfaces() {
         let mut h = host();
         h.lend_document(
-            browser_dom::parse_html(b"<!DOCTYPE html><body><div id=d></div><svg id=s class=k><g><circle id=c /></g></svg><math id=m></math></body>"),
+            browser_dom::parse_html(b"<!DOCTYPE html><body><div id=d></div><svg id=s class=k><g><circle id=c /></g></svg><math id=m></math><input id=i><a id=a href=#>x</a></body>"),
             false,
             Default::default(),
         );
@@ -3620,6 +3719,35 @@ mod tests {
                    t(() => new AnimationEvent()), t(() => AnimationEvent('x')), t(() => new AnimationEvent('x', {elapsedTime: NaN})), \
                    t(() => Object.getOwnPropertyDescriptor(AnimationEvent.prototype, 'elapsedTime').get.call(tr)), 'onanimationend' in d, 'ontransitionend' in window, String(an))"),
             "spin|1.5|true|true|true|top|0|1|r|true|true|open|true|TypeError|TypeError|TypeError|TypeError|true|true|[object AnimationEvent]"
+        );
+        // A DOMException is cloned; focus moves at once with its events.
+        assert_eq!(
+            s("var e2 = structuredClone(new DOMException('m', 'AbortError')), i = document.getElementById('i'), a = document.getElementById('a'), F = []; \
+               ['focus', 'blur', 'focusin', 'focusout'].forEach(k => document.addEventListener(k, e => F.push(k + ':' + e.target.id + ':' + (e.relatedTarget && e.relatedTarget.id) + ':' + \
+                   (document.activeElement.id || document.activeElement.localName)), true)); \
+               L.push(e2 instanceof DOMException, e2.name, e2.message, e2.code, document.activeElement === document.body, document.hasFocus()); \
+               i.focus(); L.push(document.activeElement === i, i.matches(':focus')); a.focus(); d.focus(); L.push(document.activeElement === a); a.blur(); \
+               L.push(document.activeElement === document.body, F.join(' '))"),
+            "true|AbortError|m|20|true|true|true|true|true|true|\
+             focus:i:null:i focusin:i:null:i blur:i:a:body focusout:i:a:body focus:a:i:a focusin:a:i:a blur:a:null:body focusout:a:null:body"
+        );
+        // The doctype's members, `navigator` and `screen` on their
+        // prototypes, and what SVG elements share with HTML ones.
+        assert_eq!(
+            s("var dt = document.firstChild, ua = Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent').get; \
+               L.push(dt.name, dt.publicId === '', dt.systemId === '', typeof dt.remove, Object.keys(Navigator.prototype).includes('userAgent'), Object.getOwnPropertyNames(navigator).length, \
+                   navigator.userAgent === ua.call(navigator), t(() => ua.call({})), typeof screen.width, Object.getOwnPropertyNames(screen).length, sv.tabIndex, \
+                   (sv.tabIndex = 2, sv.getAttribute('tabindex')), sv.autofocus, typeof sv.focus, c.viewportElement === sv, m.tabIndex, (sv.focus(), document.activeElement === sv))"),
+            "html|true|true|function|true|0|true|TypeError|number|0|-1|2|false|function|true|-1|true"
+        );
+        // Data transfers and the events that carry them.
+        assert_eq!(
+            s("var T = new DataTransfer(), f = new File(['x'], 'n.txt', {type: 'text/plain'}); T.setData('text', 'hi'); T.setData('URL', '#c\\r\\nhttps://a.test/\\r\\nhttps://b.test/'); T.items.add(f); \
+               L.push(T.types.join(), T.getData('text/plain'), T.getData('url'), T.files.length, T.files[0] === f, T.items.length, T.items[0].kind, T.items[2].getAsFile() === f, \
+                   t(() => T.items.add('z', 'text/plain')), T.types === T.types, (T.clearData('text'), T.types.join()), new ClipboardEvent('copy', {clipboardData: T}).clipboardData === T, \
+                   new ClipboardEvent('copy').clipboardData, new DragEvent('drop', {dataTransfer: T, clientX: 4}).clientX, new DragEvent('drop') instanceof MouseEvent, \
+                   t(() => new BeforeUnloadEvent()), t(() => new ClipboardEvent('x', {clipboardData: {}})), String(T), typeof TouchEvent)"),
+            "text/plain,text/uri-list,Files|hi|https://a.test/|1|true|3|string|true|NotSupportedError|true|text/uri-list,Files|true||4|true|TypeError|TypeError|[object DataTransfer]|undefined"
         );
         assert_eq!(lines(&mut h), Vec::<String>::new());
     }

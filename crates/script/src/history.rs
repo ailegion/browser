@@ -610,7 +610,7 @@ pub(crate) fn fire_hashchange(old: &Url, new: &Url, context: &mut Context) -> Js
 /// nothing becomes text, a `Blob` shares its bytes, a transferred
 /// `ArrayBuffer` is detached and its bytes moved); `toList(value, what)`
 /// is WebIDL's `sequence<object>` conversion.
-const CLONE_SOURCE: &str = r#"(function (blobOut, blobIn, takeBuffer, isDetached, isPort, takePort) {
+const CLONE_SOURCE: &str = r#"(function (blobOut, blobIn, takeBuffer, isDetached, isPort, takePort, excOut, excIn) {
     const TE = TypeError, iteratorSymbol = Symbol.iterator;
     const isObject = function (v) { return v !== null && (typeof v === 'object' || typeof v === 'function'); };
     const apply = Reflect.apply, keysOf = Object.keys, isArray = Array.isArray, is = Object.is;
@@ -703,6 +703,7 @@ const CLONE_SOURCE: &str = r#"(function (blobOut, blobIn, takeBuffer, isDetached
             apply(mapSet, memory, [v, index]);
             let b;
             if ((b = blobOut(v, raw)) !== null) { nodes[index] = b; return index; }
+            if ((b = excOut(v)) !== null) { nodes[index] = ['E', b[0], b[1]]; return index; }
             if ((b = brand(boolValue, v))) { nodes[index] = ['B', b[0]]; return index; }
             if ((b = brand(numValue, v))) { nodes[index] = ['N', num(b[0])]; return index; }
             if ((b = brand(bigValue, v))) { nodes[index] = ['I', apply(bigString, b[0], [])]; return index; }
@@ -829,6 +830,7 @@ const CLONE_SOURCE: &str = r#"(function (blobOut, blobIn, takeBuffer, isDetached
                         out[i] = n.length > 2 ? new E(n[2]) : new E();
                         break;
                     }
+                    case 'E': out[i] = excIn(n[1], n[2]); break;
                     case 'a': { const a = []; a.length = n[1]; out[i] = a; break; }
                     case 'o': out[i] = {}; break;
                 }
@@ -878,6 +880,8 @@ pub(crate) fn register(context: &mut Context) -> JsResult<()> {
         NativeFunction::from_fn_ptr(clone_is_detached),
         NativeFunction::from_fn_ptr(crate::messaging::clone_is_port),
         NativeFunction::from_fn_ptr(crate::messaging::clone_take_port),
+        NativeFunction::from_fn_ptr(crate::errors::clone_exception_out),
+        NativeFunction::from_fn_ptr(crate::errors::clone_exception_in),
     ]
     .into_iter()
     .map(|f| FunctionObjectBuilder::new(context.realm(), f).build().into())

@@ -7,7 +7,7 @@
 //! classes, and `SVGElement`'s `className` and `ownerSVGElement`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,57 @@ struct WindowState {
     name: String,
     status: String,
     next_idle: u32,
-    idle: HashMap<u32, JsObject>,
+    /// The idle requests made since the last idle period began, in order.
+    pending: Vec<(u32, JsObject)>,
+    /// Those of the idle period under way that have not run yet.
+    runnable: VecDeque<(u32, JsObject)>,
+}
+
+/// `window.name`, for the tab to carry to the next document.
+pub(crate) fn window_name(context: &Context) -> String {
+    context.get_data::<SharedWindow>().map(|s| s.borrow().name.clone()).unwrap_or_default()
+}
+
+pub(crate) fn set_window_name(context: &Context, name: String) {
+    if let Some(shared) = context.get_data::<SharedWindow>() {
+        shared.borrow_mut().name = name;
+    }
+}
+
+/// Whether an idle callback waits for an idle period.
+pub(crate) fn idle_waiting(context: &Context) -> bool {
+    context.get_data::<SharedWindow>().is_some_and(|s| {
+        let state = s.borrow();
+        !state.pending.is_empty() || !state.runnable.is_empty()
+    })
+}
+
+/// An idle period begins: the requests made so far are its callbacks,
+/// after those a period before it left.
+pub(crate) fn start_idle_period(context: &Context) {
+    if let Some(shared) = context.get_data::<SharedWindow>() {
+        let mut state = shared.borrow_mut();
+        let pending = std::mem::take(&mut state.pending);
+        state.runnable.extend(pending);
+    }
+}
+
+/// Run the idle period's next callback with the period's `deadline`.
+/// False when none is left.
+pub(crate) fn run_idle_callback(deadline: Instant, context: &mut Context) -> bool {
+    let Ok(shared) = window_state(context) else { return false };
+    let next = shared.borrow_mut().runnable.pop_front();
+    let Some((_, callback)) = next else { return false };
+    invoke_idle(&callback, deadline, false, context);
+    true
+}
+
+fn invoke_idle(callback: &JsObject, until: Instant, timed_out: bool, context: &mut Context) {
+    let Ok(proto) = prototype::<IdleDeadlineData>(context) else { return };
+    let deadline = JsObject::from_proto_and_data(proto, IdleDeadlineData { until, timed_out });
+    if let Err(err) = callback.call(&JsValue::undefined(), &[deadline.into()], context) {
+        crate::errors::report_exception(&err, context);
+    }
 }
 
 type SharedWindow = Rc<RefCell<WindowState>>;
@@ -53,12 +103,16 @@ fn window_state(context: &mut Context) -> JsResult<SharedWindow> {
 
 /// How long an idle period is at most (the Idle Callbacks specification's
 /// 50 ms).
-const IDLE_PERIOD: Duration = Duration::from_millis(50);
+pub(crate) const IDLE_PERIOD: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Trace, Finalize, JsData)]
 struct IdleDeadlineData {
     #[unsafe_ignore_trace]
     until: Instant,
+    /// The callback runs because its `timeout` ran out, not in an idle
+    /// period: no time remains.
+    #[unsafe_ignore_trace]
+    timed_out: bool,
 }
 
 impl Class for IdleDeadlineData {
@@ -79,27 +133,27 @@ impl Class for IdleDeadlineData {
     }
 }
 
-fn this_deadline(this: &JsValue) -> JsResult<Instant> {
+fn this_deadline(this: &JsValue) -> JsResult<(Instant, bool)> {
     let object = this.as_object().ok_or_else(illegal_invocation)?;
     let data = object.downcast_ref::<IdleDeadlineData>().ok_or_else(illegal_invocation)?;
-    Ok(data.until)
+    Ok((data.until, data.timed_out))
 }
 
-/// The callback runs in the idle period it was queued for, never because
-/// its `timeout` ran out.
 fn deadline_did_timeout(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    this_deadline(this)?;
-    Ok(false.into())
+    Ok(this_deadline(this)?.1.into())
 }
 
 fn deadline_time_remaining(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    let until = this_deadline(this)?;
+    let (until, timed_out) = this_deadline(this)?;
+    if timed_out {
+        return Ok(0.into());
+    }
     Ok((until.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0).into())
 }
 
-/// `requestIdleCallback(callback, options)`: the callback runs as a task
-/// of its own once the tasks due before it have run, with a deadline one
-/// idle period away.
+/// `requestIdleCallback(callback, options)`: the callback runs in the
+/// next idle period (the event loop has no task due), or when its
+/// `timeout` runs out first.
 fn request_idle_callback(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     const WHAT: &str = "Failed to execute 'requestIdleCallback' on 'Window'";
     if args.is_empty() {
@@ -108,12 +162,13 @@ fn request_idle_callback(_: &JsValue, args: &[JsValue], context: &mut Context) -
     let Some(callback) = args[0].as_object().filter(JsObject::is_callable) else {
         return Err(type_error(format!("{WHAT}: parameter 1 is not of type 'Function'.")));
     };
-    // The options dictionary: `timeout` is read and converted.
+    // The options dictionary.
     let options = args.get_or_undefined(1);
+    let mut timeout = 0;
     if let Some(options) = options.as_object() {
-        let timeout = options.get(js_string!("timeout"), context)?;
-        if !timeout.is_undefined() {
-            timeout.to_u32(context)?;
+        let given = options.get(js_string!("timeout"), context)?;
+        if !given.is_undefined() {
+            timeout = given.to_u32(context)?;
         }
     } else if !options.is_null_or_undefined() {
         return Err(type_error(format!("{WHAT}: The provided value is not of type 'IdleRequestOptions'.")));
@@ -123,22 +178,33 @@ fn request_idle_callback(_: &JsValue, args: &[JsValue], context: &mut Context) -
         let mut state = shared.borrow_mut();
         state.next_idle += 1;
         let handle = state.next_idle;
-        state.idle.insert(handle, callback);
+        state.pending.push((handle, callback));
         handle
     };
-    let job = NativeJob::new(move |context| {
-        let callback = window_state(context)?.borrow_mut().idle.remove(&handle);
-        if let Some(callback) = callback {
-            let proto = prototype::<IdleDeadlineData>(context)?;
-            let deadline = JsObject::from_proto_and_data(proto, IdleDeadlineData { until: Instant::now() + IDLE_PERIOD });
-            if let Err(err) = callback.call(&JsValue::undefined(), &[deadline.into()], context) {
-                crate::errors::report_exception(&err, context);
+    if timeout > 0 {
+        // Still waiting when the timeout runs out: it runs then.
+        let job = NativeJob::new(move |context| {
+            if let Some(callback) = take_idle(handle, context)? {
+                invoke_idle(&callback, Instant::now(), true, context);
             }
-        }
-        Ok(JsValue::undefined())
-    });
-    context.enqueue_job(Job::TimeoutJob(TimeoutJob::new(job, 0)));
+            Ok(JsValue::undefined())
+        });
+        context.enqueue_job(Job::TimeoutJob(TimeoutJob::new(job, u64::from(timeout))));
+    }
     Ok(handle.into())
+}
+
+/// Take the request `handle` out of the lists, if it is still in one.
+fn take_idle(handle: u32, context: &mut Context) -> JsResult<Option<JsObject>> {
+    let shared = window_state(context)?;
+    let mut state = shared.borrow_mut();
+    if let Some(at) = state.pending.iter().position(|(h, _)| *h == handle) {
+        return Ok(Some(state.pending.remove(at).1));
+    }
+    if let Some(at) = state.runnable.iter().position(|(h, _)| *h == handle) {
+        return Ok(state.runnable.remove(at).map(|(_, callback)| callback));
+    }
+    Ok(None)
 }
 
 fn cancel_idle_callback(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -146,7 +212,7 @@ fn cancel_idle_callback(_: &JsValue, args: &[JsValue], context: &mut Context) ->
         return Err(type_error("Failed to execute 'cancelIdleCallback' on 'Window': 1 argument required, but only 0 present."));
     }
     let handle = args[0].to_u32(context)?;
-    window_state(context)?.borrow_mut().idle.remove(&handle);
+    take_idle(handle, context)?;
     Ok(JsValue::undefined())
 }
 
@@ -294,6 +360,21 @@ fn interface(name: &str, parent: Option<(JsObject, JsObject)>, context: &mut Con
         context,
     )?;
     Ok(proto)
+}
+
+/// A member of `navigator` or `screen` on its interface's prototype.
+#[derive(Clone, Trace, Finalize)]
+struct Hoisted {
+    public: JsObject,
+    backing: JsObject,
+    key: JsString,
+}
+
+fn hoisted_get(this: &JsValue, _: &[JsValue], member: &Hoisted, context: &mut Context) -> JsResult<JsValue> {
+    if !this.as_object().is_some_and(|o| JsObject::equals(&o, &member.public)) {
+        return Err(illegal_invocation());
+    }
+    member.backing.get(member.key.clone(), context)
 }
 
 fn class_pair(name: &str, context: &mut Context) -> JsResult<Option<(JsObject, JsObject)>> {
@@ -463,17 +544,269 @@ const SVG_SOURCE: &str = r#"(function (SVGElement, Element, Node) {
         }
         return s;
     }, enumerable: true, configurable: true });
-    define(SVGElement.prototype, 'ownerSVGElement', { get: function () {
-        svgElement(this);
-        for (let p = apply(parentOf, this, []); p !== null; p = apply(parentOf, p, [])) {
+    function nearestSvg(e) {
+        svgElement(e);
+        for (let p = apply(parentOf, e, []); p !== null; p = apply(parentOf, p, [])) {
             let ns;
             try { ns = apply(namespaceOf, p, []); } catch (x) { return null; }
             if (ns === SVG && apply(localNameOf, p, []) === 'svg') return p;
         }
         return null;
-    }, enumerable: true, configurable: true });
+    }
+    define(SVGElement.prototype, 'ownerSVGElement', { get: function () { return nearestSvg(this); }, enumerable: true, configurable: true });
+    define(SVGElement.prototype, 'viewportElement', { get: function () { return nearestSvg(this); }, enumerable: true, configurable: true });
     return SVGAnimatedString;
 })"#;
+
+/// `DataTransfer` with its item list, items and `FileList` (HTML §6.11.3),
+/// `ClipboardEvent` (Clipboard API), `DragEvent` and `BeforeUnloadEvent`,
+/// over the engine's `Event` and `MouseEvent`.
+const TRANSFER_SOURCE: &str = r#"(function (Event, MouseEvent, File, Element, setTimeout, DOMException) {
+    const TE = TypeError, define = Object.defineProperty, apply = Reflect.apply, create = Object.create, freeze = Object.freeze;
+    const WM = WeakMap, wmGet = WM.prototype.get, wmSet = WM.prototype.set;
+    const state = new WM();
+    const hasInstance = Function.prototype[Symbol.hasInstance], values = Array.prototype.values, splice = Array.prototype.splice;
+    const lower = String.prototype.toLowerCase, split = String.prototype.split, charAt = String.prototype.charAt;
+    function isObject(v) { return v !== null && (typeof v === 'object' || typeof v === 'function'); }
+    function st(o, kind) {
+        const s = isObject(o) ? apply(wmGet, state, [o]) : undefined;
+        if (s === undefined || s.kind !== kind) throw new TE('Illegal invocation');
+        return s;
+    }
+    function make(C, s) { const o = create(C.prototype); apply(wmSet, state, [o, s]); return o; }
+    function tag(C, name) { define(C.prototype, Symbol.toStringTag, { value: name, configurable: true }); }
+    function accessor(C, name, get, set) { define(C.prototype, name, { get: get, set: set, enumerable: true, configurable: true }); }
+    function method(C, name, f) { define(C.prototype, name, { value: f, writable: true, enumerable: typeof name === 'string', configurable: true }); }
+    function need(n, given, what) {
+        if (given < n) throw new TE("Failed to execute " + what + ": " + n + " argument" + (n > 1 ? 's' : '') + " required, but only " + given + " present.");
+    }
+    function shown(o, i, v) { define(o, i, { value: v, writable: false, enumerable: true, configurable: true }); }
+
+    function FileList() { throw new TE('Illegal constructor'); }
+    accessor(FileList, 'length', function () { return st(this, 'FileList').list.length; });
+    method(FileList, 'item', function item(index) {
+        const s = st(this, 'FileList');
+        need(1, arguments.length, "'item' on 'FileList'");
+        const f = s.list[index >>> 0];
+        return f === undefined ? null : f;
+    });
+    method(FileList, Symbol.iterator, values);
+    tag(FileList, 'FileList');
+
+    function DataTransferItem() { throw new TE('Illegal constructor'); }
+    accessor(DataTransferItem, 'kind', function () { const i = st(this, 'DataTransferItem').item; return i.removed ? '' : i.kind; });
+    accessor(DataTransferItem, 'type', function () { const i = st(this, 'DataTransferItem').item; return i.removed ? '' : i.type; });
+    method(DataTransferItem, 'getAsString', function getAsString(callback) {
+        const i = st(this, 'DataTransferItem').item;
+        need(1, arguments.length, "'getAsString' on 'DataTransferItem'");
+        if (callback === null || callback === undefined) return;
+        if (typeof callback !== 'function') throw new TE("Failed to execute 'getAsString' on 'DataTransferItem': parameter 1 is not of type 'Function'.");
+        if (i.removed || i.kind !== 'string') return;
+        const data = i.data;
+        apply(setTimeout, undefined, [function () { callback(data); }, 0]);
+    });
+    method(DataTransferItem, 'getAsFile', function getAsFile() {
+        const i = st(this, 'DataTransferItem').item;
+        return !i.removed && i.kind === 'file' ? i.data : null;
+    });
+    tag(DataTransferItem, 'DataTransferItem');
+
+    function wrapper(item) {
+        if (item.wrapper === null) item.wrapper = make(DataTransferItem, { kind: 'DataTransferItem', item: item });
+        return item.wrapper;
+    }
+    // The indexed properties of the item list and the file list follow
+    // the items.
+    function sync(s) {
+        const ls = apply(wmGet, state, [s.list]), fs = apply(wmGet, state, [s.files]);
+        const files = [];
+        let i;
+        for (i = 0; i < s.items.length; i++) {
+            shown(s.list, i, wrapper(s.items[i]));
+            if (s.items[i].kind === 'file') files[files.length] = s.items[i].data;
+        }
+        for (; i < ls.count; i++) delete s.list[i];
+        ls.count = s.items.length;
+        for (i = 0; i < files.length; i++) shown(s.files, i, files[i]);
+        for (; i < fs.list.length; i++) delete s.files[i];
+        fs.list = files;
+        s.types = null;
+    }
+    function dropString(s, type) {
+        for (let i = 0; i < s.items.length; i++) {
+            if (s.items[i].kind === 'string' && s.items[i].type === type) {
+                s.items[i].removed = true;
+                apply(splice, s.items, [i, 1]);
+                return true;
+            }
+        }
+        return false;
+    }
+    function format(f) {
+        f = apply(lower, '' + f, []);
+        return f === 'text' ? 'text/plain' : f === 'url' ? 'text/uri-list' : f;
+    }
+
+    function DataTransferItemList() { throw new TE('Illegal constructor'); }
+    accessor(DataTransferItemList, 'length', function () { return st(this, 'DataTransferItemList').owner.items.length; });
+    method(DataTransferItemList, 'add', function add(data, type) {
+        const s = st(this, 'DataTransferItemList').owner;
+        need(1, arguments.length, "'add' on 'DataTransferItemList'");
+        let item;
+        if (arguments.length > 1) {
+            data = '' + data;
+            type = apply(lower, '' + type, []);
+            for (let i = 0; i < s.items.length; i++) {
+                if (s.items[i].kind === 'string' && s.items[i].type === type) {
+                    throw new DOMException("Failed to execute 'add' on 'DataTransferItemList': An item already exists for type '" + type + "'.", 'NotSupportedError');
+                }
+            }
+            item = { kind: 'string', type: type, data: data, wrapper: null, removed: false };
+        } else {
+            if (!isObject(data) || !apply(hasInstance, File, [data])) throw new TE("Failed to execute 'add' on 'DataTransferItemList': parameter 1 is not of type 'File'.");
+            item = { kind: 'file', type: apply(lower, '' + data.type, []), data: data, wrapper: null, removed: false };
+        }
+        s.items[s.items.length] = item;
+        sync(s);
+        return wrapper(item);
+    });
+    method(DataTransferItemList, 'remove', function remove(index) {
+        const s = st(this, 'DataTransferItemList').owner;
+        need(1, arguments.length, "'remove' on 'DataTransferItemList'");
+        index = index >>> 0;
+        if (index < s.items.length) {
+            s.items[index].removed = true;
+            apply(splice, s.items, [index, 1]);
+            sync(s);
+        }
+    });
+    method(DataTransferItemList, 'clear', function clear() {
+        const s = st(this, 'DataTransferItemList').owner;
+        for (let i = 0; i < s.items.length; i++) s.items[i].removed = true;
+        s.items.length = 0;
+        sync(s);
+    });
+    method(DataTransferItemList, Symbol.iterator, values);
+    tag(DataTransferItemList, 'DataTransferItemList');
+
+    const EFFECTS = { none: 1, copy: 1, link: 1, move: 1 };
+    const ALLOWED = { none: 1, copy: 1, copyLink: 1, copyMove: 1, link: 1, linkMove: 1, move: 1, all: 1, uninitialized: 1 };
+    class DataTransfer {
+        constructor() {
+            const s = { kind: 'DataTransfer', items: [], list: null, files: null, types: null, dropEffect: 'none', effectAllowed: 'none' };
+            s.list = make(DataTransferItemList, { kind: 'DataTransferItemList', owner: s, count: 0 });
+            s.files = make(FileList, { kind: 'FileList', list: [] });
+            apply(wmSet, state, [this, s]);
+        }
+    }
+    accessor(DataTransfer, 'dropEffect', function () { return st(this, 'DataTransfer').dropEffect; }, function (v) {
+        const s = st(this, 'DataTransfer');
+        v = '' + v;
+        if (EFFECTS[v] === 1) s.dropEffect = v;
+    });
+    accessor(DataTransfer, 'effectAllowed', function () { return st(this, 'DataTransfer').effectAllowed; }, function (v) {
+        const s = st(this, 'DataTransfer');
+        v = '' + v;
+        if (ALLOWED[v] === 1) s.effectAllowed = v;
+    });
+    accessor(DataTransfer, 'items', function () { return st(this, 'DataTransfer').list; });
+    accessor(DataTransfer, 'types', function () {
+        const s = st(this, 'DataTransfer');
+        if (s.types === null) {
+            const types = [];
+            let files = false;
+            for (let i = 0; i < s.items.length; i++) {
+                if (s.items[i].kind === 'string') types[types.length] = s.items[i].type; else files = true;
+            }
+            if (files) types[types.length] = 'Files';
+            s.types = freeze(types);
+        }
+        return s.types;
+    });
+    accessor(DataTransfer, 'files', function () { return st(this, 'DataTransfer').files; });
+    method(DataTransfer, 'setDragImage', function setDragImage(image, x, y) {
+        st(this, 'DataTransfer');
+        need(3, arguments.length, "'setDragImage' on 'DataTransfer'");
+        if (!isObject(image) || !apply(hasInstance, Element, [image])) throw new TE("Failed to execute 'setDragImage' on 'DataTransfer': parameter 1 is not of type 'Element'.");
+        x | 0; y | 0;
+    });
+    method(DataTransfer, 'getData', function getData(f) {
+        const s = st(this, 'DataTransfer');
+        need(1, arguments.length, "'getData' on 'DataTransfer'");
+        const url = apply(lower, '' + f, []) === 'url';
+        f = format(f);
+        for (let i = 0; i < s.items.length; i++) {
+            const item = s.items[i];
+            if (item.kind !== 'string' || item.type !== f) continue;
+            if (!url) return item.data;
+            // The first URL of a `text/uri-list`.
+            const lines = apply(split, item.data, [/\r\n|\r|\n/]);
+            for (let j = 0; j < lines.length; j++) {
+                if (lines[j] !== '' && apply(charAt, lines[j], [0]) !== '#') return lines[j];
+            }
+            return '';
+        }
+        return '';
+    });
+    method(DataTransfer, 'setData', function setData(f, data) {
+        const s = st(this, 'DataTransfer');
+        need(2, arguments.length, "'setData' on 'DataTransfer'");
+        f = format(f);
+        data = '' + data;
+        dropString(s, f);
+        s.items[s.items.length] = { kind: 'string', type: f, data: data, wrapper: null, removed: false };
+        sync(s);
+    });
+    method(DataTransfer, 'clearData', function clearData(f) {
+        const s = st(this, 'DataTransfer');
+        if (f === undefined) {
+            for (let i = s.items.length - 1; i >= 0; i--) {
+                if (s.items[i].kind === 'string') { s.items[i].removed = true; apply(splice, s.items, [i, 1]); }
+            }
+        } else {
+            dropString(s, format(f));
+        }
+        sync(s);
+    });
+    tag(DataTransfer, 'DataTransfer');
+
+    function transferOf(init, member, what) {
+        if (init === undefined || init === null) return null;
+        const v = init[member];
+        if (v === undefined || v === null) return null;
+        const s = isObject(v) ? apply(wmGet, state, [v]) : undefined;
+        if (s === undefined || s.kind !== 'DataTransfer') {
+            throw new TE("Failed to construct '" + what + "': Failed to read the '" + member + "' property from '" + what + "Init': Failed to convert value to 'DataTransfer'.");
+        }
+        return v;
+    }
+    class ClipboardEvent extends Event {
+        constructor(type, init) {
+            super(type, init);
+            apply(wmSet, state, [this, { kind: 'ClipboardEvent', transfer: transferOf(init, 'clipboardData', 'ClipboardEvent') }]);
+        }
+    }
+    accessor(ClipboardEvent, 'clipboardData', function () { return st(this, 'ClipboardEvent').transfer; });
+    tag(ClipboardEvent, 'ClipboardEvent');
+    class DragEvent extends MouseEvent {
+        constructor(type, init) {
+            super(type, init);
+            apply(wmSet, state, [this, { kind: 'DragEvent', transfer: transferOf(init, 'dataTransfer', 'DragEvent') }]);
+        }
+    }
+    accessor(DragEvent, 'dataTransfer', function () { return st(this, 'DragEvent').transfer; });
+    tag(DragEvent, 'DragEvent');
+
+    function BeforeUnloadEvent() { throw new TE('Illegal constructor'); }
+    BeforeUnloadEvent.prototype = create(Event.prototype, { constructor: { value: BeforeUnloadEvent, writable: true, configurable: true } });
+    Object.setPrototypeOf(BeforeUnloadEvent, Event);
+    accessor(BeforeUnloadEvent, 'returnValue', function () { return st(this, 'BeforeUnloadEvent').returnValue; }, function (v) { st(this, 'BeforeUnloadEvent').returnValue = '' + v; });
+    tag(BeforeUnloadEvent, 'BeforeUnloadEvent');
+
+    return [DataTransfer, DataTransferItem, DataTransferItemList, FileList, ClipboardEvent, DragEvent, BeforeUnloadEvent];
+})"#;
+
+const TRANSFER_NAMES: [&str; 7] = ["DataTransfer", "DataTransferItem", "DataTransferItemList", "FileList", "ClipboardEvent", "DragEvent", "BeforeUnloadEvent"];
 
 fn define_function(name: &str, length: usize, function: NativeFunction, context: &mut Context) -> JsResult<()> {
     let function = FunctionObjectBuilder::new(context.realm(), function).name(JsString::from(name)).length(length).build();
@@ -573,9 +906,33 @@ pub(crate) fn register(context: &mut Context) -> JsResult<()> {
             continue;
         }
         let proto = interface(name, parent, context)?;
-        if let Some(existing) = existing {
+        let Some(existing) = existing else { continue };
+        if !matches!(name, "Navigator" | "Screen") {
             existing.set_prototype(Some(proto));
+            continue;
         }
+        // The members are accessors on the interface's prototype, reading
+        // what was built; the object itself has none of its own.
+        let public = JsObject::with_null_proto();
+        public.set_prototype(Some(proto.clone()));
+        for key in existing.own_property_keys(context)? {
+            let boa_engine::property::PropertyKey::String(key) = key else { continue };
+            let member = key.to_std_string_escaped();
+            let get = getter(
+                context,
+                &member,
+                NativeFunction::from_copy_closure_with_captures(hoisted_get, Hoisted { public: public.clone(), backing: existing.clone(), key: key.clone() }),
+            );
+            proto.define_property_or_throw(key, PropertyDescriptor::builder().get(get).enumerable(true).configurable(true), context)?;
+        }
+        global.define_property_or_throw(
+            JsString::from(object),
+            PropertyDescriptor::builder().value(public).writable(false).enumerable(true).configurable(true),
+            context,
+        )?;
+    }
+    if let Some(doctype) = crate::elements::prototype("DocumentType", context) {
+        crate::dom::define_doctype(&doctype, context)?;
     }
     let document = class_pair("Document", context)?;
     let html_document = interface("HTMLDocument", document, context)?;
@@ -588,6 +945,29 @@ pub(crate) fn register(context: &mut Context) -> JsResult<()> {
     register_event::<2>(context)?;
     register_event::<3>(context)?;
     register_event::<4>(context)?;
+
+    // The data transfer classes and the events that carry one.
+    let mut given = Vec::new();
+    for name in ["Event", "MouseEvent", "File", "Element", "setTimeout", "DOMException"] {
+        given.push(global.get(JsString::from(name), context)?);
+    }
+    let factory = context.eval(Source::from_bytes(TRANSFER_SOURCE.as_bytes()))?;
+    if let Some(factory) = factory.as_object()
+        && let Some(made) = factory.call(&JsValue::undefined(), &given, context)?.as_object()
+    {
+        for (index, name) in TRANSFER_NAMES.into_iter().enumerate() {
+            // A class the engine has already keeps its place.
+            if global.has_own_property(JsString::from(name), context)? {
+                continue;
+            }
+            let class = made.get(index as u32, context)?;
+            global.define_property_or_throw(
+                JsString::from(name),
+                PropertyDescriptor::builder().value(class).writable(true).enumerable(false).configurable(true),
+                context,
+            )?;
+        }
+    }
 
     // SVG.
     let (Some((svg, _)), Some((element, _)), Some((node, _))) = (class_pair("SVGElement", context)?, class_pair("Element", context)?, class_pair("Node", context)?) else {

@@ -3075,7 +3075,15 @@ impl TabState {
             self.control_drag = false;
             if let Some(o) = old {
                 self.end_composition(o);
+                // Nothing is focused while `blur` and `focusout` run
+                // (`document.activeElement` is `body`).
+                self.focus = None;
                 self.fire_blur(o, target);
+                // A listener that focused something itself has the last
+                // word (`adopt_script_focus` took it).
+                if self.focus.is_some() {
+                    return;
+                }
             }
             self.sel_anchor = None;
             self.last_select = None;
@@ -3085,7 +3093,7 @@ impl TabState {
             }
         }
         let visible = if keyboard { target } else { None };
-        let same = target == self.focus && visible.is_some() == self.states.has_any(ElementStates::FOCUS_VISIBLE);
+        let same = target == old && visible.is_some() == self.states.has_any(ElementStates::FOCUS_VISIBLE);
         self.focus = target;
         let Some(doc) = &self.doc else { return };
         let mut changed = self.states.set_single(target, ElementStates::FOCUS);
@@ -3103,6 +3111,44 @@ impl TabState {
             && let Some(t) = target
         {
             self.fire_focus(t, old);
+        }
+    }
+
+    /// A script moved focus (`focus()`, `blur()`): its events were fired
+    /// inside the call; the tab takes the state. The ring stays shown if
+    /// it was (focus came by keyboard), and `scroll` brings the element
+    /// into view.
+    fn adopt_script_focus(&mut self, target: Option<NodeId>, scroll: bool) {
+        let target = target.filter(|&t| self.live(t));
+        let old = self.focus;
+        if target != old {
+            self.space_armed = None;
+            self.control_drag = false;
+            if let Some(o) = old {
+                self.end_composition(o);
+            }
+            self.sel_anchor = None;
+            self.last_select = None;
+        }
+        let visible = if self.states.has_any(ElementStates::FOCUS_VISIBLE) { target } else { None };
+        self.focus = target;
+        self.focus_value = target
+            .filter(|&t| self.doc.as_ref().and_then(|d| d.element(t)).is_some_and(is_text_control))
+            .map(|t| self.control_value(t));
+        let Some(doc) = &self.doc else { return };
+        let mut changed = self.states.set_single(target, ElementStates::FOCUS);
+        changed.extend(self.states.set_chain(doc, target, ElementStates::FOCUS_WITHIN));
+        changed.extend(self.states.set_single(visible, ElementStates::FOCUS_VISIBLE));
+        changed.sort();
+        changed.dedup();
+        self.restyle_for(changed, StateKind::Focus);
+        if target != old {
+            // A text control starts with the caret at its end.
+            self.caret = target.map(|t| self.control_value(t).len()).unwrap_or(0);
+        }
+        self.update_caret();
+        if scroll && target.is_some() {
+            self.scroll_focus_into_view();
         }
     }
 
@@ -4102,8 +4148,17 @@ impl TabState {
             )),
             _ => None,
         };
+        // `window.name` stays with the tab across documents of one origin
+        // and is cleared when the origin changes.
+        let carried_name = self.script.as_ref().map(|old| (old.window_name(), old.origin()));
         self.script = match ScriptHost::new(self.url.clone(), browser_net::USER_AGENT) {
             Ok(mut host) => {
+                if let Some((name, origin)) = carried_name
+                    && !name.is_empty()
+                    && origin == host.origin()
+                {
+                    host.set_window_name(name);
+                }
                 host.set_cookie_access(std::rc::Rc::new(TabCookies(self.net.clone())));
                 host.set_navigation_rate_limit(self.navigation_rate.clone());
                 host.set_time_origin(self.doc_started);
@@ -4137,7 +4192,12 @@ impl TabState {
     /// goes back to the same place. Nothing else touches it meanwhile,
     /// since `f` only sees the host.
     fn with_script(&mut self, f: impl FnOnce(&mut ScriptHost)) {
+        // Where focus is, and whether the user edited the focused text
+        // control since it got focus (`change` is due when it loses it).
+        let focus = self.focus;
+        let edited = focus.is_some_and(|f| self.focus_value.as_ref().is_some_and(|v| *v != self.control_value(f)));
         let Some(host) = &mut self.script else { return };
+        host.set_focus_state(focus, edited, true);
         let parsing = self.parser.is_some();
         let states = self.states.clone();
         let doc = match (&mut self.parser, &mut self.doc) {
@@ -4795,6 +4855,7 @@ impl TabState {
         let changes = host.take_dom_changes();
         let net_ops = host.take_net_ops();
         let lines = host.take_console();
+        let focus_change = host.take_focus_change();
         if host.has_frame_callbacks() && self.frame_due.is_none() {
             self.frame_due = Some(std::time::Instant::now() + Self::FRAME);
         }
@@ -4810,6 +4871,9 @@ impl TabState {
         }
         if mutated {
             self.dom_changed(&changes);
+        }
+        if let Some(change) = focus_change {
+            self.adopt_script_focus(change.target, change.scroll);
         }
         self.apply_host_requests(host_requests);
         // An inline module a script inserted starts loading its graph.
