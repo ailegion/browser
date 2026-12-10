@@ -2459,6 +2459,29 @@ remaining lists as they stand.
         block already has updates it where it stands (CSSOM "set a
         CSS declaration") where it moved to the end before, for
         `element.style` too.
+        REGRESSION: `<style>` printed as text (VERY IMPORTANT, open,
+        caused by the 19b work, reported by the owner on 2026-12-10).
+        Pages print `<style>...` as text instead of working, and after a
+        few seconds the browser crashes. It worked on every page before
+        19b. The AI broke it, did not test real pages by using them
+        before reporting block 3, and at first did not accept that its
+        work was the cause. What was seen so far, on one page where it
+        shows:
+        - the page starts with
+          `<noscript><style>...</style>...</noscript>` and a script that
+          must run for the page to go on; that script ends in our
+          engine with "RuntimeLimitError: reached the maximum stack
+          size" (18 calls deep), so the page stays and the `noscript`
+          text is drawn (`noscript` is `display: block` in `ua.css`)
+        - in the one run that got past it, the next page made the
+          process overflow its native stack: the crash
+        - switching off only the registration of the block 3 objects
+          did not make the script pass; the rest of block 3 (flush on
+          layout reads, sheet sync, in-place declaration set) and all
+          of block 2 (collection proxies) were not ruled out
+        - not found yet: which 19b change makes the script fail
+        The fix is the script working again, not hiding the text.
+
         SKIPPED after block 3:
         - CSS nesting: the engine has none, so a nested rule is not
           kept and `CSSStyleRule.cssRules` is always empty

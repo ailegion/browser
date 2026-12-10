@@ -33,7 +33,7 @@ use crate::formatting::{ImageLeaf, LeafRef, LineWidth, SelfLayout, Sizing};
 use crate::lines::{LinePlacement, node_of_atomic, node_of_box, place_lines};
 use crate::{
     Affine2, BoxTransform, Brush, Cluster, Fragment, FragmentContent, IDENTITY, ImageSizes, LayoutTree,
-    OVERFLOW_EPSILON, PositionedGlyph, Rect, ScrollInfo, TextFragment, affine_bounds, affine_mul,
+    PositionedGlyph, Rect, ScrollInfo, TextFragment, affine_bounds, affine_mul,
 };
 
 /// Owns the font system and parley's scratch state. One per tab thread.
@@ -1456,7 +1456,11 @@ impl LayoutEngine {
                 self.place_out_of_flow(&mut fragment, None, not_final);
             }
             pass += 1;
-            if pass >= MAX_SCROLLBAR_PASSES {
+            // An intrinsic size is measured without `auto` scrollbars: what
+            // overflows at the min-content or max-content width says
+            // nothing about the width the box is then laid out at, and a
+            // gutter added here would stay on the box for that layout.
+            if pass >= MAX_SCROLLBAR_PASSES || !matches!(run, Run::Width { .. }) {
                 break;
             }
             let infos = self.scroll_infos(&fragment);
@@ -1483,8 +1487,19 @@ impl LayoutEngine {
         let first_baseline = first_baseline_of(std::slice::from_ref(&fragment));
         let last_baseline = last_baseline_of(std::slice::from_ref(&fragment));
         let plans = std::mem::replace(&mut self.plans, outer_plans).into_iter().collect();
+        // An intrinsic width is rounded up to whole pixels, never down: a
+        // box then laid out at it rounded down (101.3px of button to
+        // 101px) would be narrower than its text, which wraps.
+        // (A cell's widths go into its table's column widths as they are;
+        // `CellBox::intrinsic_from_text` answers the same.)
+        let width = match run {
+            Run::MinContent | Run::MaxContent if role != Role::Cell => {
+                (tree.unrounded_layout(root).size.width - crate::OVERFLOW_EPSILON).ceil().max(layout.size.width)
+            }
+            _ => layout.size.width,
+        };
         let result = SubtreeResult {
-            width: layout.size.width,
+            width,
             height: layout.size.height,
             margin,
             fragment,
@@ -1782,7 +1797,11 @@ impl LayoutEngine {
         for (leaf, id) in leaves.iter_mut().zip(leaf_ids) {
             let size = tree.layout(*id).map(|l| l.size).unwrap_or(Size::ZERO);
             match leaf {
-                LeafRef::Inline(content) => self.finalize_inline(content, size.width),
+                // The lines are broken at the width the leaf was sized
+                // with, not that width rounded to whole pixels: a box as
+                // wide as its text (98.4px) rounds down (98px), and the
+                // text would wrap in a box one line high.
+                LeafRef::Inline(content) => self.finalize_inline(content, tree.unrounded_layout(*id).size.width),
                 LeafRef::Table(table) => crate::table::finish(self, table, size.width, size.height),
             }
         }
@@ -2905,8 +2924,8 @@ fn finish_scroll_info(
     plan: &ScrollPlan,
     (gl, gr, gb): (f32, f32, f32),
 ) -> ScrollInfo {
-    let overflows_x = scroll_width > scrollport.width + OVERFLOW_EPSILON;
-    let overflows_y = scroll_height > scrollport.height + OVERFLOW_EPSILON;
+    let overflows_x = crate::overflow_past(scroll_width, scrollport.width) > 0.0;
+    let overflows_y = crate::overflow_past(scroll_height, scrollport.height) > 0.0;
     let bar = |o: Overflow, overflows: bool| plan.thickness > 0.0 && (o == Overflow::Scroll || (o == Overflow::Auto && overflows));
     ScrollInfo {
         padding_box,
@@ -4685,6 +4704,63 @@ mod tests {
         let mut engine = LayoutEngine::new();
         let tree = engine.layout_with_scrolls(&doc, &styles, 800.0, 600.0, &(), &map, page);
         (doc, tree)
+    }
+
+    /// A positioned `max-content` wide scroller whose content fits has no
+    /// gutter (one would wrap its rows and make them overflow).
+    #[test]
+    fn a_max_content_scroller_that_fits_has_no_gutter() {
+        let row = "<div class=row><i></i><i></i></div>";
+        let (doc, tree) = layout(
+            &format!(
+                "<body><div style='position:relative'><div id=m style='position:absolute;overflow:hidden auto;width:max-content;max-width:200px;max-height:100px;padding:16px'>{row}{row}{row}{row}</div></div></body>"
+            ),
+            ".row { display: flex; flex-wrap: wrap } i { width: 95px; height: 20px }",
+        );
+        let info = tree.scroller(by_id(&doc, "m")).expect("a scroll container").clone();
+        assert_eq!((info.gutter_right, info.scroll_height, info.padding_box.width), (0.0, 112.0, 222.0));
+    }
+
+    /// A menu as wide as its widest row: every row's text is one line and
+    /// every row is one line high.
+    #[test]
+    fn rows_of_a_max_content_menu_are_one_line_each() {
+        let texts = ["Main page", "Contents", "Current events", "Random article", "About Wikipedia", "Contact us", "Help", "Learn to edit", "Community portal", "Recent changes", "Upload file", "Special pages"];
+        let rows: String = texts.iter().enumerate().map(|(i, t)| format!("<li id=l{i}><a href=#><span>{t}</span></a></li>")).collect();
+        let (doc, tree) = layout(
+            &format!(
+                "<body><div style='position:relative'><div id=m style='position:absolute;overflow:hidden auto;width:max-content;max-width:200px;max-height:900px;padding:16px'>\
+                 <div id=h><div id=label>Main menu</div><button id=b>move to sidebar</button></div><ul>{rows}</ul></div></div></body>"
+            ),
+            "ul { margin: 0; padding: 0; list-style: none } li { margin: 0 } a { display: flex; align-items: center; padding: 6px 0 } \
+             #m { font-size: 14px; line-height: 22.4px } \
+             #label { display: inline-block; vertical-align: middle; margin: 0 8px 0 0; font-weight: bold } \
+             #b { font-size: 12px; padding: 4px 8px; border: 0; line-height: 19.2px }",
+        );
+        let heights: Vec<f32> = (0..texts.len()).map(|i| box_of(&tree, by_id(&doc, &format!("l{i}"))).height).collect();
+        let lines = line_tops(&tree);
+        assert!(heights.iter().all(|h| *h == heights[0]), "row heights {heights:?}");
+        let info = tree.scroller(by_id(&doc, "m")).expect("a scroll container").clone();
+        assert_eq!((info.gutter_right, info.overflows()), (0.0, (false, false)), "no scrollbar: content {} in {}", info.scroll_height, info.scrollport.height);
+        let (label, button) = (box_of(&tree, by_id(&doc, "label")), box_of(&tree, by_id(&doc, "b")));
+        assert!(label.y < button.y + button.height && button.y < label.y + label.height && label.height < 30.0 && button.height < 30.0, "the heading row: label {label:?} button {button:?} menu {:?}", box_of(&tree, by_id(&doc, "m")));
+        assert_eq!(lines.len(), texts.len() + 2, "one line per text: {lines:?}");
+    }
+
+    /// The top of every line of text in the tree, in tree order.
+    fn line_tops(tree: &crate::LayoutTree) -> Vec<f32> {
+        fn walk(f: &Fragment, out: &mut Vec<f32>) {
+            if matches!(f.content, FragmentContent::Text(_)) {
+                out.push(f.rect.y);
+            }
+            for c in &f.children {
+                walk(c, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&tree.root, &mut out);
+        out.dedup();
+        out
     }
 
     #[test]
@@ -8150,6 +8226,23 @@ mod incremental_layout {
             let p = by_id(doc, "page");
             set_attr(doc, p, "class", "tall");
             (vec![p], vec![])
+        });
+    }
+
+    /// A menu closed with `height: 0` overflows and has a scrollbar gutter;
+    /// opened, its content fits without the gutter and would not with it
+    /// (the rows wrap): the gutter goes, as in a layout from nothing.
+    #[test]
+    fn a_gutter_from_a_closed_box_goes_when_it_opens() {
+        let row = "<div class=row><i></i><i></i></div>";
+        let page = format!(
+            "<body><div style='position:relative'><div id=m class=closed style='position:absolute;overflow:hidden auto;width:max-content;max-width:200px;max-height:100px;padding:16px'>{row}{row}{row}{row}</div></div></body>"
+        );
+        let css = ".closed { height: 0 } .row { display: flex; flex-wrap: wrap } i { width: 95px; height: 20px }";
+        check_at(&page, css, 800.0, 600.0, |doc| {
+            let m = by_id(doc, "m");
+            set_attr(doc, m, "class", "");
+            (vec![m], vec![])
         });
     }
 

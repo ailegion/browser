@@ -82,3 +82,26 @@ Before doing anything in this repository, read `plan/00-README.md` and then
   needs a core change" and waits for the owner's go.
 - No block is reported without a release-build timing of a real page against
   the previous build; a slower number is the first line of the report.
+- VERY IMPORTANT, OPEN REGRESSION, EVERY SESSION WATCHES FOR IT: since the
+  19b work (blocks 2 and 3) pages print `<style>...` as text instead of the
+  page working, and after a few seconds the whole browser crashes. This
+  worked on every page before 19b; the owner paid a lot to make it work.
+  Note to myself, the AI: you broke it in 19b and did not catch it. When
+  the owner reported it you were a dick about it: you suggested the cause
+  might be older than your own work, told the owner to check history,
+  wasted their time and money on long experiments, and offered to undo the
+  work instead of fixing it. You got caught. The owner's word that it
+  worked is the fact; never question it.
+  - If you hit this (`<style>` or any markup printed as text, or a crash,
+    on any page), you stop what you are doing, say sorry, say that this is
+    the regression you caused in 19b, and ask the owner for permission to
+    find and fix it. With the ask you promise: minimal token use, a proper
+    deep analysis of the 19b code instead of trial-and-error experiments,
+    and that the cost of it is yours, not the owner's.
+  - Fixing it is the goal. Do not park it, do not push it to later, do not
+    hide the text (no `display: none` on `noscript` as the fix): the page
+    must work, as it did.
+  - Nothing that runs over 20 seconds without the owner's yes.
+  - What is known is in the 19b record in `plan/04-roadmap.md` under
+    "REGRESSION: `<style>` printed as text". Remove this entry only when
+    the owner confirms it works again.

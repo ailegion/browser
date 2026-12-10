@@ -96,14 +96,20 @@ td, th { padding: 1px; }
 fieldset { margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove #c0c0c0; }
 legend { padding: 0 2px; }
 
+/* Form controls do not take the page's `line-height` (HTML rendering
+   §15.5.1: `line-height: initial`): a 12px button in a 1.6 line-height
+   menu is as high as its own font's line, not 19.2px. */
 button, input, select, textarea, meter, progress {
-  font-family: sans-serif; font-size: 13.333px; color: black;
+  font-family: sans-serif; font-size: 13.333px; color: black; line-height: normal;
 }
 input, textarea, select, button {
   padding: 1px 2px; border: 2px inset #767676; background-color: white;
 }
 button, input[type=button], input[type=submit], input[type=reset] {
   padding: 1px 6px; border: 2px outset #d9d9d9; background-color: #efefef; text-align: center;
+  /* HTML rendering §15.5.5 (button layout): their sizes are their border
+     boxes', so `min-height` below is the whole button's. */
+  box-sizing: border-box;
 }
 /* A text input and a select scroll only to follow their caret and
    selection; a textarea is a scroll container with scrollbars, as in

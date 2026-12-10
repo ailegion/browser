@@ -47,7 +47,9 @@ pub(crate) enum LineWidth {
 
 impl LineWidth {
     pub fn definite(width: f32) -> Self {
-        Self::Definite((width * 4.0).round() / 4.0)
+        // Up, never down: text asked for its own width (a max-content
+        // sized box) must still fit on its lines.
+        Self::Definite((width * 4.0).ceil() / 4.0)
     }
 
     /// The width parley breaks the lines at: every opportunity taken for

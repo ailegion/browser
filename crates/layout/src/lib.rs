@@ -125,6 +125,18 @@ pub const THIN_SCROLLBAR_THICKNESS: f32 = 11.0;
 /// are rounding).
 pub const OVERFLOW_EPSILON: f32 = 1.0 / 64.0;
 
+/// How far content of extent `content` reaches past a scrollport of
+/// extent `port`: what can be scrolled, and what brings an `auto`
+/// scrollbar. Boxes are placed and sized in whole pixels while the text in
+/// them keeps its fractional size (a 22.4px line in a row rounded to
+/// 22px), so less than a pixel is that rounding and not overflow: a box as
+/// high as its own content (465.4px of rows in a 465px box) has no
+/// scrollbar and nothing to scroll.
+pub fn overflow_past(content: f32, port: f32) -> f32 {
+    let past = content - port;
+    if past >= 1.0 - OVERFLOW_EPSILON { past } else { 0.0 }
+}
+
 /// A scroll container (CSS Overflow 3 §2): an element with `overflow`
 /// `auto`, `scroll` or `hidden` in either axis, or the viewport. Every
 /// rectangle is in page coordinates and already includes the scroll
@@ -174,8 +186,8 @@ impl ScrollInfo {
     /// scroller; for a right-to-left one the x range is `-max_x..=0`.
     pub fn max_offset(&self) -> (f32, f32) {
         (
-            (self.scroll_width - self.scrollport.width).max(0.0),
-            (self.scroll_height - self.scrollport.height).max(0.0),
+            overflow_past(self.scroll_width, self.scrollport.width),
+            overflow_past(self.scroll_height, self.scrollport.height),
         )
     }
 
@@ -190,10 +202,8 @@ impl ScrollInfo {
 
     /// Whether the content overflows the scrollport in each axis.
     pub fn overflows(&self) -> (bool, bool) {
-        (
-            self.scroll_width > self.scrollport.width + OVERFLOW_EPSILON,
-            self.scroll_height > self.scrollport.height + OVERFLOW_EPSILON,
-        )
+        let (x, y) = self.max_offset();
+        (x > 0.0, y > 0.0)
     }
 
     /// Whether the user may scroll each axis (`auto` or `scroll`; a
