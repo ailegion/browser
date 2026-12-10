@@ -95,6 +95,7 @@ impl TreeSink for Sink {
         }
         if flags.template {
             let contents = doc.create_node(NodeKind::DocumentFragment);
+            doc.note_template_contents(contents);
             if let Some(e) = doc.get_mut(id).as_element_mut() {
                 e.template_contents = Some(contents);
             }
@@ -417,6 +418,29 @@ impl HtmlParser {
         doc.encoding = encoding;
         doc
     }
+}
+
+/// Parse a whole document from a string (`DOMParser`): no encoding is
+/// sniffed, and scripting is disabled (HTML §8.5: `<noscript>` holds
+/// elements, no script runs).
+pub fn parse_html_str(text: &str) -> Document {
+    let opts = ParseOpts {
+        tree_builder: html5ever::tree_builder::TreeBuilderOpts {
+            scripting_enabled: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut p = HtmlParser {
+        inner: html5ever::parse_document(Sink::new(None), opts),
+        transport: Some("utf-8".to_owned()),
+        buffer: Vec::new(),
+        decoder: Some(encoding_rs::UTF_8.new_decoder_without_bom_handling()),
+        blocked: None,
+        eof: false,
+    };
+    p.feed(text.as_bytes());
+    p.finish()
 }
 
 /// Parse a whole document from bytes.

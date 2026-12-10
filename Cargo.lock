@@ -686,6 +686,7 @@ dependencies = [
  "encoding_rs",
  "html5ever",
  "icu_properties",
+ "roxmltree 0.21.1",
  "slotmap",
  "url",
 ]
@@ -845,6 +846,7 @@ dependencies = [
  "browser-style",
  "fontique",
  "html5ever",
+ "image",
  "read-fonts",
  "sha2",
  "tracing",

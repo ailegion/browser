@@ -64,6 +64,7 @@ wuff = "0.2.9"
 
 # content (Servo parsing group)
 html5ever = "0.40.1"
+roxmltree = "0.21.1"
 cssparser = "0.37"
 selectors = "0.40.0"
 taffy = { version = "0.14.0", features = ["calc"] }

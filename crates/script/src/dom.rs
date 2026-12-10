@@ -143,6 +143,11 @@ pub(crate) struct Dom {
     form_names: HashMap<NodeId, (u64, std::collections::HashSet<String>)>,
     /// The style sheet objects' state (`sheets.rs`).
     pub(crate) css: crate::sheets::CssState,
+    /// One `DOMImplementation` per document (`None` the page's).
+    pub(crate) implementations: HashMap<Option<NodeId>, JsObject>,
+    /// A document's element lists (`platform.rs`), by document node and
+    /// list number.
+    pub(crate) document_lists: HashMap<(NodeId, u8), JsObject>,
 }
 
 /// The node `o` is the wrapper of: the wrapper itself, or the proxy a
@@ -1293,6 +1298,11 @@ enum Proto {
     Text,
     Comment,
     DocumentFragment,
+    /// A document other than the page's (`documents.rs`): an HTML one or
+    /// an XML one.
+    OtherDocument(bool),
+    /// An interface on the global object, by name.
+    Global(&'static str),
 }
 
 /// The wrapper for `id` in the lent document, made on first access.
@@ -1322,14 +1332,31 @@ pub(crate) fn wrap(id: NodeId, context: &mut Context) -> JsResult<JsValue> {
             NodeKind::Element(e) if &*e.name.ns == "http://www.w3.org/1998/Math/MathML" => Proto::Made("MathMLElement"),
             NodeKind::Element(_) => Proto::Element,
             NodeKind::Doctype { .. } => Proto::Made("DocumentType"),
+            NodeKind::Text(_) if dom.doc.is_cdata(id) => Proto::Global("CDATASection"),
+            NodeKind::ProcessingInstruction { .. } => Proto::Global("ProcessingInstruction"),
             NodeKind::Text(_) => Proto::Text,
             NodeKind::Comment(_) => Proto::Comment,
             NodeKind::DocumentFragment => Proto::DocumentFragment,
+            NodeKind::Document => match dom.doc.other_document(id) {
+                Some(d) => Proto::OtherDocument(d.html),
+                None => Proto::Node,
+            },
             _ => Proto::Node,
         }
     };
+    if let Proto::OtherDocument(html) = proto {
+        let content_type = shared.borrow().doc.other_document(id).map(|d| d.content_type.clone()).unwrap_or_default();
+        let object = crate::documents::document_wrapper(id, html, &content_type, context)?;
+        shared.borrow_mut().wrappers.insert(id, object.clone());
+        return Ok(object.into());
+    }
     let which = proto;
     let proto = match which {
+        Proto::OtherDocument(..) => prototype_of::<DocumentClass>(context)?,
+        Proto::Global(name) => match crate::members::interface_pair(name, context)? {
+            Some((proto, _)) => proto,
+            None => prototype_of::<NodeClass>(context)?,
+        },
         Proto::Node => prototype_of::<NodeClass>(context)?,
         Proto::Element => prototype_of::<ElementClass>(context)?,
         Proto::HtmlElement => prototype_of::<HtmlElementClass>(context)?,
@@ -1521,6 +1548,19 @@ fn element_name(e: &browser_dom::Element) -> String {
     }
 }
 
+/// `element_name` for the element `id`: upper-case only for an HTML
+/// element of an HTML document (DOM §4.9, "HTML-uppercased qualified
+/// name").
+fn element_name_in(doc: &Document, id: NodeId, e: &browser_dom::Element) -> String {
+    if e.is_html() && !doc.in_html_document(id) {
+        return match &e.name.prefix {
+            Some(prefix) => format!("{prefix}:{}", &*e.name.local),
+            None => e.name.local.to_string(),
+        };
+    }
+    element_name(e)
+}
+
 /// `Node.baseURI`: the node document's document base URL, serialized.
 fn base_uri(doc: &Document) -> String {
     doc.base_url.as_ref().map_or_else(|| "about:blank".to_owned(), |u| u.to_string())
@@ -1551,6 +1591,7 @@ fn read(doc: &Document, node: &DomNode, prop: Prop) -> Out {
         NodeType => Out::Value(
             match &node.kind {
                 NodeKind::Element(_) => 1,
+                NodeKind::Text(_) if doc.is_cdata(id) => 4,
                 NodeKind::Text(_) => 3,
                 NodeKind::ProcessingInstruction { .. } => 7,
                 NodeKind::Comment(_) => 8,
@@ -1564,7 +1605,8 @@ fn read(doc: &Document, node: &DomNode, prop: Prop) -> Out {
             .into(),
         ),
         NodeName => Out::Value(js_str(&match &node.kind {
-            NodeKind::Element(e) => element_name(e),
+            NodeKind::Element(e) => element_name_in(doc, id, e),
+            NodeKind::Text(_) if doc.is_cdata(id) => "#cdata-section".to_owned(),
             NodeKind::Text(_) => "#text".to_owned(),
             NodeKind::ProcessingInstruction { target, .. } => target.clone(),
             NodeKind::Comment(_) => "#comment".to_owned(),
@@ -1602,10 +1644,21 @@ fn read(doc: &Document, node: &DomNode, prop: Prop) -> Out {
         LastChild => Out::Node(node.last_child),
         PreviousSibling => Out::Node(node.prev_sibling),
         NextSibling => Out::Node(node.next_sibling),
-        OwnerDocument => Out::Node((id != doc.root()).then(|| doc.root())),
-        IsConnected => Out::Value(doc.is_connected(id).into()),
-        BaseUri => Out::Value(js_str(&base_uri(doc))),
-        TagName => Out::Value(element.map_or(JsValue::null(), |e| js_str(&element_name(e)))),
+        OwnerDocument => {
+            let owner = doc.node_document(id);
+            Out::Node((id != owner).then_some(owner))
+        }
+        // Connected to any document, the page's or another (DOM §4.2.2).
+        IsConnected => Out::Value(
+            (doc.is_connected(id)
+                || (doc.has_other_documents() && matches!(doc.get(doc.ancestors(id).last().unwrap_or(id)).kind, NodeKind::Document)))
+            .into(),
+        ),
+        BaseUri => Out::Value(js_str(&match doc.other_document(doc.node_document(id)) {
+            Some(_) => doc.node_base_url(id).map_or_else(|| "about:blank".to_owned(), |u| u.to_string()),
+            None => base_uri(doc),
+        })),
+        TagName => Out::Value(element.map_or(JsValue::null(), |e| js_str(&element_name_in(doc, id, e)))),
         LocalName => Out::Value(element.map_or(JsValue::null(), |e| js_str(&e.name.local))),
         NamespaceUri => Out::Value(element.map_or(JsValue::null(), |e| js_str(&e.name.ns))),
         Prefix => Out::Value(
@@ -1646,9 +1699,9 @@ fn read(doc: &Document, node: &DomNode, prop: Prop) -> Out {
             Out::Node(cur)
         }
         ChildElementCount => Out::Value((doc.children(id).filter(|&c| is_element(c)).count() as i32).into()),
-        DocumentElement => Out::Node(doc.document_element()),
-        Head => Out::Node(doc.head()),
-        Body => Out::Node(doc.body()),
+        DocumentElement => Out::Node(doc.document_element_of(id)),
+        Head => Out::Node(doc.head_of(id)),
+        Body => Out::Node(doc.body_of(id)),
         InnerHtml => Out::Value(js_str(&doc.serialize_html(id, false))),
         OuterHtml => Out::Value(js_str(&doc.serialize_html(id, true))),
         TemplateContent => Out::Node(element.and_then(|e| e.template_contents)),
@@ -1965,9 +2018,9 @@ fn call(this: &JsValue, args: &[JsValue], method: &Method, context: &mut Context
             (locate_namespace(doc, id, None).as_deref() == want).into()
         }
         Method::GetAttribute => element
-            .and_then(|e| e.attr(&attr_name(e)))
+            .and_then(|e| e.attr_qualified(&attr_name(e)))
             .map_or(JsValue::null(), js_str),
-        Method::HasAttribute => element.is_some_and(|e| e.attr(&attr_name(e)).is_some()).into(),
+        Method::HasAttribute => element.is_some_and(|e| e.attr_qualified(&attr_name(e)).is_some()).into(),
         Method::HasAttributes => element.is_some_and(|e| !e.attrs.is_empty()).into(),
         Method::GetAttributeNs => element
             .and_then(|e| e.attr_ns(ns.as_deref().unwrap_or(""), name.as_deref().unwrap_or("")))
@@ -2007,6 +2060,13 @@ impl Fail {
 
 /// Replace the text of a text, comment or processing instruction node.
 fn set_data(doc: &mut Document, id: NodeId, text: String) {
+    // The live ranges' boundary points in the node move (DOM's "replace
+    // data").
+    let old = match &doc.get(id).kind {
+        NodeKind::Text(t) | NodeKind::Comment(t) | NodeKind::ProcessingInstruction { data: t, .. } => t.encode_utf16().count() as u32,
+        _ => 0,
+    };
+    doc.ranges_data_replaced(id, old, text.encode_utf16().count() as u32);
     match &mut doc.get_mut(id).kind {
         NodeKind::Text(t) | NodeKind::Comment(t) | NodeKind::ProcessingInstruction { data: t, .. } => *t = text,
         _ => {}
@@ -2075,12 +2135,11 @@ pub(crate) fn valid_attribute_name(name: &str) -> bool {
             .any(|c| c.is_ascii_whitespace() || c.is_ascii_control() || matches!(c, '"' | '\'' | '>' | '/' | '='))
 }
 
-/// An element name `createElement` accepts: a letter, then name
-/// characters.
+/// An element name `createElement` accepts: DOM's "valid element local
+/// name" (a letter and then anything but white space, U+0000, `/` and
+/// `>`; or `:`, `_` or a non-ASCII character and then name characters).
 fn valid_element_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':') || !c.is_ascii())
+    browser_dom::custom::is_valid_element_local_name(name)
 }
 
 #[derive(Clone, Trace, Finalize)]
@@ -2663,7 +2722,7 @@ fn mutate_steps(this: &JsValue, args: &[JsValue], method: &MutMethod, context: &
     };
     // A name with a custom element definition: its constructor makes the
     // element (DOM's "create an element", synchronously).
-    if matches!(method, CreateElement) {
+    if matches!(method, CreateElement) && node.id.is_none() {
         let name = strings[0].to_ascii_lowercase();
         if valid_element_name(&name)
             && let Some(element) = crate::custom::create_element(&name, context)?
@@ -2672,6 +2731,7 @@ fn mutate_steps(this: &JsValue, args: &[JsValue], method: &MutMethod, context: &
         }
     }
     let shared = dom(context)?;
+    let original = node.id;
     let result = {
         let mut dom = shared.borrow_mut();
         mutate(&mut dom, node, args, method, &strings, &items, force)
@@ -2680,11 +2740,19 @@ fn mutate_steps(this: &JsValue, args: &[JsValue], method: &MutMethod, context: &
     crate::observers::drain(context);
     // A clone is made as DOM's "create an element" makes one without the
     // synchronous flag: an element with a definition is upgraded when the
-    // operation ends, connected or not.
+    // operation ends, connected or not. The copy is of its original's
+    // document: one made of what is in a `<template>`'s contents is of a
+    // document with no browsing context, which has no definitions, and
+    // stays as it is until it is put in the page.
     if let (CloneNode, Ok(Out::Node(Some(copy)))) = (method, &result) {
         let elements: Vec<NodeId> = {
             let dom = shared.borrow();
-            std::iter::once(*copy).chain(dom.doc.descendants(*copy)).filter(|&id| dom.doc.get(id).is_element()).collect()
+            let inert = original.is_some_and(|original|dom.doc.in_template_contents(original) || !dom.doc.in_page_document(original));
+            if inert {
+                Vec::new()
+            } else {
+                std::iter::once(*copy).chain(dom.doc.descendants(*copy)).filter(|&id| dom.doc.get(id).is_element()).collect()
+            }
         };
         for element in elements {
             crate::custom::try_to_upgrade(element, context);
@@ -2707,6 +2775,41 @@ fn mutate(
 ) -> Result<Out, Fail> {
     use MutMethod::*;
     dom.generation += 1;
+    // A node a document other than the page's creates is of that document.
+    let other = node.id.filter(|d| dom.doc.contains(*d) && dom.doc.other_document(*d).is_some());
+    if let (Some(owner), CreateElement | CreateElementNs | CreateTextNode | CreateComment | CreateDocumentFragment) = (other, method) {
+        let made = match method {
+            // DOM §4.5 `createElement`: lower-cased and in the HTML
+            // namespace in an HTML document; as given otherwise, in the
+            // HTML namespace only for `application/xhtml+xml`.
+            CreateElement => {
+                let meta = dom.doc.other_document(owner);
+                let html = meta.is_some_and(|m| m.html);
+                let xhtml = meta.is_some_and(|m| m.content_type == "application/xhtml+xml");
+                let name = if html { strings[0].to_ascii_lowercase() } else { strings[0].clone() };
+                if !valid_element_name(&name) {
+                    return Err(Fail::Dom("InvalidCharacterError", format!("'{}' is not a valid element name", strings[0])));
+                }
+                if html || xhtml { dom.doc.create_html_element(&name) } else { dom.doc.create_element_ns("", &name) }
+            }
+            CreateElementNs => {
+                let qualified = &strings[1];
+                let local = qualified.rsplit(':').next().unwrap_or(qualified);
+                if !valid_element_name(local) || qualified.starts_with(':') || qualified.ends_with(':') {
+                    return Err(Fail::Dom("InvalidCharacterError", format!("'{qualified}' is not a valid element name")));
+                }
+                if qualified.contains(':') && strings[0].is_empty() {
+                    return Err(Fail::Dom("NamespaceError", "a prefix needs a namespace".to_owned()));
+                }
+                dom.doc.create_element_ns(&strings[0], qualified)
+            }
+            CreateTextNode => dom.doc.create_text(strings[0].clone()),
+            CreateComment => dom.doc.create_node(NodeKind::Comment(strings[0].clone())),
+            _ => dom.doc.create_node(NodeKind::DocumentFragment),
+        };
+        dom.doc.adopt_subtree(made, owner);
+        return Ok(Out::Node(Some(made)));
+    }
     // Creating a detached node changes nothing the tab can see.
     match method {
         CreateElement => {
@@ -3152,6 +3255,8 @@ pub(crate) enum CollectionKind {
     SelectOptions(DomNode),
     /// `document.forms`.
     Forms,
+    /// One of a document's element lists (`platform::DOCUMENT_LISTS`).
+    DocumentList(DomNode, u8),
     ChildNodes(DomNode),
     Children(DomNode),
     ByClass(DomNode, String),
@@ -3228,6 +3333,9 @@ fn collection_members(dom: &Dom, kind: &CollectionKind) -> Vec<NodeId> {
             .descendants(doc.root())
             .filter(|&d| doc.element(d).is_some_and(|e| e.is_html() && &*e.name.local == "form"))
             .collect(),
+        CollectionKind::DocumentList(n, list) => root(n)
+            .map(|id| doc.descendants(id).filter(|&d| doc.element(d).is_some_and(|e| crate::platform::in_document_list(*list, e))).collect())
+            .unwrap_or_default(),
         CollectionKind::Static(ids) => ids.iter().copied().filter(|&i| doc.contains(i)).collect(),
         CollectionKind::ChildNodes(n) => root(n).map(|id| doc.children(id).collect()).unwrap_or_default(),
         CollectionKind::Children(n) => root(n)

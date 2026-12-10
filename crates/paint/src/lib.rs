@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod inline_svg;
 mod offscreen;
 pub mod scrollbar;
 
@@ -41,6 +42,7 @@ use vello::peniko::{
 };
 use vello::{Glyph, Scene};
 
+pub use inline_svg::{InlineSvgs, inline_svg_markup, inline_svg_url, refresh_inline_svgs};
 pub use offscreen::render_offscreen;
 pub use vello::peniko;
 
@@ -88,6 +90,12 @@ impl ImageStore {
             .map(|(u, i)| (u.clone(), (i.width as f32, i.height as f32)))
             .chain(self.svgs.iter().map(|(u, s)| (u.clone(), (s.width, s.height))))
             .collect()
+    }
+
+    /// Forget the image at `url`.
+    pub fn remove(&mut self, url: &Url) {
+        self.images.remove(url);
+        self.svgs.remove(url);
     }
 
     pub fn get(&self, url: &Url) -> Option<&ImageData> {
@@ -214,8 +222,9 @@ pub fn render_html(html: &[u8], width: u32, height: u32, scale: f32) -> Option<V
     let styles = browser_style::compute_styles(&doc, &stylist, &vp);
     browser_style::sync_pseudo_elements(&mut doc, &styles);
     let mut engine = browser_layout::LayoutEngine::new();
-    let images = ImageStore::new();
+    let mut images = ImageStore::new();
     let tree = engine.layout(&doc, &styles, logical_w, logical_h, &images);
+    refresh_inline_svgs(&doc, &styles, &tree, &mut images, &mut InlineSvgs::new());
     let mut scene = Scene::new();
     paint(
         &tree,
@@ -2988,6 +2997,38 @@ mod tests {
         assert_eq!([pixels[800], pixels[801], pixels[802]], [0xff, 0x96, 0x32]);
 
         let _ = &mut options;
+    }
+
+    /// Inline `<svg>`: drawn in its box, with the page's cascade (a style
+    /// sheet rule, a presentation attribute below it, `currentcolor` and
+    /// `fill` handed down by an HTML ancestor), the `viewBox` fitted in
+    /// the box, sized by the attributes, by CSS, or to the container.
+    #[test]
+    fn inline_svg_is_drawn_with_the_pages_cascade() {
+        let html = b"<!DOCTYPE html><style>body{margin:0;color:rgb(0,0,255)} .r{fill:rgb(255,0,0)} svg{display:block} #c{width:40px;height:20px}</style>\
+            <div style='fill:currentcolor'><svg width=20 height=20 viewBox='0 0 10 10'><rect width=10 height=10 /></svg></div>\
+            <svg width=20 height=20><rect class=r fill='rgb(0,128,0)' width=20 height=20 /><rect x=10 width=10 height=20 fill='rgb(0,128,0)'/></svg>\
+            <svg id=c viewBox='0 0 10 10'><rect width=10 height=10 fill='rgb(0,128,0)' /></svg>\
+            <div style='width:50px'><svg viewBox='0 0 10 10'><rect width=10 height=5 fill='rgb(255,0,0)' /><title>not drawn</title></svg></div>\
+            <svg style='display:none' width=20 height=20><rect width=20 height=20 /></svg>";
+        let Some(pixels) = render_html(html, 100, 150, 1.0) else {
+            eprintln!("no GPU; skipping");
+            return;
+        };
+        let px = |x: usize, y: usize| {
+            let i = (y * 100 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        const WHITE: [u8; 3] = [255, 255, 255];
+        assert_eq!(px(10, 10), [0, 0, 255], "currentcolor from the HTML ancestor's fill, scaled by the viewBox");
+        assert_eq!(px(30, 10), WHITE, "20 wide");
+        assert_eq!(px(5, 30), [255, 0, 0], "the sheet's rule over the attribute");
+        assert_eq!(px(15, 30), [0, 128, 0], "the attribute");
+        assert_eq!(px(20, 50), [0, 128, 0], "the viewBox centred in the 40 by 20 box");
+        assert_eq!((px(5, 50), px(35, 50)), (WHITE, WHITE), "beside it: nothing");
+        assert_eq!(px(25, 70), [255, 0, 0], "as wide as its container, the height from the ratio");
+        assert_eq!(px(25, 100), WHITE, "the lower half of the viewBox is empty");
+        assert_eq!(px(5, 120), WHITE, "display: none draws nothing");
     }
 
     /// A gradient in a `::before`'s `content` paints at the default object

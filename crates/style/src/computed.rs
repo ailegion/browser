@@ -356,6 +356,8 @@ pub struct ComputedStyle {
     pub outline_offset: f32,
     pub cursor: CursorValue,
     pub pointer_events: PointerEvents,
+    /// The SVG painting properties (`fill`, `stroke`, ...; `crate::svg`).
+    pub svg: Arc<crate::svg::SvgStyle>,
     pub user_select: UserSelect,
     /// The used `user-select` (CSS Basic UI 4 §7.1): `auto` is `all` or
     /// `none` under a parent whose used value is that, else `text`; never
@@ -696,6 +698,7 @@ impl ComputedStyle {
                 keyword: CursorKeyword::Auto,
             },
             pointer_events: PointerEvents::Auto,
+            svg: crate::svg::SvgStyle::initial(),
             user_select: UserSelect::Auto,
             user_select_used: UserSelect::Text,
             appearance: Appearance::None,
@@ -761,6 +764,7 @@ impl ComputedStyle {
         self.scrollbar_color = p.scrollbar_color;
         self.cursor = p.cursor.clone();
         self.pointer_events = p.pointer_events;
+        self.svg = crate::svg::SvgStyle::inherited(&p.svg);
         self.border_spacing = p.border_spacing;
         self.border_collapse = p.border_collapse;
         self.empty_cells = p.empty_cells;
@@ -1475,6 +1479,47 @@ pub fn compute(
     pick!(outline_offset, OutlineOffset, OutlineOffset, |v| v.to_px(&ctx));
     pick!(cursor, Cursor, Cursor, |v| v.clone());
     pick!(pointer_events, PointerEvents, PointerEvents, |v| *v);
+    // The SVG painting properties: the parent's set, shared, unless one
+    // of them is declared here.
+    {
+        use crate::svg::SvgStyle;
+        let inherited = SvgStyle::inherited(&parent.svg);
+        let mut svg: Option<SvgStyle> = None;
+        macro_rules! svgp {
+            ($field:ident, $id:ident, $inherits:literal, |$v:ident| $convert:expr) => {
+                let value = match resolve(decls, PropertyId::$id) {
+                    Resolved::Specified(PropertyDeclaration::$id($v)) => Some($convert),
+                    Resolved::Specified(_) | Resolved::Initial => Some(initial.svg.$field.clone()),
+                    Resolved::Inherit if $inherits => None,
+                    Resolved::Inherit => Some(parent.svg.$field.clone()),
+                };
+                if let Some(value) = value
+                    && svg.as_ref().map_or(&*inherited, |s| s).$field != value
+                {
+                    svg.get_or_insert_with(|| SvgStyle::clone(&inherited)).$field = value;
+                }
+            };
+        }
+        svgp!(fill, Fill, true, |v| v.computed(current));
+        svgp!(stroke, Stroke, true, |v| v.computed(current));
+        svgp!(fill_opacity, FillOpacity, true, |v| *v);
+        svgp!(stroke_opacity, StrokeOpacity, true, |v| *v);
+        svgp!(stroke_width, StrokeWidth, true, |v| lp(v).non_negative());
+        svgp!(fill_rule, FillRule, true, |v| *v);
+        svgp!(clip_rule, ClipRule, true, |v| *v);
+        svgp!(stroke_linecap, StrokeLinecap, true, |v| *v);
+        svgp!(stroke_linejoin, StrokeLinejoin, true, |v| *v);
+        svgp!(stroke_miterlimit, StrokeMiterlimit, true, |v| *v);
+        svgp!(stroke_dasharray, StrokeDasharray, true, |v| v.0.iter().map(|l| lp(l).non_negative()).collect::<Arc<[ComputedLp]>>());
+        svgp!(stroke_dashoffset, StrokeDashoffset, true, |v| lp(v));
+        svgp!(text_anchor, TextAnchor, true, |v| *v);
+        svgp!(stop_color, StopColor, false, |v| v.resolve(current));
+        svgp!(stop_opacity, StopOpacity, false, |v| *v);
+        out.svg = match svg {
+            Some(s) => Arc::new(s),
+            None => inherited,
+        };
+    }
     pick!(user_select, UserSelect, UserSelect, |v| *v);
     pick!(appearance, Appearance, Appearance, |v| *v);
     out.user_select_used = match out.user_select {

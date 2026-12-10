@@ -121,8 +121,11 @@ pub fn spawn_tab(id: TabId, net: Arc<NetService>, storage: Arc<WebStorage>, view
     let net_sender = sender.clone();
     let thread = std::thread::Builder::new()
         .name(format!("tab-{}", id.0))
-        .stack_size(16 * 1024 * 1024)
-        .spawn(move || tab_thread(id, net, storage, viewport, receiver, net_sender, output))
+        .stack_size(browser_script::DEEP_STACK_BYTES)
+        .spawn(move || {
+            browser_script::allow_deep_recursion();
+            tab_thread(id, net, storage, viewport, receiver, net_sender, output)
+        })
         .expect("spawn tab thread");
     TabHandle {
         id,

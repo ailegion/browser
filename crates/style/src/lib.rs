@@ -26,6 +26,7 @@ pub mod preludes;
 pub mod sheets;
 pub mod state;
 pub mod stylesheet;
+pub mod svg;
 pub mod tokens;
 pub mod transform;
 pub mod ua;
@@ -59,6 +60,7 @@ pub use stylesheet::{
     at_descriptor, keyframe_text, resolve_declaration_urls, parse_cssom_block, parse_declaration_block, parse_declaration_value, parse_descriptors, parse_keyframe_rule,
     parse_keyframe_selector, parse_rule, selector_text, supports_condition_text, supports_property_value,
 };
+pub use svg::{FillRule, PaintFallback, StrokeLinecap, StrokeLinejoin, SvgPaint, SvgStyle, TextAnchor};
 pub use values::{CalcHandle, ComputedLp, ComputedLpAuto, ComputedSize, Rgba, css_number};
 
 /// Parse error type used by all value parsers; the custom payload is unit

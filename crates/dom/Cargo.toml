@@ -17,3 +17,6 @@ url.workspace = true
 encoding_rs.workspace = true
 # Bidi classes for HTML's directionality (`dir=auto`, `:dir()`).
 icu_properties.workspace = true
+# XML for `DOMParser` and `XMLHttpRequest.responseXML`: pure Rust, no
+# dependencies, already in the tree through the SVG stack.
+roxmltree.workspace = true

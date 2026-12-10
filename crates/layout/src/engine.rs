@@ -1935,7 +1935,18 @@ impl LayoutEngine {
                         }
                         None => {
                             let text: Arc<str> = Arc::from(content.text.as_str());
-                            let overflow = content.ellipsis.as_ref().map(|e| (rect.width, e));
+                            // The box's width is in whole pixels (19n);
+                            // the lines were broken for the width before
+                            // the rounding, and what fits in that fits:
+                            // text in a box sized by it gets no marker.
+                            // (The two differ by the rounding of the
+                            // box's two edges, under a pixel, and the
+                            // quarter pixel the line width is cut to.)
+                            let fits_in = match il.key {
+                                LineWidth::Definite(w) if (w - rect.width).abs() < 1.5 => w.max(rect.width),
+                                _ => rect.width,
+                            };
+                            let overflow = content.ellipsis.as_ref().map(|e| (fits_in, e));
                             for p in &il.paragraphs {
                                 emit_text_fragments(
                                     content,
@@ -7385,10 +7396,15 @@ mod tests {
         let (doc, tree) = page("overflow: hidden; text-overflow: clip");
         assert!(texts_of(&doc, &tree, "p").1.is_empty());
         let (doc, tree) = layout(
-            "<body style='margin:0;font-size:16px'><p style='margin:0;width:400px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>fits</p></body>",
+            "<body style='margin:0;font-size:16px'><p style='margin:0;width:400px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>fits</p>\
+             <div style='display:flex;flex-direction:column;align-items:center;width:64px;font-size:10px'><span style='display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis'>Home</span>\
+             <span style='display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis'>You</span><span style='display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis'>Subscriptions</span></div></body>",
             "",
         );
         assert!(texts_of(&doc, &tree, "p").1.is_empty());
+        // Text in a box sized by it (whole pixels, the text a fraction
+        // wider): no marker.
+        assert!(texts_of(&doc, &tree, "div").1.is_empty(), "text in a box as wide as it is");
         // Right to left: the marker sits at the left edge of the box and
         // the kept text runs to its right.
         let (doc, tree) = layout(

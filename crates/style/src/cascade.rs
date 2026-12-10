@@ -1286,6 +1286,40 @@ fn presentational_hints(doc: &Document, id: NodeId, e: &browser_dom::Element) ->
         }
     };
 
+    // SVG elements: the presentation attributes (SVG 2 §6.6), each parsed
+    // as its property's value (a bare number where a length is taken);
+    // on the outermost `<svg>`, `width` and `height` too.
+    if e.name.ns == html5ever::ns!(svg) {
+        let parse = |out: &mut Vec<Declaration>, name: &str, value: &str| {
+            let mut input = cssparser::ParserInput::new(value);
+            let mut parser = cssparser::Parser::new(&mut input);
+            if let Ok(values) = crate::properties::parse_property(name, &mut parser) {
+                out.extend(values.into_iter().map(|value| Declaration { value, important: false }));
+                return true;
+            }
+            false
+        };
+        for a in &e.attrs {
+            if a.name.prefix.is_some() {
+                continue;
+            }
+            let name = &*a.name.local;
+            if crate::svg::PRESENTATION_ATTRIBUTES.contains(&name) {
+                let value = a.value.trim();
+                if !parse(&mut out, name, value) && crate::svg::NUMBER_AS_LENGTH.contains(&name) && value.parse::<f32>().is_ok() {
+                    parse(&mut out, name, &format!("{value}px"));
+                }
+            } else if matches!(name, "width" | "height")
+                && tag == "svg"
+                && doc.parent(id).and_then(|p| doc.element(p)).is_none_or(|p| p.name.ns != html5ever::ns!(svg))
+            {
+                let value = a.value.trim();
+                if !parse(&mut out, name, value) && value.parse::<f32>().is_ok_and(|n| n >= 0.0) {
+                    parse(&mut out, name, &format!("{value}px"));
+                }
+            }
+        }
+    }
     if matches!(tag, "img" | "video" | "iframe" | "canvas" | "embed" | "object" | "table" | "td" | "th" | "hr" | "input") {
         // An `<img>` takes them from its dimension attribute source: the
         // selected `<source>` of its `<picture>` when that one has them

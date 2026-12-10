@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod custom;
+pub mod documents;
 pub mod encoding;
 pub mod forms;
 mod fragment;
@@ -21,11 +22,22 @@ use slotmap::SlotMap;
 use url::Url;
 
 pub use html5ever::interface::QuirksMode;
-pub use sink::{HtmlParser, parse_html};
+pub use sink::{HtmlParser, parse_html, parse_html_str};
 
 slotmap::new_key_type! {
     /// Stable identifier of a node in a [`Document`].
     pub struct NodeId;
+}
+
+/// A node's identifier as a number, for a name made from it (the image
+/// of an inline `<svg>` is named after its node).
+pub fn node_key(id: NodeId) -> u64 {
+    slotmap::Key::data(&id).as_ffi()
+}
+
+/// The node `node_key` named.
+pub fn node_from_key(key: u64) -> NodeId {
+    NodeId::from(slotmap::KeyData::from_ffi(key))
 }
 
 /// A direction of text: what HTML's directionality and the `dir`
@@ -151,6 +163,18 @@ impl Element {
     /// Drop the attribute with that namespace and local name.
     pub fn remove_attr_ns(&mut self, ns: &str, local: &str) {
         self.attrs.retain(|a| !(&*a.name.ns == ns && &*a.name.local == local));
+    }
+
+    /// Attribute value by qualified name (`getAttribute`, DOM §4.9): the
+    /// first attribute whose prefix and local name spell `name`.
+    pub fn attr_qualified(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|a| match &a.name.prefix {
+                None => &*a.name.local == name,
+                Some(p) => name.strip_prefix(&**p).and_then(|rest| rest.strip_prefix(':')) == Some(&*a.name.local),
+            })
+            .map(|a| &*a.value)
     }
 
     /// Attribute value by local name, ignoring namespace.
@@ -357,6 +381,21 @@ pub struct Document {
     custom_log: Option<Vec<custom::CustomTreeEvent>>,
     /// `<script>` elements' state beyond their attributes (`scripts.rs`).
     scripts: scripts::Scripts,
+    /// The node document of each node whose document is not this one's
+    /// root, and what each other document is (`documents.rs`).
+    node_docs: std::collections::HashMap<NodeId, NodeId>,
+    other_docs: std::collections::HashMap<NodeId, documents::OtherDocument>,
+    /// The `NodeIterator`s' positions (`documents.rs`).
+    node_iterators: Vec<documents::NodeIteratorState>,
+    /// The text nodes that are `CDATASection`s (`documents.rs`).
+    cdata: std::collections::HashSet<NodeId>,
+    /// The live ranges' boundary points (`documents.rs`).
+    ranges: Vec<documents::RangeState>,
+    data_splice: Option<(u32, u32)>,
+    /// The fragments that are a `<template>`'s contents: what is in one
+    /// is of a document with no browsing context (HTML §4.12.3), where no
+    /// custom element is upgraded.
+    template_fragments: std::collections::HashSet<NodeId>,
 }
 
 /// One change to the tree, as a `MutationObserver` is told of it (DOM
@@ -425,6 +464,13 @@ impl Document {
             custom: Default::default(),
             custom_log: None,
             scripts: Default::default(),
+            node_docs: Default::default(),
+            other_docs: Default::default(),
+            node_iterators: Vec::new(),
+            cdata: Default::default(),
+            ranges: Vec::new(),
+            data_splice: None,
+            template_fragments: Default::default(),
         }
     }
 
@@ -752,7 +798,9 @@ impl Document {
     /// The `<img>` elements created since the last call (still existing).
     pub fn take_created_images(&mut self) -> Vec<NodeId> {
         let mut out = std::mem::take(&mut self.created_images);
-        out.retain(|&id| self.nodes.contains_key(id));
+        // An `<img>` of a document with no browsing context loads nothing
+        // (it updates its image data when it is adopted, `adopt_subtree`).
+        out.retain(|&id| self.nodes.contains_key(id) && self.in_page_document(id));
         out
     }
 
@@ -1072,11 +1120,31 @@ impl Document {
         let id = self.create_element(QualName::new(None, ns!(html), LocalName::from(local)), Vec::new());
         if local == "template" {
             let contents = self.create_node(NodeKind::DocumentFragment);
+            self.template_fragments.insert(contents);
             if let Some(e) = self.get_mut(id).as_element_mut() {
                 e.template_contents = Some(contents);
             }
         }
         id
+    }
+
+    /// Note `fragment` as a `<template>`'s contents.
+    pub fn note_template_contents(&mut self, fragment: NodeId) {
+        self.template_fragments.insert(fragment);
+    }
+
+    /// Whether `id` is in a `<template>`'s contents (or is the contents
+    /// fragment itself): of the template contents owner document, which
+    /// has no browsing context.
+    pub fn in_template_contents(&self, id: NodeId) -> bool {
+        if self.template_fragments.is_empty() {
+            return false;
+        }
+        let mut root = id;
+        while let Some(p) = self.parent(root) {
+            root = p;
+        }
+        self.template_fragments.contains(&root)
     }
 
     /// An element in namespace `ns` with the qualified name given
@@ -1098,13 +1166,22 @@ impl Document {
         if let NodeKind::Element(e) = &mut kind
             && let Some(contents) = e.template_contents
         {
-            e.template_contents = Some(if deep {
-                self.clone_subtree(contents, true)
-            } else {
-                self.create_node(NodeKind::DocumentFragment)
-            });
+            let fragment = if deep { self.clone_subtree(contents, true) } else { self.create_node(NodeKind::DocumentFragment) };
+            self.template_fragments.insert(fragment);
+            e.template_contents = Some(fragment);
         }
         let copy = self.create_node(kind);
+        // A copy is of its original's node document (DOM's "clone a node").
+        if !self.node_docs.is_empty() {
+            let doc = self.node_document(id);
+            self.set_node_document(copy, doc);
+            if let Some(contents) = self.nodes[copy].as_element().and_then(|e| e.template_contents) {
+                self.adopt_subtree(contents, doc);
+            }
+        }
+        if self.is_cdata(id) {
+            self.cdata.insert(copy);
+        }
         let is = self.is_value(id).map(str::to_owned);
         self.set_is_value(copy, is.as_deref());
         self.clone_script_state(id, copy);
@@ -1182,6 +1259,8 @@ impl Document {
             None => self.nodes[parent].first_child = Some(child),
         }
         self.nodes[parent].last_child = Some(child);
+        self.adopt_on_insert(child, parent);
+        self.ranges_inserted(parent, child);
         self.picture_child_moved(child, parent);
         self.forms_inserted(child, parent);
         self.meta_inserted(child, parent);
@@ -1258,7 +1337,7 @@ impl Document {
     pub fn take_image_mutations(&mut self) -> Vec<NodeId> {
         let mut out: Vec<NodeId> = Vec::new();
         for id in std::mem::take(&mut self.image_mutations) {
-            if self.nodes.contains_key(id) && !out.contains(&id) {
+            if self.nodes.contains_key(id) && !out.contains(&id) && self.in_page_document(id) {
                 out.push(id);
             }
         }
@@ -1284,6 +1363,8 @@ impl Document {
             Some(prev) => self.nodes[prev].next_sibling = Some(new),
             None => self.nodes[parent].first_child = Some(new),
         }
+        self.adopt_on_insert(new, parent);
+        self.ranges_inserted(parent, new);
         self.picture_child_moved(new, parent);
         self.forms_inserted(new, parent);
         self.meta_inserted(new, parent);
@@ -1303,6 +1384,8 @@ impl Document {
             (n.parent, n.prev_sibling, n.next_sibling)
         };
         let Some(parent) = parent else { return };
+        self.node_iterators_pre_remove(id);
+        self.ranges_pre_remove(id, parent);
         self.log_custom_removed(id, parent);
         self.log_child_list(parent, None, Some(id), prev, next);
         match prev {
@@ -1405,6 +1488,7 @@ impl Document {
             self.sheet_bases.remove(&n);
             self.custom.remove(&n);
             self.forget_script(n);
+            self.forget_node_document(n);
             self.nodes.remove(n);
         }
     }

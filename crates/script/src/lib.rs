@@ -39,6 +39,7 @@ mod crypto;
 mod cssns;
 mod custom;
 mod cssom;
+mod documents;
 mod dom;
 mod elements;
 mod errors;
@@ -49,6 +50,8 @@ mod fonts;
 mod forms;
 mod history;
 mod media;
+mod animations;
+mod mediael;
 mod members;
 mod messaging;
 mod mime;
@@ -61,6 +64,9 @@ mod sort;
 mod storage;
 mod urlapi;
 mod view;
+mod platform;
+mod range;
+mod traversal;
 mod window;
 mod xhr;
 
@@ -103,6 +109,26 @@ use browser_dom::{Document, NodeId};
 use url::Url;
 
 use crate::dom::{Dom, SharedDom};
+
+/// The stack a thread needs before `allow_deep_recursion` may be called
+/// on it. Only reserved address space; pages are committed as used.
+pub const DEEP_STACK_BYTES: usize = 256 * 1024 * 1024;
+/// Nested calls allowed on such a thread, about what browsers allow.
+const DEEP_RECURSION_LIMIT: usize = 10_000;
+/// Values the engine's own stack may hold on such a thread.
+const DEEP_VALUE_STACK_LIMIT: usize = 1024 * 1024;
+
+thread_local! {
+    static DEEP_RECURSION: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Say that this thread has a stack of at least `DEEP_STACK_BYTES`, so
+/// script engines made on it from now on let calls nest as deep as
+/// browsers do. Without it they keep the engine's small default, which
+/// is what a default thread stack can take.
+pub fn allow_deep_recursion() {
+    DEEP_RECURSION.with(|d| d.set(true));
+}
 
 /// What a console call was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1278,7 +1304,10 @@ pub(crate) const DOC_COMPAT_MODE: u8 = 4;
 pub(crate) const DOC_DOMAIN: u8 = 5;
 pub(crate) const DOC_REFERRER: u8 = 6;
 
-pub(crate) fn document_get(_: &JsValue, _: &[JsValue], part: &u8, context: &mut Context) -> JsResult<JsValue> {
+pub(crate) fn document_get(this: &JsValue, _: &[JsValue], part: &u8, context: &mut Context) -> JsResult<JsValue> {
+    if let Some(value) = documents::other_document_get(this, *part, context)? {
+        return Ok(value);
+    }
     let host = host_state(context)?;
     let info = &host.borrow().info;
     Ok(match *part {
@@ -1311,7 +1340,11 @@ pub(crate) fn document_set_domain(_: &JsValue, _: &[JsValue], _: &mut Context) -
 /// URL, `HttpOnly` ones left out. A document whose origin is opaque
 /// (`data:`, `about:`) throws a `SecurityError`, as Chrome does
 /// ("Cookies are disabled inside 'data:' URLs").
-pub(crate) fn document_get_cookie(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+pub(crate) fn document_get_cookie(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    // A document with no browsing context is cookie-averse (HTML §3.1.3).
+    if documents::is_other_document(this, context) {
+        return Ok(js_str(""));
+    }
     let host = host_state(context)?;
     let (url, cookies) = {
         let state = host.borrow();
@@ -1321,8 +1354,11 @@ pub(crate) fn document_get_cookie(_: &JsValue, _: &[JsValue], context: &mut Cont
     Ok(js_str(&cookies.map(|c| c.cookie_string(&url)).unwrap_or_default()))
 }
 
-pub(crate) fn document_set_cookie(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+pub(crate) fn document_set_cookie(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let value = args.get_or_undefined(0).to_string(context)?.to_std_string_escaped();
+    if documents::is_other_document(this, context) {
+        return Ok(JsValue::undefined());
+    }
     let host = host_state(context)?;
     let (url, cookies) = {
         let state = host.borrow();
@@ -1354,8 +1390,11 @@ fn string_list_contains(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult
     Ok(JsValue::from(false))
 }
 
-pub(crate) fn document_set_title(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+pub(crate) fn document_set_title(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let title = args.get_or_undefined(0).to_string(context)?.to_std_string_escaped();
+    if documents::other_document_set_title(this, &title, context)? {
+        return Ok(JsValue::undefined());
+    }
     let host = host_state(context)?;
     {
         let mut state = host.borrow_mut();
@@ -1508,10 +1547,16 @@ fn register_window(context: &mut Context) -> JsResult<()> {
     errors::register(context)?;
     messaging::register(context)?;
     window::register(context)?;
+    documents::register(context)?;
     focus::register(context)?;
     members::register(context)?;
+    traversal::register(context)?;
+    platform::register(context)?;
+    range::register(context)?;
+    mediael::register(context)?;
     sheets::register(context)?;
     observers::register(context)?;
+    animations::register(context)?;
     Ok(())
 }
 
@@ -1642,6 +1687,15 @@ impl ScriptHost {
             .module_loader(modules.clone())
             .build()
             .map_err(|e| e.to_string())?;
+        // How deep calls may nest: as in browsers (about ten thousand)
+        // on a thread whose stack was made for it (`DEEP_STACK_BYTES`,
+        // `allow_deep_recursion`); the engine's own small limit
+        // elsewhere, where the stack is a thread's default.
+        if DEEP_RECURSION.with(Cell::get) {
+            let limits = context.runtime_limits_mut();
+            limits.set_recursion_limit(DEEP_RECURSION_LIMIT);
+            limits.set_stack_size_limit(DEEP_VALUE_STACK_LIMIT);
+        }
         let console = Rc::new(RefCell::new(Vec::new()));
         let collector = Collector {
             lines: console.clone(),
@@ -2498,13 +2552,33 @@ impl ScriptHost {
 
     /// Whether a frame should be scheduled: something asked for one.
     pub fn has_frame_callbacks(&self) -> bool {
-        !self.frames.borrow().pending.is_empty()
+        !self.frames.borrow().pending.is_empty() || self.context.get_data::<animations::SharedAnimations>().is_some_and(|a| a.needs_frame.get())
+    }
+
+    /// One of the animations' frame steps (`update`, `send`, `end`).
+    fn animations_step(&mut self, step: impl Fn(&animations::Animations) -> Option<boa_engine::JsObject>, args: &[JsValue]) {
+        let Some(function) = self.context.get_data::<animations::SharedAnimations>().and_then(|a| step(a)) else { return };
+        if let Err(err) = function.call(&JsValue::undefined(), args, &mut self.context) {
+            self.report_uncaught(&err);
+        }
+        self.microtask_checkpoint();
     }
 
     /// Run the animation frame callbacks queued so far, each as a task,
     /// with the frame's timestamp in milliseconds. Callbacks requested
     /// while running wait for the next frame. Returns whether any ran.
     pub fn run_animation_frames(&mut self, time_ms: f64) -> bool {
+        // "Update animations and send events" comes first in a frame:
+        // the timelines take the frame's time, then a microtask
+        // checkpoint, then the animations' events.
+        self.animations_step(|a| a.update.borrow().clone(), &[JsValue::from(time_ms)]);
+        self.animations_step(|a| a.send.borrow().clone(), &[]);
+        let ran = self.run_frame_callbacks(time_ms);
+        self.animations_step(|a| a.end.borrow().clone(), &[]);
+        ran
+    }
+
+    fn run_frame_callbacks(&mut self, time_ms: f64) -> bool {
         let batch = std::mem::take(&mut self.frames.borrow_mut().pending);
         let ran = !batch.is_empty();
         for (_, callback) in batch {
@@ -5484,6 +5558,295 @@ mod tests {
             Ok(text) => println!("{}", text.trim_matches('"').replace("\\n", "\n")),
             Err(err) => println!("the probe failed: {err}"),
         }
+    }
+
+    /// Documents other than the page's: `document.implementation`,
+    /// `importNode`, `adoptNode`, `doctype`, `DOMParser`.
+    #[test]
+    fn other_documents() {
+        let mut h = host();
+        h.lend_document(browser_dom::parse_html(b"<!DOCTYPE html><head><title>Page</title></head><body><p id=p>one</p></body>"), false, Default::default());
+        // createHTMLDocument: the tree, the interfaces, its own state.
+        assert_eq!(
+            eval(&mut h, "var d = document.implementation.createHTMLDocument('T'); [d instanceof HTMLDocument, d instanceof Document, d !== document, d.nodeType, \
+                          d.doctype.name, d.documentElement.outerHTML, d.title, d.URL, d.readyState, d.compatMode, d.contentType, d.location, d.defaultView, d.cookie, \
+                          d.body.ownerDocument === d, d.ownerDocument, d.body.isConnected, document.implementation === document.implementation, \
+                          d.implementation !== document.implementation, document.implementation instanceof DOMImplementation, document.implementation.hasFeature()].join('|')"),
+            "true|true|true|9|html|<html><head><title>T</title></head><body></body></html>|T|about:blank|complete|CSS1Compat|text/html|||\
+             |true||true|true|true|true|true"
+        );
+        assert_eq!(eval(&mut h, "document.implementation.createHTMLDocument().head.childNodes.length + '|' + document.doctype.name"), "0|html");
+        // What jQuery asks at start, and its parseHTML: nothing of the
+        // page changes.
+        assert_eq!(
+            eval(&mut h, "var b = document.implementation.createHTMLDocument('').body; b.innerHTML = '<form></form><form></form>'; var n = b.childNodes.length; \
+                          var c = document.implementation.createHTMLDocument(''); var base = c.createElement('base'); base.href = 'https://other.test/x/'; c.head.appendChild(base); \
+                          var e = c.createElement('DIV'); e.innerHTML = '<img src=a.png><script>window.ran = 1</' + 'script><i>t</i>'; c.body.appendChild(e); \
+                          [n, e.tagName, e.ownerDocument === c, e.firstChild.ownerDocument === c, c.querySelectorAll('i').length, c.getElementById('p'), typeof window.ran, \
+                           c.baseURI, (e.innerHTML += '<a href=y></a>', e.lastChild.href), base.href, c.title = 'New', c.title, document.head.textContent, c.createTextNode('x').ownerDocument === c, \
+                           c.createDocumentFragment().ownerDocument === c, c.createComment('x').ownerDocument === c].join('|')"),
+            "2|DIV|true|true|1||undefined|https://other.test/x/|https://other.test/x/y|https://other.test/x/|New|New|Page|true|true|true"
+        );
+        // Insertion adopts; adoptNode and importNode.
+        assert_eq!(
+            eval(&mut h, "var i = e.lastChild; document.body.appendChild(i); var a = [i.ownerDocument === document, i.parentNode === document.body, e.childNodes.length]; \
+                          var p = document.getElementById('p'); var copy = c.importNode(p, true); a.push(copy !== p, copy.ownerDocument === c, copy.textContent, copy.parentNode, p.ownerDocument === document); \
+                          var shallow = document.importNode(e); a.push(shallow.ownerDocument === document, shallow.childNodes.length); \
+                          var back = c.adoptNode(p); a.push(back === p, p.parentNode, p.ownerDocument === c, document.getElementById('p')); \
+                          document.adoptNode(p); a.push(p.ownerDocument === document); \
+                          for (var f of [() => document.importNode(c), () => document.adoptNode(c), () => document.importNode(1)]) { try { f(); a.push('ok') } catch (x) { a.push(x.name) } } a.join('|')"),
+            "true|true|3|true|true|one||true|true|0|true||true||true|NotSupportedError|NotSupportedError|TypeError"
+        );
+        // createDocument and createDocumentType.
+        assert_eq!(
+            eval(&mut h, "var t = document.implementation.createDocumentType('svg', 'pub', 'sys'); var x = document.implementation.createDocument('http://www.w3.org/2000/svg', 'svg', t); \
+                          var el = x.createElement('Foo'); var r = [x instanceof XMLDocument, x instanceof Document, x instanceof HTMLDocument, x.contentType, x.documentElement.namespaceURI, \
+                          x.documentElement.tagName, x.doctype === t, t.ownerDocument === x, t.publicId, el.tagName, el.namespaceURI, x.body, \
+                          document.implementation.createDocument(null, '', null).childNodes.length, document.implementation.createDocument('http://www.w3.org/1999/xhtml', 'html', null).createElement('P').namespaceURI]; \
+                          for (var f of [() => document.implementation.createDocument(null, 'a:b', null), () => document.implementation.createDocument('x', '1a', null), \
+                                         () => document.implementation.createDocumentType('a b', '', ''), () => document.implementation.createDocument('x', 'y', {})]) \
+                          { try { f(); r.push('ok') } catch (x) { r.push(x.name) } } r.join('|')"),
+            "true|true|false|image/svg+xml|http://www.w3.org/2000/svg|svg|true|true|pub|Foo||\
+             |0|http://www.w3.org/1999/xhtml|NamespaceError|InvalidCharacterError|InvalidCharacterError|TypeError"
+        );
+        // DOMParser.
+        assert_eq!(
+            eval(&mut h, "var dp = new DOMParser(); var hd = dp.parseFromString('<title>x</title><p class=a>hi<noscript><b>n</b></noscript><script>window.ran2 = 1</' + 'script>', 'text/html'); \
+                          var xd = dp.parseFromString('<a xmlns:k=\"urn:k\"><k:b k:c=\"1\">t</k:b><!--c--><?pi d?></a>', 'application/xml'); \
+                          var bad = dp.parseFromString('<a><b></a>', 'text/xml'); var r = [dp instanceof DOMParser, hd instanceof HTMLDocument, hd.title, hd.body.firstChild.className, \
+                          hd.querySelector('noscript b') !== null, typeof window.ran2, hd.URL === document.URL, hd.contentType, xd instanceof XMLDocument, xd.contentType, xd.documentElement.tagName, \
+                          xd.documentElement.firstChild.tagName, xd.documentElement.firstChild.namespaceURI, xd.documentElement.firstChild.localName, \
+                          xd.documentElement.firstChild.getAttributeNS('urn:k', 'c'), xd.documentElement.childNodes.length, xd.documentElement.lastChild.nodeType, \
+                          Array.from(xd.documentElement.attributes).map(a => a.name + '=' + a.value + '=' + a.namespaceURI).join(','), bad.documentElement.localName, bad.getElementsByTagName('parsererror').length]; \
+                          for (var f of [() => dp.parseFromString('x', 'text/plain'), () => dp.parseFromString('x'), () => DOMParser()]) { try { f(); r.push('ok') } catch (x) { r.push(x.name) } } r.join('|')"),
+            "true|true|x|a|true|undefined|true|text/html|true|application/xml|a|k:b|urn:k|b|1|3|7|xmlns:k=urn:k=http://www.w3.org/2000/xmlns/|parsererror|1|TypeError|TypeError|TypeError"
+        );
+        assert_eq!(lines(&mut h), Vec::<String>::new());
+    }
+
+    /// `platform.rs`: character data editing, `ProcessingInstruction` and
+    /// `CDATASection`, the document's element lists, visibility,
+    /// `performance.timing`.
+    #[test]
+    fn platform_members() {
+        let mut h = host();
+        h.lend_document(
+            browser_dom::parse_html(b"<!DOCTYPE html><body><p id=p>hello world</p><img><a href=x></a><a name=n></a><area href=y><embed><script></script></body>"),
+            false,
+            Default::default(),
+        );
+        assert_eq!(
+            eval(&mut h, "var t = document.getElementById('p').firstChild; var r = [t.substringData(6, 100), t.substringData(0, 5)]; t.appendData('!'); t.insertData(0, '>'); t.deleteData(1, 6); \
+                          t.replaceData(0, 1, 'W'); r.push(t.data); var rest = t.splitText(3); r.push(t.data, rest.data, rest.previousSibling === t, t.wholeText, rest.wholeText, t.parentNode.childNodes.length); \
+                          var lone = document.createTextNode('abc'); var half = lone.splitText(1); r.push(lone.data, half.data, half.parentNode); \
+                          for (var f of [() => t.substringData(99, 1), () => t.deleteData(99, 1), () => t.splitText(99), () => t.substringData(1), () => Text.prototype.splitText.call(document.body, 1)]) \
+                          { try { f(); r.push('ok') } catch (x) { r.push(x.name) } } r.join('|')"),
+            "world|hello|Wworld!|Wwo|rld!|true|Wworld!|Wworld!|2|a|bc||IndexSizeError|IndexSizeError|IndexSizeError|TypeError|TypeError"
+        );
+        assert_eq!(
+            eval(&mut h, "var x = document.implementation.createDocument(null, 'r', null); var pi = x.createProcessingInstruction('xml-stylesheet', 'href=a'); var cd = x.createCDATASection('<raw>'); \
+                          x.documentElement.append(pi, cd); var r = [pi instanceof ProcessingInstruction, pi instanceof CharacterData, pi.nodeType, pi.nodeName, pi.target, pi.data, pi.ownerDocument === x, \
+                          cd instanceof CDATASection, cd instanceof Text, cd.nodeType, cd.nodeName, cd.data, cd.cloneNode().nodeType, document.createProcessingInstruction('a', 'b').target, typeof CDATASection]; \
+                          for (var f of [() => document.createCDATASection('x'), () => x.createCDATASection(']]>'), () => x.createProcessingInstruction('1a', ''), () => x.createProcessingInstruction('a', '?>'), () => x.createProcessingInstruction('a')]) \
+                          { try { f(); r.push('ok') } catch (e) { r.push(e.name) } } r.join('|')"),
+            "true|true|7|xml-stylesheet|xml-stylesheet|href=a|true|true|true|4|#cdata-section|<raw>|4|a|function|NotSupportedError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|TypeError"
+        );
+        assert_eq!(
+            eval(&mut h, "var before = [document.images.length, document.embeds.length, document.plugins.length, document.links.length, document.scripts.length, document.anchors.length]; \
+                          document.body.appendChild(document.createElement('img')); [before.join(), document.images.length, document.images === document.images, document.images instanceof HTMLCollection, \
+                          document.links[1].tagName, document.implementation.createHTMLDocument('').images.length, document.visibilityState, document.hidden, \
+                          document.implementation.createHTMLDocument('').visibilityState, typeof performance.timing.navigationStart, performance.timing.navigationStart === Math.round(performance.timeOrigin), \
+                          performance.timing.loadEventEnd, performance.timing instanceof PerformanceTiming, performance.timing === performance.timing, performance.navigation.type, \
+                          performance.navigation.redirectCount, PerformanceNavigation.TYPE_RELOAD, Object.keys(performance.timing.toJSON()).length].join('|')"),
+            "1,1,1,2,1,1|2|true|true|AREA|0|visible|false|hidden|number|true|0|true|true|0|0|1|21"
+        );
+        assert_eq!(lines(&mut h), Vec::<String>::new());
+    }
+
+    /// A class's `toString` says `class` (the engine has no source text
+    /// for one); functions keep their text, natives say native code.
+    #[test]
+    fn class_to_string_says_class() {
+        let mut h = host();
+        h.lend_document(browser_dom::parse_html(b"<!DOCTYPE html><body></body>"), false, Default::default());
+        assert_eq!(
+            eval(&mut h, "[(class{}).toString(), (function f(a){return a}).toString(), (a=>a+1).toString(), document.createElement.toString(), Math.max.toString(), \
+                          (class A extends Object{ m(){} }).toString(), /\\bclass\\b/.test(class{}.toString()), Function.prototype.toString.toString(), String(class B {})].join(' ## ')"),
+            "class { } ## function f(a){return a} ## a=>a+1 ## function createElement() { [native code] } ## function max() { [native code] } ## class A { } ## true ## \
+             function toString() { [native code] } ## class B { }"
+        );
+    }
+
+    /// Media elements with no decoder: every member, nothing playable.
+    #[test]
+    fn media_elements_without_decoders() {
+        let mut h = host();
+        h.lend_document(browser_dom::parse_html(b"<!DOCTYPE html><body><video id=v width=320 muted loop></video></body>"), false, Default::default());
+        assert_eq!(
+            eval(&mut h, "var a = new Audio(), v = document.getElementById('v'); var p = a.play(); p.catch(function(){}); a.pause(); a.load(); \
+                          [typeof a.load, a.canPlayType('video/mp4'), a.paused, a.readyState, a.networkState, a.error, isNaN(a.duration), a.currentTime, a.volume, a.buffered.length, \
+                           a.buffered instanceof TimeRanges, p instanceof Promise, v.width, v.height, v.videoWidth, v.muted, v.loop, v.autoplay, v.preload, v.src, v.currentSrc, \
+                           HTMLMediaElement.HAVE_ENOUGH_DATA, v.NETWORK_NO_SOURCE, MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED, v.textTracks.length, v.addTextTrack('captions', 'x').kind, \
+                           v.textTracks.length, a.playbackRate, a.defaultMuted].join(' ')"),
+            "function  true 0 3  true 0 1 0 true true 320 0 0 true true false metadata   4 3 4 0 captions 1 1 false"
+        );
+        assert!(lines(&mut h).is_empty());
+    }
+
+    /// `document.all` lists every element; a clone made inside a
+    /// template's contents is upgraded only once it is in the page.
+    #[test]
+    fn document_all_and_clones_in_template_contents() {
+        let mut h = host();
+        h.lend_document(browser_dom::parse_html(b"<!DOCTYPE html><body><div id=a><p></p></div></body>"), false, Default::default());
+        assert_eq!(
+            eval(&mut h, "var made = 0; class X extends HTMLElement { constructor() { super(); made++; } } customElements.define('x-a', X); \
+                          var t = document.createElement('template'); t.innerHTML = '<x-a></x-a>'; \
+                          var whole = t.content.cloneNode(true), inner = t.content.firstChild.cloneNode(true), before = [made, whole.firstChild instanceof X, inner instanceof X].join(); \
+                          document.body.appendChild(whole); \
+                          [document.all.length === document.getElementsByTagName('*').length, document.all[0] === document.documentElement, document.all instanceof HTMLCollection, \
+                           before, made, document.body.lastChild instanceof X].join(' ')"),
+            "true true true 0,false,false 1 true"
+        );
+        assert!(lines(&mut h).is_empty());
+    }
+
+    /// Web Animations: the timing model, the promises and the events.
+    #[test]
+    fn web_animations_timing_model() {
+        let mut h = host();
+        h.lend_document(browser_dom::parse_html(b"<!DOCTYPE html><body><div id=a></div><div id=b></div></body>"), false, Default::default());
+        assert_eq!(
+            eval(&mut h, "var el = document.getElementById('a'), log = []; \
+                          var an = el.animate([{opacity: 0}, {opacity: '0.5', easing: 'ease-in'}, {opacity: 1}], {duration: 1000, fill: 'forwards', id: 'x'}); \
+                          an.onfinish = function (e) { log.push('finish ' + e.currentTime + ' ' + e.isTrusted + ' ' + (e instanceof AnimationPlaybackEvent) + ' ' + (this === an)); }; \
+                          an.finished.then(function (x) { log.push('finished ' + (x === an)); }); an.ready.then(function () { log.push('ready ' + an.startTime); }); \
+                          var t = an.effect.getComputedTiming(), k = an.effect.getKeyframes(); \
+                          [an.playState, an.pending, an.id, an.currentTime, an.startTime, an.timeline === document.timeline, an instanceof Animation, an instanceof EventTarget, \
+                           an.effect instanceof KeyframeEffect, an.effect.target === el, t.duration, t.endTime, t.fill, t.progress, t.currentIteration, k.length, k[1].computedOffset, k[1].offset, \
+                           k[1].easing, k[1].opacity, k[0].composite, el.getAnimations().length, document.getAnimations()[0] === an, an.effect.getTiming().duration, \
+                           new KeyframeEffect(null, {opacity: [0, 1], left: ['0px', '1px', '2px']}, 5).getKeyframes().map(function (f) { return f.computedOffset + ':' + f.opacity + ':' + f.left; }).join('/')].join(' ')"),
+            "running true x 0  true true true true true 1000 1000 forwards 0 0 3 0.5  ease-in 0.5 auto 1 true 1000 0:0:0px/0.5:undefined:1px/1:1:2px"
+        );
+        assert!(h.has_frame_callbacks());
+        h.run_animation_frames(100_000.0);
+        assert_eq!(eval(&mut h, "[an.pending, an.startTime, an.currentTime, an.playState, log.join(',')].join(' ')"), "false 100000 0 running ready 100000");
+        h.run_animation_frames(100_250.0);
+        assert_eq!(eval(&mut h, "[an.currentTime, an.effect.getComputedTiming().progress, document.timeline.currentTime].join(' ')"), "250 0.25 100250");
+        assert!(h.has_frame_callbacks());
+        h.run_animation_frames(101_500.0);
+        assert_eq!(
+            eval(&mut h, "[an.currentTime, an.playState, an.effect.getComputedTiming().progress, el.getAnimations().length, log.join(',')].join(' ')"),
+            "1000 finished 1 1 ready 100000,finished true,finish 1000 true true true"
+        );
+        assert!(!h.has_frame_callbacks(), "a finished animation needs no frame");
+        // A later animation of the same property replaces the first; pause,
+        // seek, reverse, cancel and the errors.
+        assert_eq!(
+            eval(&mut h, "var t = function (f) { try { f(); return 'no'; } catch (e) { return e.name; } }; log = []; \
+                          an.onremove = function () { log.push('remove ' + an.replaceState); }; \
+                          var b = new Animation(new KeyframeEffect(el, {opacity: [1, 0]}, {duration: 400, fill: 'both', easing: 'steps(2, start)'}), document.timeline); \
+                          b.oncancel = function (e) { log.push('cancel ' + e.currentTime); }; b.finished.catch(function (e) { log.push('rejected ' + e.name); }); \
+                          var idle = b.playState; b.play(); b.pause(); var paused = [b.playState, b.pending].join(); b.currentTime = 100; b.playbackRate = 2; \
+                          [idle, paused, b.currentTime, b.playState, b.effect.getComputedTiming().progress, b.effect.getTiming().easing, \
+                           t(function () { new KeyframeEffect(el, [{offset: 1}, {offset: 0}]); }), t(function () { new KeyframeEffect(el, {opacity: 1}, {duration: -1}); }), \
+                           t(function () { new KeyframeEffect(el, null, {easing: 'bogus'}); }), t(function () { new KeyframeEffect({}, null); }), t(function () { Animation(); }), \
+                           t(function () { el.animate(null, {iterations: Infinity, duration: 10}).finish(); }), t(function () { new Animation(null, null).reverse(); }), \
+                           t(function () { el.animate([], {pseudoElement: 'x'}); }), new DocumentTimeline({originTime: 500}).currentTime <= document.timeline.currentTime - 500, \
+                           new KeyframeEffect(b.effect).getKeyframes().length, String(new KeyframeEffect(el, {opacity: 'bad'}).getKeyframes()[0].opacity)].join(' ')"),
+            "idle paused,true 100 paused 0.5 steps(2, start) TypeError TypeError TypeError TypeError TypeError InvalidStateError InvalidStateError SyntaxError true 2 undefined"
+        );
+        h.run_animation_frames(102_000.0);
+        h.run_animation_frames(102_100.0);
+        assert_eq!(eval(&mut h, "[an.replaceState, el.getAnimations().indexOf(an), b.playState, log.join(',')].join(' ')"), "removed -1 paused remove removed");
+        assert_eq!(eval(&mut h, "b.play(); b.finish(); var s = b.playState + ' ' + b.currentTime; b.reverse(); b.finished.catch(function (e) { log.push('rejected ' + e.name); }); b.cancel(); [s, b.playState, b.currentTime, b.playbackRate].join(' ')"), "finished 400 idle  -2");
+        h.run_animation_frames(102_200.0);
+        assert_eq!(eval(&mut h, "log.join(',')"), "remove removed,rejected AbortError,cancel null");
+        assert!(lines(&mut h).is_empty());
+    }
+
+    /// DOM §5 ranges and the `Selection` object.
+    #[test]
+    fn ranges_and_selection() {
+        let mut h = host();
+        h.lend_document(
+            browser_dom::parse_html(b"<!DOCTYPE html><body><div id=r><p id=a>hello <b id=b>bold</b> world</p><p id=c>second</p><p id=d>third</p></div></body>"),
+            false,
+            Default::default(),
+        );
+        assert_eq!(
+            eval(&mut h, "var $ = id => document.getElementById(id); var r = document.createRange(); var s = [r instanceof Range, r instanceof AbstractRange, r.startContainer === document, r.collapsed, r.commonAncestorContainer === document]; \
+                          var t = $('a').firstChild, bt = $('b').firstChild; r.setStart(t, 2); r.setEnd(bt, 2); s.push(r.toString(), r.collapsed, r.commonAncestorContainer.id, r.startOffset, r.endOffset); \
+                          r.setEnd(t, 1); s.push(r.startOffset, r.collapsed); r.selectNode($('c')); s.push(r.startContainer.id, r.startOffset, r.endOffset, r.toString()); \
+                          r.selectNodeContents($('a')); s.push(r.toString(), r.endOffset); r.collapse(true); s.push(r.collapsed, r.endOffset); \
+                          r.setStartBefore($('c')); r.setEndAfter($('d')); s.push(r.toString(), r.startOffset, r.endOffset, r.intersectsNode($('c')), r.intersectsNode($('a')), r.isPointInRange($('c'), 0), r.comparePoint($('a'), 0), r.comparePoint($('r'), 3)); \
+                          var o = new Range(); o.selectNode($('c')); s.push(r.compareBoundaryPoints(Range.START_TO_START, o), r.compareBoundaryPoints(Range.END_TO_END, o), r.compareBoundaryPoints(Range.START_TO_END, o), r.compareBoundaryPoints(Range.END_TO_START, o), Range.END_TO_START); s.join('|')"),
+            "true|true|true|true|true|llo bo|false|a|2|2|1|true|r|1|2|second|hello bold world|3|true|0|secondthird|1|3|true|false|true|-1|0|0|1|1|-1|3"
+        );
+        // Contents: clone, extract, delete, insert, surround; live
+        // boundary points.
+        assert_eq!(
+            eval(&mut h, "var x = document.createRange(); x.setStart(t, 2); x.setEnd(bt, 2); var copy = x.cloneContents(); var s2 = [copy.childNodes.length, copy.textContent, copy.lastChild.id, $('a').textContent]; \
+                          var live = x.cloneRange(); var taken = x.extractContents(); s2.push(taken.textContent, $('a').innerHTML, x.collapsed, x.startContainer.id, x.startOffset, live.collapsed + ':' + live.startOffset + ':' + live.endOffset); \
+                          var y = document.createRange(); y.selectNodeContents($('c')); var mark = document.createElement('u'); y.surroundContents(mark); s2.push($('c').innerHTML, y.toString(), y.startOffset, y.endOffset); \
+                          y.selectNodeContents($('d').firstChild); y.setStart($('d').firstChild, 2); y.insertNode(document.createElement('i')); s2.push($('d').innerHTML); \
+                          var z = document.createRange(); z.setStart($('r'), 1); z.setEnd($('r'), 3); $('r').insertBefore(document.createElement('hr'), $('a')); s2.push(z.startOffset, z.endOffset); \
+                          $('c').remove(); s2.push(z.startOffset, z.endOffset); z.deleteContents(); s2.push($('r').children.length, z.collapsed); \
+                          var f = document.createRange(); f.selectNodeContents($('r')); var frag = f.createContextualFragment('<td>x</td><b>y</b>'); s2.push(frag.childNodes.length, frag.firstChild.nodeName); \
+                          var st = new StaticRange({startContainer: t, startOffset: 0, endContainer: t, endOffset: 1}); s2.push(st instanceof StaticRange, st instanceof AbstractRange, st.collapsed, st.endOffset, f.getClientRects().length); \
+                          for (var g of [() => x.setStart(t, 99), () => x.selectNode(document), () => x.setStart(document.doctype, 0), () => x.compareBoundaryPoints(9, x), () => Range(), () => x.setStart(1, 0)]) { try { g(); s2.push('ok') } catch (e) { s2.push(e.name) } } s2.join('|')"),
+            "2|llo bo|b|hello bold world|llo bo|he<b id=\\\"b\\\">ld</b> world|true|a|1|false:2:0|<u>second</u>|second|0|1|th<i></i>ird|2|4|2|3|2|true|2|#text|true|true|false|1|0|IndexSizeError|InvalidNodeTypeError|InvalidNodeTypeError|NotSupportedError|TypeError|TypeError"
+        );
+        assert_eq!(
+            eval(&mut h, "var sel = getSelection(); var q = [sel instanceof Selection, sel === document.getSelection(), sel.rangeCount, sel.type, sel.anchorNode, sel.isCollapsed, String(sel)]; \
+                          var w = $('a').lastChild; sel.collapse(w, 1); q.push(sel.type, sel.rangeCount, sel.anchorOffset, sel.focusNode === w); sel.extend(w, 4); q.push(sel.type, String(sel), sel.direction); \
+                          sel.extend(w, 0); q.push(String(sel), sel.direction, sel.anchorOffset, sel.focusOffset, sel.getRangeAt(0).startOffset); sel.selectAllChildren($('a')); q.push(String(sel), sel.containsNode($('a').firstChild), sel.containsNode($('r'))); \
+                          sel.setBaseAndExtent(w, 3, w, 1); q.push(String(sel), sel.direction); sel.collapseToStart(); q.push(sel.anchorOffset, sel.isCollapsed); sel.removeAllRanges(); q.push(sel.rangeCount); \
+                          var nr = document.createRange(); nr.selectNode($('a')); sel.addRange(nr); q.push(sel.getRangeAt(0) === nr, sel.rangeCount); sel.removeRange(nr); q.push(sel.rangeCount); \
+                          for (var g of [() => sel.getRangeAt(0), () => sel.collapseToEnd(), () => sel.collapse(w, 99)]) { try { g(); q.push('ok') } catch (e) { q.push(e.name) } } q.join('|')"),
+            "true|true|0|None||true||Caret|1|1|true|Range|wor|forward| |backward|1|0|0|held world|true|false|wo|backward|1|true|0|true|1|0|IndexSizeError|InvalidStateError|IndexSizeError"
+        );
+        assert_eq!(lines(&mut h), Vec::<String>::new());
+    }
+
+    /// DOM §6: `NodeFilter`, `TreeWalker`, `NodeIterator`.
+    #[test]
+    fn tree_walkers_and_node_iterators() {
+        let mut h = host();
+        h.lend_document(
+            browser_dom::parse_html(b"<!DOCTYPE html><body><div id=r><p id=a>one<b id=b>two</b></p><!--c--><span id=s><i id=i></i></span><u id=u></u></div><em id=out></em></body>"),
+            false,
+            Default::default(),
+        );
+        assert_eq!(
+            eval(&mut h, "var r = document.getElementById('r'); var nm = n => n === null ? 'null' : n.id || n.nodeName; \
+                          var w = document.createTreeWalker(r, NodeFilter.SHOW_ELEMENT); var seen = []; var n; while ((n = w.nextNode())) seen.push(nm(n)); \
+                          seen.push(nm(w.currentNode), nm(w.previousNode()), nm(w.parentNode()), nm(w.parentNode()), nm(w.firstChild()), nm(w.nextSibling()), \
+                                    nm(w.nextSibling()), nm(w.previousSibling()), nm(w.lastChild()), nm(w.lastChild())); \
+                          [seen.join(','), w instanceof TreeWalker, w.root === r, w.whatToShow, w.filter, NodeFilter.SHOW_ALL, NodeFilter.FILTER_SKIP, typeof NodeFilter].join('|')"),
+            "a,b,s,i,u,u,i,s,r,a,s,u,s,i,null|true|true|1||4294967295|3|function"
+        );
+        // A filter: reject a subtree, skip an element; an object filter;
+        // all node types; a filter that walks is an InvalidStateError.
+        assert_eq!(
+            eval(&mut h, "var w2 = document.createTreeWalker(r, NodeFilter.SHOW_ELEMENT, n => n.id === 'a' ? NodeFilter.FILTER_REJECT : n.id === 's' ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_ACCEPT); \
+                          var s2 = []; while ((n = w2.nextNode())) s2.push(nm(n)); \
+                          var w3 = document.createTreeWalker(r, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_COMMENT, { acceptNode(n) { return 1; } }); var s3 = []; while ((n = w3.nextNode())) s3.push(n.nodeValue); \
+                          var w4 = document.createTreeWalker(r, 0xFFFFFFFF, () => { w4.nextNode(); return 1; }); var e4; try { w4.nextNode(); } catch (x) { e4 = x.name; } \
+                          var e5 = []; for (var f of [() => document.createTreeWalker(), () => document.createTreeWalker({}), () => document.createTreeWalker(r, 1, 5), () => { w.currentNode = null; }, \
+                                                      () => TreeWalker.prototype.nextNode.call({}), () => new TreeWalker()]) { try { f(); e5.push('ok') } catch (x) { e5.push(x.name) } } \
+                          w.currentNode = document.getElementById('out'); [s2.join(','), s3.join(','), e4, e5.join(','), nm(w.nextNode()), nm(w.currentNode)].join('|')"),
+            "i,u|one,two,c|InvalidStateError|TypeError,TypeError,TypeError,TypeError,TypeError,TypeError|null|out"
+        );
+        // NodeIterator, and a removal moving its reference.
+        assert_eq!(
+            eval(&mut h, "var it = document.createNodeIterator(r, NodeFilter.SHOW_ELEMENT); var s6 = [nm(it.referenceNode), it.pointerBeforeReferenceNode]; \
+                          s6.push(nm(it.nextNode()), nm(it.nextNode()), nm(it.nextNode()), nm(it.referenceNode), it.pointerBeforeReferenceNode, nm(it.previousNode()), it.pointerBeforeReferenceNode, nm(it.nextNode())); \
+                          document.getElementById('a').remove(); s6.push(nm(it.referenceNode), it.pointerBeforeReferenceNode, nm(it.nextNode()), nm(it.nextNode()), nm(it.nextNode()), nm(it.nextNode()), nm(it.previousNode())); \
+                          it.detach(); [s6.join(','), it instanceof NodeIterator, it.root === r, it.whatToShow].join('|')"),
+            "r,true,r,a,b,b,false,b,true,b,r,false,s,i,u,null,u|true|true|1"
+        );
+        assert_eq!(lines(&mut h), Vec::<String>::new());
     }
 
     /// A `<script>` a script inserts is prepared (HTML §4.12.1): an inline

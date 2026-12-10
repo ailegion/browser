@@ -151,7 +151,14 @@ where
         .maybe_clamp(node_min_size, node_max_size);
     let size = Size {
         width: clamped_size.width,
-        height: f32_max(clamped_size.height, aspect_ratio.map(|ratio| clamped_size.width / ratio).unwrap_or(0.0)),
+        // A height the styles (or the parent) gave stands: the aspect ratio only decides a
+        // height nothing else did (CSS Sizing 4 §5.1; a replaced box with both sizes set
+        // keeps them, whatever its ratio). Our change to the vendored taffy.
+        height: if known_dimensions.or(node_size).height.is_some() {
+            clamped_size.height
+        } else {
+            f32_max(clamped_size.height, aspect_ratio.map(|ratio| clamped_size.width / ratio).unwrap_or(0.0))
+        },
     };
     let size = size.maybe_max(padding_border.sum_axes().map(Some));
 

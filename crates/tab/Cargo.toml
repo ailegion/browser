@@ -33,3 +33,5 @@ tracing-subscriber.workspace = true
 # The web font test serves an installed font file.
 fontique.workspace = true
 read-fonts.workspace = true
+# The probe writes what it painted as a PNG.
+image = { workspace = true, features = ["png"] }

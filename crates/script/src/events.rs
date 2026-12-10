@@ -1580,6 +1580,13 @@ pub(crate) fn synthetic_click(element: NodeId, context: &mut Context) -> JsResul
 
 // ----- dispatch -----
 
+/// `dispatch` at the target a script object stands for (a node, the
+/// window, an `EventTarget` object), the event's `isTrusted` kept.
+pub(crate) fn dispatch_at_object(event: &JsObject, target: &JsObject, context: &mut Context) -> JsResult<bool> {
+    let target_ref = this_target(&JsValue::from(target.clone()), context)?;
+    dispatch(event, target_ref, Some(target), context)
+}
+
 /// The DOM's dispatch: capture down the path, at the target, bubble up
 /// when the event bubbles. `this` is the object a plain target is
 /// dispatched on. Returns whether the default action may proceed

@@ -2531,11 +2531,263 @@ remaining lists as they stand.
         `overlay_scrollbars_show_when_used_and_fade`. Paint snapshot
         `01-text-and-boxes` differs by 526 pixels (no difference
         visible to the eye); the baseline was not replaced.
-        Open: Wikipedia's `jquery` module throws at start in our
-        engine ("TypeError: cannot convert 'null' or 'undefined' to
-        object", load.php bundle line 544 column 341), so nothing
-        built on it runs (the Tools menu's "Edit interlanguage links"
-        is one thing missing for it). The statement was not found yet.
+        Wikipedia's `jquery` module threw at start: jQuery's start-up
+        test calls `document.implementation.createHTMLDocument("")`
+        and there was no `document.implementation`. Fixed by the next
+        entry (the module runs; checked on the live page).
+
+        ROAD TO YOUTUBE (2026-12-10, owner's direction: "continue
+        until you make things work on most sites - goal is to reach
+        youtube in working state ... take decisions ... write/mark
+        decisions taken in docs"; the owner is away, so every decision
+        below was taken alone). Method: load the live page in the tab
+        probe, read each console error at its source line, build what
+        is missing as the standards have it, test, repeat.
+        Decision: YouTube serves engines without native shadow DOM its
+        own polyfill (`webcomponents-sd.js`, ShadyDOM/ShadyCSS). That
+        path is taken first: the DOM the polyfill needs is built;
+        native shadow DOM stays its own roadmap line.
+        Built so far:
+        - DOCUMENTS OTHER THAN THE PAGE'S (`crates/dom/src/
+          documents.rs`, `crates/script/src/documents.rs`). Such a
+          document is a `NodeKind::Document` node in the page's arena
+          that is not its root: one id space, so moving a node between
+          documents is an ordinary insertion. A node's node document
+          is kept beside the tree, only for nodes whose document is
+          not the page's (`node_document`, `adopt_subtree`; an
+          insertion adopts into the parent's document; a clone is of
+          its original's). Nothing in such a document is styled, laid
+          out, fetched or run (every hook asks "connected to the
+          page's root"); an `<img>` in one loads nothing until it is
+          adopted into the page. Script: `document.implementation`
+          (`DOMImplementation`: `createHTMLDocument`,
+          `createDocument`, `createDocumentType`, `hasFeature`),
+          `XMLDocument`, `Document.importNode` (boolean or
+          `{selfOnly}`), `adoptNode`, `doctype`, `DOMParser`
+          (`text/html` through html5ever with scripting off; the four
+          XML types through `roxmltree`, a not well-formed text gives
+          a `<parsererror>` root in Firefox's namespace). For such a
+          document `URL`/`documentURI` (`about:blank`, the page's URL
+          for `DOMParser`), `readyState` "complete", `characterSet`
+          "UTF-8", `compatMode`, `title` (get and set), `cookie`
+          (empty, setting does nothing), `contentType`, `location` and
+          `defaultView` (null), `baseURI` and URL-reflecting
+          attributes (`a.href`, `base.href`, the reflected URL
+          attributes) from its own `<base>` and URL, `ownerDocument`,
+          `isConnected`, `createElement` (as given and in no
+          namespace in an XML document), `tagName` (not upper-cased
+          in an XML document).
+          Decisions: `roxmltree` 0.21 added as a workspace dependency
+          (pure Rust, no dependencies, already in the tree through
+          the SVG stack). `location`, `defaultView` and `contentType`
+          of such a document are own properties of its wrapper, not
+          prototype accessors.
+          Not as browsers: an XML doctype is not kept by `DOMParser`
+          (`roxmltree` drops it) and CDATA arrives as text; the
+          members that are own properties of `document`
+          (`activeElement`, `currentScript`, `styleSheets`, ...) do
+          not exist on such a document; `forms`, `fonts`,
+          `getElementsByName`, `scrollingElement` and the geometry
+          members answer for the page; `new Document()` is still an
+          "Illegal constructor"; `adoptedCallback` (17g) is not fired;
+          a template's contents are owned by the document of the
+          template, not by a separate inert document.
+        - `getAttribute`/`hasAttribute` match the qualified name
+          (`xlink:href` finds a prefixed attribute; `href` no longer
+          finds `xlink:href`). `setAttribute`/`removeAttribute`/
+          `toggleAttribute` still match by local name.
+        - `createElement` takes DOM's "valid element local name"
+          (`_`, `:x`, a letter followed by anything but white space,
+          U+0000, `/`, `>`); it rejected `_`, which threw in
+          Wikipedia's VisualEditor start-up.
+        - DOM §6 TRAVERSAL (`crates/script/src/traversal.rs`):
+          `NodeFilter` (the constants), `TreeWalker`, `NodeIterator`,
+          `createTreeWalker`, `createNodeIterator`; the standard's
+          algorithms; a `NodeIterator`'s position is kept with the
+          tree so a removal moves it (the pre-removing steps, in
+          `Document::detach`).
+        - `crates/script/src/platform.rs`: `CharacterData`
+          `substringData`/`appendData`/`insertData`/`deleteData`/
+          `replaceData`, `Text.splitText` and `wholeText`;
+          `ProcessingInstruction` and `CDATASection` (a text node
+          marked as one; `nodeType` 4) with
+          `createProcessingInstruction`/`createCDATASection`;
+          `document.images`/`embeds`/`plugins`/`links`/`scripts`/
+          `anchors`; `document.visibilityState` ("visible"; "hidden"
+          for a document with no view) and `hidden`;
+          `performance.timing` and `performance.navigation`.
+          Not as browsers: a tab in the background still says
+          "visible" and no `visibilitychange` fires (the shell does
+          not tell a tab it is hidden); `performance.timing`'s
+          network milestones all equal `navigationStart` (the tab
+          passes no network timings), `navigation.type` is always 0.
+        Tests: script `other_documents`,
+        `tree_walkers_and_node_iterators`, `platform_members`.
+
+        ROAD TO YOUTUBE, second part (2026-12-10, same direction, the
+        owner away; every decision taken alone).
+        Where the site stands in the tab probe (800x600): the home
+        page, the search results page (titles, channel pictures,
+        descriptions, thumbnails, more results on scroll) and the
+        watch page (masthead with the logo, the player with its
+        controls) are drawn. The player says "Your browser can't play
+        this video": nothing decodes video or audio here. A load
+        takes 15-25 s in the probe (script speed).
+        Built:
+        - DOM §5 `Range`, `StaticRange` and the `Selection` object
+          (`crates/script/src/range.rs`); class `toString` of the
+          interfaces.
+        - MEDIA ELEMENTS WITH NO DECODER (`crates/script/src/
+          mediael.rs`): every member of `HTMLMediaElement` and
+          `HTMLVideoElement`, `MediaError`, `TimeRanges`,
+          `TextTrackList`, `TextTrack`. `canPlayType` answers the
+          empty string; the resource selection algorithm ends in
+          `MEDIA_ERR_SRC_NOT_SUPPORTED` and the `error` event;
+          `play()` is rejected with `NotSupportedError`. This is what
+          the standard has for a browser that cannot play a resource;
+          it is not playback.
+        - INLINE SVG IS DRAWN. Decision: the page's cascade computes
+          the SVG paint properties (15 new longhands in `crates/style`:
+          `fill`, `stroke`, `fill-opacity`, `stroke-opacity`,
+          `stroke-width`, `fill-rule`, `clip-rule`, `stroke-linecap`,
+          `stroke-linejoin`, `stroke-miterlimit`, `stroke-dasharray`,
+          `stroke-dashoffset`, `text-anchor`, `stop-color`,
+          `stop-opacity`; presentation attributes are presentational
+          hints); the box builder makes an `<svg>` in the SVG
+          namespace a replaced box (`inline-svg:<node>`, the viewBox
+          ratio as its intrinsic ratio, 300x150 with no viewBox);
+          after layout the subtree is written out with the computed
+          values as attributes, for the box's size, and decoded by the
+          SVG image path already there (`crates/paint/src/
+          inline_svg.rs`), kept by a hash of the markup.
+          SKIPPED (not as browsers): a CSS `transform` on an element
+          inside the `<svg>` (the attribute works); `overflow:
+          visible` on the `<svg>` still clips; a `<style>` inside the
+          `<svg>` is not one of the page's sheets (it is kept for the
+          SVG renderer and wins over the page's rules);
+          `paint-order`, `vector-effect`, the marker properties and
+          the other SVG properties are not properties here;
+          `<foreignObject>` is dropped; an `<svg>` with only a viewBox
+          in a shrink-to-fit place takes 100% width; shape geometry
+          for scripts stays 19l.
+        - Vendored taffy, leaf sizing: a height the styles or the
+          parent give stands, and the aspect ratio only decides a
+          height nothing else did (a replaced box with both sizes set
+          was stretched to its ratio). This also holds for `<img>`.
+        - `text-overflow: ellipsis`: the text fits the line width it
+          was broken for when that is within 1.5 px of the rounded
+          box (whole-pixel boxes, 19n, cut labels that fitted).
+          SKIPPED: the cause is 19n; this is a tolerance, not the
+          fractional layout browsers have.
+        - `document.all`: an `HTMLCollection` of every element.
+          SKIPPED: it is truthy and `typeof` gives "object" (the
+          engine has no `[[IsHTMLDDA]]`), it is not an
+          `HTMLAllCollection` and cannot be called.
+        - A clone made inside a template's contents, or in a document
+          that is not the page's, is not upgraded to a custom element
+          (`Document::in_template_contents`; the contents of each
+          template are noted when made).
+        - SCRIPT RECURSION. Decision: the engine's defaults (512
+          nested calls, 10240 stack values) threw `RuntimeLimitError`
+          in the site's renderer. A tab thread now has a 256 MiB
+          stack (reserved address space only) and tells the script
+          crate so (`allow_deep_recursion`): 10 000 nested calls and
+          1 048 576 stack values there. Any other thread keeps the
+          engine's defaults. The probe does the same when
+          `RUST_MIN_STACK` is at least that.
+        - WEB ANIMATIONS, THE TIMING MODEL (`crates/script/src/
+          animations.rs`): `AnimationTimeline`, `DocumentTimeline`,
+          `document.timeline`, `Animation` (play, pause, finish,
+          cancel, reverse, `updatePlaybackRate`, `persist`, seeking,
+          `startTime`, `playbackRate`, the pending tasks that become
+          ready at the next frame, `ready`/`finished`, `playState`,
+          `replaceState`, `onfinish`/`oncancel`/`onremove`),
+          `AnimationEffect` (`getTiming`, `getComputedTiming`,
+          `updateTiming`: phases, iterations, directions, fill modes,
+          `linear`, the cubic-bezier keywords and function, `steps()`
+          and `linear()` easing), `KeyframeEffect` (both keyframe
+          forms, offsets, per-keyframe easing and composite,
+          `getKeyframes`, `setKeyframes`, the copy constructor,
+          `pseudoElement`), `AnimationPlaybackEvent`,
+          `Element.animate`, `getAnimations` on elements, the
+          document and shadow roots, the removal of replaced
+          animations. A frame runs "update animations and send
+          events" before the frame callbacks, and an animation that
+          is running asks for frames.
+          SKIPPED: THE ANIMATED VALUES ARE NOT APPLIED. Nothing an
+          animation does changes a computed style or what is drawn;
+          `commitStyles()` writes nothing; there are no CSS
+          animations or transitions (so no `CSSAnimation`,
+          `CSSTransition`, and `getAnimations` never lists one). That
+          needs an animation stage in `crates/style` and is its own
+          item. Also not built: scroll and view timelines,
+          `iterationComposite`, `rangeStart`/`rangeEnd`,
+          `overallProgress`.
+        - The `Accept` header of a navigation no longer claims
+          `image/avif` (it was sent, and nothing here decodes AVIF,
+          plan/05 "Explicitly out of scope"). The site builds its
+          pages with AVIF thumbnail addresses for a client that says
+          so; every thumbnail failed to decode. It now sends
+          `text/html,application/xhtml+xml,application/xml;q=0.9,
+          image/webp,image/apng,*/*;q=0.8`.
+        Found and not built (each stops something on the site):
+        - `Intl.NumberFormat` of the engine: `format(NaN)` and
+          `format(Infinity)` throw a `RangeError`, the `percent` and
+          `scientific` results are wrong, `currency` throws
+          "unimplemented", there is no `formatToParts`. Line 15
+          (`Intl`) owns it; the site's hover preview hits the throw.
+        - `<canvas>`: `getContext` does not exist. The site's
+          animation library stops at start-up on it (Phase 5 "Canvas
+          2D").
+        - Three `Polymer::Attributes: couldn't decode Array as JSON`
+          warnings on the results page; cause not found.
+        - Hovering a thumbnail starts the preview player; in the
+          probe that pointer move took 69 s of script.
+        - PLAYBACK. plan/05 has video decoding out of scope ("no
+          production pure-Rust decoder exists"). The watch page
+          cannot work without it. Not started.
+          Crates looked at on docs.rs (2026-12-10; manifests and
+          READMEs only, no source read, nothing added to the
+          workspace):
+          `rust_h264` 0.6.1 (MIT OR Apache-2.0): H.264 decoder, no
+          dependencies, no build script; Baseline, Main, High, High
+          10, High 4:2:2; 199 of 204 JVT vectors; AVCC parsing;
+          whether it has `unsafe` or assembly was not checked.
+          `rusty_h264-decoder` 0.17.4 (BSD-2-Clause): safe Rust with
+          default features off; CABAC High 8x8 residual not done.
+          `rav1d-safe` 0.7.0: AV1, safe Rust by default, but the
+          licence is AGPL-3.0 or commercial, and `cc` and `nasm-rs`
+          are build dependencies (unused by default). The licence is
+          the owner's call.
+          `rav1d` 1.1.0 (BSD-2-Clause): assembly on by default, C API
+          first, `cc`/`nasm-rs` build dependencies.
+          `symphonia` 0.6.1 (MPL-2.0): AAC-LC and ISO MP4 behind
+          features, pure Rust; no Opus, no HE-AAC.
+          No pure-Rust VP9 or Opus decoder was found.
+          `cpal` 0.18.2 (audio output): on Windows the `windows`
+          crate only; on Linux it links ALSA, a C library, which the
+          crate rule does not allow.
+          What playback needs beyond a decoder: Media Source
+          Extensions (`MediaSource`, `SourceBuffer`), a fragmented
+          MP4 reader, audio output, audio/video sync, frames into
+          the painter, the media element's states and events. Also
+          seen: the site's requests to its video hosts are answered
+          403 here; why is not known.
+          OPEN FOR THE OWNER: whether video comes into scope with
+          `rust_h264` + `symphonia` (H.264 and AAC only), and the
+          audio output on Linux.
+        - `.cargo/config.toml` (new): `RUST_MIN_STACK` of 16 MiB for
+          what cargo runs. Creating a script host takes about 1.9 MiB
+          of native stack in a debug build (measured: over 1.7 MiB
+          of it before any module added in this part), and the tab
+          test `focus_fragment_and_find_reach_into_scrollers`
+          overflowed a 2 MiB test thread. What takes that much was
+          not found. The browser's tab threads set their own size.
+        Tests: script `media_elements_without_decoders`,
+        `document_all_and_clones_in_template_contents`,
+        `web_animations_timing_model`; paint
+        `inline_svg_is_drawn_with_the_pages_cascade`; layout, the
+        text-overflow test's new flex-column case.
 
         SKIPPED after block 3:
         - CSS nesting: the engine has none, so a nested rule is not

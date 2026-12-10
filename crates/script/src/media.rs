@@ -151,7 +151,19 @@ fn attribute(id: NodeId, name: &str, context: &mut Context) -> JsResult<Option<S
 }
 
 /// A URL attribute's value parsed against the document base URL.
-fn resolve(raw: &str, context: &mut Context) -> JsResult<Option<Url>> {
+fn resolve(id: NodeId, raw: &str, context: &mut Context) -> JsResult<Option<Url>> {
+    // An element of a document other than the page's: that document's.
+    let other = {
+        let shared = dom(context)?;
+        let dom = shared.borrow();
+        (!dom.doc.in_page_document(id)).then(|| dom.doc.node_base_url(id))
+    };
+    if let Some(base) = other {
+        return Ok(match base {
+            Some(base) => base.join(raw).ok(),
+            None => Url::parse(raw).ok(),
+        });
+    }
     Ok(match crate::fetch::api_base_url(context)? {
         Some(base) => base.join(raw).ok(),
         None => Url::parse(raw).ok(),
@@ -177,7 +189,7 @@ fn get(this: &JsValue, _: &[JsValue], at: &(usize, usize), context: &mut Context
     Ok(match TABLES[at.0][at.1].1 {
         Member::Url(name) => match attribute(id, name, context)? {
             None => js_str(""),
-            Some(raw) => js_str(&resolve(&raw, context)?.map_or(raw, |u| u.to_string())),
+            Some(raw) => js_str(&resolve(id, &raw, context)?.map_or(raw, |u| u.to_string())),
         },
         Member::Text(name) => js_str(&attribute(id, name, context)?.unwrap_or_default()),
         Member::Flag(name) => attribute(id, name, context)?.is_some().into(),
@@ -197,7 +209,7 @@ fn get(this: &JsValue, _: &[JsValue], at: &(usize, usize), context: &mut Context
         },
         Member::Part(part) => {
             let url = match attribute(id, "href", context)? {
-                Some(raw) => resolve(&raw, context)?,
+                Some(raw) => resolve(id, &raw, context)?,
                 None => None,
             };
             use url::quirks as q;
@@ -255,7 +267,7 @@ fn set(this: &JsValue, args: &[JsValue], at: &(usize, usize), context: &mut Cont
         Member::Part(part) => {
             let value = text(context)?;
             let Some(mut url) = (match attribute(id, "href", context)? {
-                Some(raw) => resolve(&raw, context)?,
+                Some(raw) => resolve(id, &raw, context)?,
                 None => None,
             }) else {
                 return Ok(JsValue::undefined());

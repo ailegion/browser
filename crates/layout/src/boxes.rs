@@ -1400,6 +1400,50 @@ impl BoxBuilder<'_> {
             .is_some_and(|e| e.name.ns == ns!(html) && e.name.local == local_name!("img"))
     }
 
+    /// An `<svg>` element in the SVG namespace: a replaced box, drawn by
+    /// the painter from its subtree.
+    fn is_inline_svg(&self, id: NodeId) -> bool {
+        self.doc
+            .element(id)
+            .is_some_and(|e| e.name.ns == ns!(svg) && e.name.local == local_name!("svg"))
+    }
+
+    /// The replaced box of an inline `<svg>` (CSS Images 3 §5.1, SVG 2
+    /// §8.2): its `width` and `height` are the properties (the attributes
+    /// are presentational hints); the `viewBox` gives the aspect ratio.
+    /// With a ratio and no size it is as wide as its containing block;
+    /// with neither, 300 by 150. The image is named after the node; the
+    /// tab draws it for the size the box gets.
+    fn build_inline_svg(&self, id: NodeId, style: Arc<ComputedStyle>) -> BoxNode {
+        use browser_style::ComputedSize;
+        let view_box = self.doc.element(id).and_then(|e| e.attr("viewBox")).and_then(|v| {
+            let n: Vec<f32> = v.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|s| !s.is_empty()).map(|s| s.parse::<f32>()).collect::<Result<_, _>>().ok()?;
+            (n.len() == 4 && n[2] > 0.0 && n[3] > 0.0).then(|| (n[2], n[3]))
+        });
+        let auto_width = matches!(style.width, ComputedSize::Auto);
+        let auto_height = matches!(style.height, ComputedSize::Auto);
+        let style = match view_box {
+            Some(_) if auto_width && auto_height => {
+                let mut s = ComputedStyle::clone(&style);
+                s.width = ComputedSize::Percent(100.0);
+                Arc::new(s)
+            }
+            None if auto_width || auto_height => {
+                let mut s = ComputedStyle::clone(&style);
+                if auto_width {
+                    s.width = ComputedSize::Px(300.0);
+                }
+                if auto_height {
+                    s.height = ComputedSize::Px(150.0);
+                }
+                Arc::new(s)
+            }
+            _ => style,
+        };
+        let source = Url::parse(&format!("inline-svg:{}", browser_dom::node_key(id))).ok().map(ImageSource::Url);
+        BoxNode::new(BoxKind::Image { source, intrinsic: view_box }, Some(id), style)
+    }
+
     /// What kind of form control an element is, if any.
     fn control_kind(&self, id: NodeId) -> Option<ControlKind> {
         let e = self.doc.element(id)?;
@@ -1664,6 +1708,9 @@ impl BoxBuilder<'_> {
                 }
             }
             return b;
+        }
+        if self.is_inline_svg(id) {
+            return self.build_inline_svg(id, style);
         }
         if self.is_image(id) {
             // An `<img>` with image state shows its current request, at its
@@ -2174,6 +2221,7 @@ impl BoxBuilder<'_> {
             return InlineKind::Break;
         }
         let atomic = self.is_image(id)
+            || self.is_inline_svg(id)
             || matches!(style.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable)
             || element.is_some_and(|e| {
                 e.name.ns == ns!(html)

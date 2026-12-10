@@ -553,6 +553,11 @@ pub(crate) struct TabState {
     /// A change the engine could not be told about (it was lent to a
     /// script): it builds every box at its next layout.
     box_changes_unknown: bool,
+    /// What is drawn for each inline `<svg>` (`browser_paint::
+    /// refresh_inline_svgs`), and whether the tree, a style or the layout
+    /// changed since.
+    inline_svgs: browser_paint::InlineSvgs,
+    inline_svgs_stale: bool,
     scene: Scene,
     /// The view lent to scripts: the viewport and what it needs to lay
     /// out; its caches live on between runs.
@@ -940,6 +945,8 @@ impl TabState {
             layouts: 0,
             perf: BatchPerf::default(),
             box_changes_unknown: false,
+            inline_svgs: browser_paint::InlineSvgs::new(),
+            inline_svgs_stale: true,
             scene: Scene::new(),
             view: View::default(),
             window_size: (viewport.width, viewport.height),
@@ -3213,6 +3220,7 @@ impl TabState {
         let pseudos = self.sync_pseudos();
         self.perf.restyle += started.elapsed();
         self.perf.partial_restyles += 1;
+        self.inline_svgs_stale = true;
         self.perf.styled += result.styled;
         // The boxes of the restyled elements are built again at the next
         // layout, even when only paint changed (they carry the styles).
@@ -3280,6 +3288,7 @@ impl TabState {
         let pseudos = self.sync_pseudos();
         self.perf.restyle += started.elapsed();
         self.perf.partial_restyles += 1;
+        self.inline_svgs_stale = true;
         self.perf.styled += r.styled;
         // The boxes to build again: the restyled elements, those whose
         // attributes changed (a `src`, a `colspan`, a control's value),
@@ -4070,6 +4079,8 @@ impl TabState {
     /// the decoded ones, the fetched and failed URLs, the deferred fetches.
     fn reset_images(&mut self) {
         self.images = ImageStore::new();
+        self.inline_svgs.clear();
+        self.inline_svgs_stale = true;
         self.image_sizes = ImageSizeMap::default();
         self.fetched_images.clear();
         self.failed_images.clear();
@@ -4091,6 +4102,8 @@ impl TabState {
         if from_parser {
             let wanted = &self.wanted_images;
             self.images.retain(|u| wanted.contains(u));
+            self.inline_svgs.clear();
+            self.inline_svgs_stale = true;
             self.image_sizes = ImageSizeMap(Arc::new(self.images.sizes()));
         } else {
             self.reset_images();
@@ -4830,7 +4843,7 @@ impl TabState {
     fn console_line(&mut self, line: ConsoleLine) {
         let level = match line.level {
             ConsoleLevel::Warn | ConsoleLevel::Error => {
-                tracing::warn!(tab = self.id.0, "console: {}", line.text);
+                tracing::warn!(tab = self.id.0, source = line.source.as_deref().unwrap_or(""), "console: {}", line.text);
                 if line.level == ConsoleLevel::Warn { browser_ipc_types::ConsoleLevel::Warn } else { browser_ipc_types::ConsoleLevel::Error }
             }
             ConsoleLevel::Log | ConsoleLevel::Info => {
@@ -5934,6 +5947,7 @@ impl TabState {
         if !settled.is_empty() {
             self.note_box_changes(&settled, &[]);
         }
+        self.inline_svgs_stale = true;
         let Some(doc) = &self.doc else { return };
         let started = std::time::Instant::now();
         let stylist = self.stylist();
@@ -5994,6 +6008,7 @@ impl TabState {
         );
         self.layout = Some(tree);
         self.view_rects_stale = true;
+        self.inline_svgs_stale = true;
         self.after_layout();
         self.fetch_web_fonts();
     }
@@ -6002,6 +6017,7 @@ impl TabState {
     /// the scroll offsets as the tree applied them, find matches and the
     /// focus ring and caret placed again.
     fn after_layout(&mut self) {
+        self.inline_svgs_stale = true;
         self.sync_scrolls_after_layout();
         self.after_layout_images();
         if self.find.is_some() {
@@ -6014,6 +6030,14 @@ impl TabState {
     }
 
     fn repaint(&mut self) {
+        // The inline `<svg>` boxes are drawn for the sizes the layout gave
+        // them, again when the tree, a style or the layout changed.
+        if self.inline_svgs_stale {
+            self.inline_svgs_stale = false;
+            if let (Some(doc), Some(tree)) = (&self.doc, &self.layout) {
+                browser_paint::refresh_inline_svgs(doc, &self.styles, tree, &mut self.images, &mut self.inline_svgs);
+            }
+        }
         let Some(tree) = &self.layout else { return };
         let options = PaintOptions {
             scroll_x: self.scroll_x,
@@ -6337,6 +6361,8 @@ mod tests {
         messages: Arc<Mutex<Vec<TabToShell>>>,
         /// How many frames the tab has sent.
         frames: Arc<std::sync::atomic::AtomicUsize>,
+        /// The last frame the tab sent (the probe writes it as a picture).
+        last_frame: Arc<Mutex<Option<Scene>>>,
         /// Scroll animations complete within each `pump` (the default);
         /// off, a test steps them itself.
         instant_scroll: bool,
@@ -6384,9 +6410,12 @@ mod tests {
             let sink_messages = messages.clone();
             let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let sink_frames = frames.clone();
+            let last_frame = Arc::new(Mutex::new(None));
+            let sink_last = last_frame.clone();
             let output: Arc<OutputSink> = Arc::new(Box::new(move |_, out| match out {
                 TabOutput::Message(m) => sink_messages.lock().expect("lock").push(m),
-                TabOutput::Frame(_) => {
+                TabOutput::Frame(scene) => {
+                    *sink_last.lock().expect("lock") = Some(scene);
                     sink_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }));
@@ -6401,6 +6430,7 @@ mod tests {
                 net_events,
                 messages,
                 frames,
+                last_frame,
                 instant_scroll: true,
             };
             h.state.handle_shell(ShellToTab::Navigate { url });
@@ -11489,6 +11519,11 @@ mod tests {
             Ok(u) => Url::parse(&u).expect("probe url"),
             Err(_) => server.url("/page"),
         };
+        // As the tab thread does; the probe must then be run with
+        // `RUST_MIN_STACK` of at least `DEEP_STACK_BYTES`.
+        if std::env::var("RUST_MIN_STACK").ok().and_then(|v| v.parse::<usize>().ok()).is_some_and(|v| v >= browser_script::DEEP_STACK_BYTES) {
+            browser_script::allow_deep_recursion();
+        }
         let started = std::time::Instant::now();
         let mut h = Harness::start(url);
         let deadline = started + std::time::Duration::from_secs(180);
@@ -11536,6 +11571,59 @@ mod tests {
             browser_platform::mib(browser_platform::heap_live()),
             browser_platform::mib(browser_platform::heap_peak()),
         );
+        // `BROWSER_PROBE_SETTLE_MS` keeps the page running after its load
+        // (what it fetches and builds afterwards); `BROWSER_PROBE_PNG`
+        // writes what is painted then to a file.
+        if let Some(ms) = std::env::var("BROWSER_PROBE_SETTLE_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < until {
+                h.pump();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            eprintln!("settled: nodes {}, layouts {}", h.state.doc.as_ref().map_or(0, |d| d.node_count()), h.state.layouts);
+        }
+        // `BROWSER_PROBE_JS` names a file of script to evaluate in the
+        // page then; its result is printed.
+        if let Ok(path) = std::env::var("BROWSER_PROBE_JS") {
+            let src = std::fs::read_to_string(&path).expect("probe js");
+            h.state.sync_document_info();
+            let mut out = None;
+            h.state.with_script(|host| out = Some(host.eval_to_string(&src)));
+            h.state.after_script();
+            h.pump();
+            eprintln!("probe js: {:?}", out);
+            // `BROWSER_PROBE_JS2`: a second script, three seconds later
+            // (what the first one started has had time to finish).
+            if let Ok(path) = std::env::var("BROWSER_PROBE_JS2") {
+                let src = std::fs::read_to_string(&path).expect("probe js 2");
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while std::time::Instant::now() < until {
+                    h.pump();
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                h.state.sync_document_info();
+                let mut out = None;
+                h.state.with_script(|host| out = Some(host.eval_to_string(&src)));
+                h.state.after_script();
+                h.pump();
+                eprintln!("probe js: {:?}", out);
+            }
+        }
+        if let Ok(path) = std::env::var("BROWSER_PROBE_PNG") {
+            h.state.repaint();
+            let (w, ht) = (h.state.viewport.width as u32, h.state.viewport.height as u32);
+            let scene = h.last_frame.lock().expect("lock").take().unwrap_or_default();
+            match browser_paint::render_offscreen(&scene, w, ht, vello::peniko::Color::WHITE) {
+                Some(pixels) => {
+                    let mut png = Vec::new();
+                    let enc = image::codecs::png::PngEncoder::new(&mut png);
+                    image::ImageEncoder::write_image(enc, &pixels, w, ht, image::ExtendedColorType::Rgba8).expect("png");
+                    std::fs::write(&path, png).expect("probe png");
+                    eprintln!("painted {w}x{ht} to {path}");
+                }
+                None => eprintln!("no GPU adapter: nothing painted to {path}"),
+            }
+        }
         for _ in 0..2 {
             let t = std::time::Instant::now();
             h.state.restyle_all();

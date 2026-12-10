@@ -93,6 +93,14 @@ impl Document {
         self.scripts.started.insert(id);
     }
 
+    /// A fragment's `<script>` made by `createContextualFragment` (DOM
+    /// Parsing §7.1): not started, with no parser, so it runs when it is
+    /// inserted.
+    pub fn reset_script(&mut self, id: NodeId) {
+        self.scripts.started.remove(&id);
+        self.scripts.parser.remove(&id);
+    }
+
     /// Whether the HTML parser made the element.
     pub fn is_parser_script(&self, id: NodeId) -> bool {
         self.scripts.parser.contains(&id)

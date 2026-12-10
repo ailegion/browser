@@ -628,6 +628,28 @@ fn reflect_get(this: &JsValue, _: &[JsValue], index: &usize, context: &mut Conte
     Ok(match kind {
         Kind::Text | Kind::NullEmpty => js_str(value.as_deref().unwrap_or_default()),
         Kind::Flag => value.is_some().into(),
+        // An element of a document other than the page's resolves
+        // against that document's base URL and URL.
+        Kind::Url | Kind::UrlOrDocument | Kind::BaseHref if !crate::dom::dom(context)?.borrow().doc.in_page_document(id) => {
+            let (base, url) = {
+                let shared = crate::dom::dom(context)?;
+                let dom = shared.borrow();
+                (dom.doc.node_base_url(id), dom.doc.node_document_url(id))
+            };
+            let join = |base: &Option<url::Url>, raw: &str| match base {
+                Some(b) => b.join(raw).ok(),
+                None => url::Url::parse(raw).ok(),
+            };
+            let text = |u: &Option<url::Url>| u.as_ref().map_or_else(|| "about:blank".to_owned(), |u| u.to_string());
+            match (kind, value) {
+                (Kind::UrlOrDocument, None) => js_str(&text(&url)),
+                (Kind::UrlOrDocument, Some(raw)) if raw.is_empty() => js_str(&text(&url)),
+                (Kind::BaseHref, None) => js_str(&text(&base)),
+                (Kind::BaseHref, Some(raw)) => js_str(&join(&url, &raw).map_or(raw, |u| u.to_string())),
+                (_, Some(raw)) => js_str(&join(&base, &raw).map_or(raw, |u| u.to_string())),
+                (_, None) => js_str(""),
+            }
+        }
         Kind::Url => match value {
             None => js_str(""),
             Some(raw) => js_str(&resolve(&raw, context)?.map_or(raw, |u| u.to_string())),

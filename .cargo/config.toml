@@ -1,0 +1,7 @@
+# Threads the standard library starts without a size of their own (the
+# test harness's threads above all) get 16 MiB of stack. Creating a script
+# host takes about 1.9 MiB of native stack in a debug build, which is all
+# of a default 2 MiB test thread. The browser's own tab threads set their
+# size themselves (crates/tab/src/lib.rs).
+[env]
+RUST_MIN_STACK = "16777216"

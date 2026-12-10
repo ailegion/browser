@@ -2755,6 +2755,21 @@ longhands! {
     GridRowEnd: "grid-row-end" => crate::grid::GridLine, false;
     GridColumnStart: "grid-column-start" => crate::grid::GridLine, false;
     GridColumnEnd: "grid-column-end" => crate::grid::GridLine, false;
+    Fill: "fill" => crate::svg::SvgPaintValue, true;
+    Stroke: "stroke" => crate::svg::SvgPaintValue, true;
+    FillOpacity: "fill-opacity" => f32, true;
+    StrokeOpacity: "stroke-opacity" => f32, true;
+    StrokeWidth: "stroke-width" => LengthPercentage, true;
+    FillRule: "fill-rule" => crate::svg::FillRule, true;
+    ClipRule: "clip-rule" => crate::svg::FillRule, true;
+    StrokeLinecap: "stroke-linecap" => crate::svg::StrokeLinecap, true;
+    StrokeLinejoin: "stroke-linejoin" => crate::svg::StrokeLinejoin, true;
+    StrokeMiterlimit: "stroke-miterlimit" => f32, true;
+    StrokeDasharray: "stroke-dasharray" => crate::svg::DashArray, true;
+    StrokeDashoffset: "stroke-dashoffset" => LengthPercentage, true;
+    TextAnchor: "text-anchor" => crate::svg::TextAnchor, true;
+    StopColor: "stop-color" => Color, false;
+    StopOpacity: "stop-opacity" => f32, false;
 }
 
 /// `border-spacing`: the horizontal and vertical spacing (one value for
@@ -3123,6 +3138,21 @@ fn parse_longhand<'i>(id: PropertyId, input: &mut Parser<'i, '_>) -> Result<Prop
         PropertyId::RowGap => P::RowGap(parse_gap_value(input)?),
         PropertyId::ColumnGap => P::ColumnGap(parse_gap_value(input)?),
         PropertyId::Opacity => P::Opacity(parse_opacity(input)?),
+        PropertyId::Fill => P::Fill(crate::svg::parse_paint(input)?),
+        PropertyId::Stroke => P::Stroke(crate::svg::parse_paint(input)?),
+        PropertyId::FillOpacity => P::FillOpacity(parse_opacity(input)?),
+        PropertyId::StrokeOpacity => P::StrokeOpacity(parse_opacity(input)?),
+        PropertyId::StopOpacity => P::StopOpacity(parse_opacity(input)?),
+        PropertyId::StrokeWidth => P::StrokeWidth(crate::svg::parse_length_percentage_or_number(input)?),
+        PropertyId::StrokeDashoffset => P::StrokeDashoffset(crate::svg::parse_length_percentage_or_number(input)?),
+        PropertyId::StrokeDasharray => P::StrokeDasharray(crate::svg::parse_dasharray(input)?),
+        PropertyId::StrokeMiterlimit => P::StrokeMiterlimit(crate::svg::parse_miterlimit(input)?),
+        PropertyId::FillRule => P::FillRule(crate::svg::FillRule::parse(input)?),
+        PropertyId::ClipRule => P::ClipRule(crate::svg::FillRule::parse(input)?),
+        PropertyId::StrokeLinecap => P::StrokeLinecap(crate::svg::StrokeLinecap::parse(input)?),
+        PropertyId::StrokeLinejoin => P::StrokeLinejoin(crate::svg::StrokeLinejoin::parse(input)?),
+        PropertyId::TextAnchor => P::TextAnchor(crate::svg::TextAnchor::parse(input)?),
+        PropertyId::StopColor => P::StopColor(parse_color(input)?),
         PropertyId::ScrollbarWidth => P::ScrollbarWidth(keyword(input, |k| Some(match_ignore_ascii_case! { k,
             "auto" => ScrollbarWidth::Auto, "thin" => ScrollbarWidth::Thin, "none" => ScrollbarWidth::None,
             _ => return None }))?),
