@@ -1,0 +1,651 @@
+//! Media Source Extensions (W3C): `MediaSource`, `SourceBuffer`,
+//! `SourceBufferList`, and `URL.createObjectURL` / `revokeObjectURL`.
+//!
+//! The objects, their states and their events are the script below; what
+//! appended bytes mean (the segment parser loop, coded frame processing,
+//! the track buffers) is `browser_media::buffer`, reached through the
+//! natives. A media element attaches through the bridge object, which
+//! `mediael` receives: it looks a `blob:` URL up, attaches with a set of
+//! hooks, and asks for the buffered ranges and the duration.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use boa_engine::object::builtins::JsArray;
+use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
+use boa_engine::{Context, JsArgs, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction, Source, js_string};
+use browser_media::buffer::{Mode, SourceBuffer};
+use browser_media::mp4::TrackKind;
+
+/// The source buffers of the page, by the id the script side holds.
+#[derive(Debug, Default)]
+struct MseState {
+    next: u32,
+    buffers: HashMap<u32, SourceBuffer>,
+}
+
+type SharedMse = Rc<RefCell<MseState>>;
+
+/// The bridge object `mediael` attaches through.
+#[derive(Debug, Clone)]
+pub(crate) struct Bridge(pub(crate) JsObject);
+
+const SOURCE: &str = r#"(function (DOMException, nSupported, nCreate, nDrop, nEvict, nAppend, nBuffered, nRemove, nReset, nSet, nGet) {
+    'use strict';
+    const TE = TypeError, apply = Reflect.apply, WM = WeakMap, M = Map;
+    const wmGet = WM.prototype.get, wmSet = WM.prototype.set, wmHas = WM.prototype.has;
+    const mapGet = M.prototype.get, mapSet = M.prototype.set, mapDelete = M.prototype.delete;
+    const dispatch = EventTarget.prototype.dispatchEvent, addListener = EventTarget.prototype.addEventListener;
+    const Ev = Event, ET = EventTarget, later = setTimeout, U8 = Uint8Array, AB = ArrayBuffer, DV = DataView;
+    const isView = AB.isView, u8Slice = U8.prototype.slice, arrayValues = Array.prototype.values;
+    const viewBuffer = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(U8.prototype), 'buffer').get;
+    const viewOffset = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(U8.prototype), 'byteOffset').get;
+    const viewLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(U8.prototype), 'byteLength').get;
+    const dvBuffer = Object.getOwnPropertyDescriptor(DV.prototype, 'buffer').get;
+    const dvOffset = Object.getOwnPropertyDescriptor(DV.prototype, 'byteOffset').get;
+    const dvLength = Object.getOwnPropertyDescriptor(DV.prototype, 'byteLength').get;
+    // A version 4 UUID (`crypto.randomUUID` is not there in a context
+    // that is not secure; `getRandomValues` always is).
+    const randomValues = crypto.getRandomValues.bind(crypto);
+    function randomUUID() {
+        const b = randomValues(new U8(16));
+        b[6] = (b[6] & 0x0F) | 0x40; b[8] = (b[8] & 0x3F) | 0x80;
+        let out = '';
+        for (let i = 0; i < 16; i++) { out += (b[i] < 16 ? '0' : '') + b[i].toString(16); if (i === 3 || i === 5 || i === 7 || i === 9) out += '-'; }
+        return out;
+    }
+    const isObject = v => v !== null && (typeof v === 'object' || typeof v === 'function');
+    const has = (map, key) => isObject(key) && apply(wmHas, map, [key]);
+    const sources = new WM(), buffers = new WM(), lists = new WM(), urls = new M();
+    let protos = null;
+    const bridge = { ranges: null };
+    const illegal = () => new TE('Illegal invocation');
+    const sourceOf = o => { if (!has(sources, o)) throw illegal(); return apply(wmGet, sources, [o]); };
+    const bufferOf = o => { if (!has(buffers, o)) throw illegal(); return apply(wmGet, buffers, [o]); };
+    const listOf = o => { if (!has(lists, o)) throw illegal(); return apply(wmGet, lists, [o]); };
+    const fire = (target, name) => { try { apply(dispatch, target, [new Ev(name)]); } catch (e) { later(() => { throw e; }, 0); } };
+    const queue = (target, name) => later(() => fire(target, name), 0);
+    const state = (where, message) => new DOMException(where + ': ' + message, 'InvalidStateError');
+    const protoFor = (target, name) => { const p = isObject(target) ? target.prototype : null; return isObject(p) ? p : protos[name]; };
+
+    // ----- SourceBufferList -----
+
+    function makeList() {
+        const obj = Object.setPrototypeOf(new ET(), protos.SourceBufferList);
+        const l = { obj, items: [], shown: 0, handlers: {} };
+        apply(wmSet, lists, [obj, l]);
+        return l;
+    }
+    // The list's indexed properties, after its items changed.
+    function sync(l) {
+        for (let i = 0; i < l.shown; i++) delete l.obj[i];
+        for (let i = 0; i < l.items.length; i++) Object.defineProperty(l.obj, i, { value: l.items[i].obj, enumerable: true, configurable: true });
+        l.shown = l.items.length;
+    }
+    function listAdd(l, b) { l.items.push(b); sync(l); queue(l.obj, 'addsourcebuffer'); }
+    function listRemove(l, b) {
+        const at = l.items.indexOf(b);
+        if (at < 0) return false;
+        l.items.splice(at, 1); sync(l); queue(l.obj, 'removesourcebuffer');
+        return true;
+    }
+
+    // ----- MediaSource -----
+
+    function makeSource(proto) {
+        const obj = Object.setPrototypeOf(new ET(), proto);
+        const m = { obj, readyState: 'closed', duration: NaN, list: makeList(), active: makeList(), host: null, live: null, handlers: {}, width: 0, height: 0 };
+        apply(wmSet, sources, [obj, m]);
+        return m;
+    }
+    function constructMediaSource() { return makeSource(protoFor(this, 'MediaSource')).obj; }
+    const anyUpdating = m => { for (const b of m.list.items) if (b.updating) return true; return false; };
+    // The highest end time over every source buffer.
+    function highestEnd(m) { let end = 0; for (const b of m.list.items) end = Math.max(end, nGet(b.id, 5)); return end; }
+    // The duration change algorithm.
+    function changeDuration(m, value, where) {
+        if (m.duration === value) return;
+        const highest = highestEnd(m);
+        if (where !== null && value < highest) throw state(where, 'Setting duration below the highest presentation timestamp of any buffered coded frames is disallowed. Instead, first do asynchronous remove(newDuration, oldDuration) on all sourceBuffers, where newDuration < oldDuration.');
+        m.duration = Math.max(value, highest);
+        if (m.host !== null) m.host.durationChanged();
+    }
+    // An appended or removed range reopens an ended source.
+    function reopen(m) {
+        if (m.readyState !== 'ended') return;
+        m.readyState = 'open';
+        queue(m.obj, 'sourceopen');
+    }
+    // The end of stream algorithm.
+    function endOfStream(m, error) {
+        m.readyState = 'ended';
+        queue(m.obj, 'sourceended');
+        if (error === undefined) {
+            changeDuration(m, highestEnd(m), null);
+            if (m.host !== null) m.host.monitor();
+        } else if (m.host !== null) m.host.fail(error === 'network' ? 2 : 3);
+    }
+    function removeBuffer(m, b) {
+        if (b.updating) {
+            b.generation++; b.updating = false;
+            queue(b.obj, 'abort'); queue(b.obj, 'updateend');
+        }
+        listRemove(m.active, b);
+        listRemove(m.list, b);
+        b.m = null;
+        nDrop(b.id);
+    }
+    // Detaching from a media element.
+    function detach(m) {
+        if (m.readyState === 'closed') return;
+        m.readyState = 'closed';
+        m.duration = NaN;
+        m.host = null;
+        m.width = 0; m.height = 0;
+        for (const b of m.list.items.slice()) removeBuffer(m, b);
+        queue(m.obj, 'sourceclose');
+    }
+    const intersect = (a, b) => {
+        const out = [];
+        let i = 0, j = 0;
+        while (i < a.length && j < b.length) {
+            const start = Math.max(a[i][0], b[j][0]), end = Math.min(a[i][1], b[j][1]);
+            if (start < end) out.push([start, end]);
+            if (a[i][1] < b[j][1]) i++; else j++;
+        }
+        return out;
+    };
+    const pairs = flat => { const out = []; for (let i = 0; i + 1 < flat.length; i += 2) out.push([flat[i], flat[i + 1]]); return out; };
+    // `HTMLMediaElement.buffered` of the element a source is attached to.
+    function mediaBuffered(m) {
+        const active = m.active.items;
+        if (active.length === 0) return [];
+        const each = [];
+        let highest = 0;
+        for (const b of active) {
+            const r = pairs(nBuffered(b.id, false));
+            each.push(r);
+            if (r.length > 0) highest = Math.max(highest, r[r.length - 1][1]);
+        }
+        let out = [[0, highest]];
+        for (const r of each) {
+            if (m.readyState === 'ended' && r.length > 0) r[r.length - 1][1] = highest;
+            out = intersect(out, r);
+        }
+        return out;
+    }
+    bridge.lookup = url => { const o = apply(mapGet, urls, [url]); return o !== undefined && has(sources, o) ? apply(wmGet, sources, [o]) : null; };
+    bridge.attach = (m, host) => {
+        if (m.readyState !== 'closed') return false;
+        m.host = host;
+        m.readyState = 'open';
+        queue(m.obj, 'sourceopen');
+        return true;
+    };
+    bridge.detach = detach;
+    bridge.buffered = mediaBuffered;
+    bridge.duration = m => m.duration;
+    bridge.ended = m => m.readyState === 'ended';
+    bridge.live = m => m.live;
+    bridge.size = m => [m.width, m.height];
+    bridge.supported = type => nSupported(type);
+
+    const out = [];
+    const get = (i, name, f) => out.push([i, name, f, undefined, undefined, 0, true]);
+    const both = (i, name, f, set) => out.push([i, name, f, set, undefined, 0, true]);
+    const method = (i, name, length, f) => out.push([i, name, undefined, undefined, f, length, true]);
+    // An event handler attribute: its listener sits where the first
+    // handler was set and calls whichever handler is there now.
+    function handler(i, type, stateOf) {
+        both(i, 'on' + type, function () { const h = stateOf(this).handlers[type]; return h === undefined ? null : h; }, function (value) {
+            const s = stateOf(this);
+            const first = !(type in s.handlers);
+            s.handlers[type] = isObject(value) ? value : null;
+            if (first) apply(addListener, this, [type, function (event) { const h = s.handlers[type]; if (typeof h === 'function') return apply(h, this, [event]); }]);
+        });
+    }
+    const args = (given, n, where) => { if (given < n) throw new TE(where + ': ' + n + ' argument' + (n === 1 ? '' : 's') + ' required, but only ' + given + ' present.'); };
+
+    get('MediaSource', 'sourceBuffers', function () { return sourceOf(this).list.obj; });
+    get('MediaSource', 'activeSourceBuffers', function () { return sourceOf(this).active.obj; });
+    get('MediaSource', 'readyState', function () { return sourceOf(this).readyState; });
+    both('MediaSource', 'duration', function () { const m = sourceOf(this); return m.readyState === 'closed' ? NaN : m.duration; }, function (value) {
+        const m = sourceOf(this), where = "Failed to set the 'duration' property on 'MediaSource'";
+        value = +value;
+        if (value < 0 || value !== value) throw new TE(where + ': The provided double value is ' + (value !== value ? 'non-finite' : 'negative') + '.');
+        if (m.readyState !== 'open') throw state(where, "The MediaSource's readyState is not 'open'.");
+        if (anyUpdating(m)) throw state(where, "The 'updating' attribute is true on one or more of this MediaSource's SourceBuffers.");
+        changeDuration(m, value, where);
+    });
+    for (const type of ['sourceopen', 'sourceended', 'sourceclose']) handler('MediaSource', type, sourceOf);
+    method('MediaSource', 'addSourceBuffer', 1, function (type) {
+        const m = sourceOf(this), where = "Failed to execute 'addSourceBuffer' on 'MediaSource'";
+        args(arguments.length, 1, where);
+        type = String(type);
+        if (type === '') throw new TE(where + ': The type provided is empty.');
+        if (!nSupported(type)) throw new DOMException(where + ": The type provided ('" + type + "') is unsupported.", 'NotSupportedError');
+        if (m.readyState !== 'open') throw state(where, "The MediaSource's readyState is not 'open'.");
+        const obj = Object.setPrototypeOf(new ET(), protos.SourceBuffer);
+        const b = { obj, id: nCreate(), m, updating: false, removing: false, generation: 0, gotInit: false, handlers: {}, mode: 'segments', windowStart: 0, windowEnd: Infinity };
+        apply(wmSet, buffers, [obj, b]);
+        listAdd(m.list, b);
+        return obj;
+    });
+    method('MediaSource', 'removeSourceBuffer', 1, function (sourceBuffer) {
+        const m = sourceOf(this), where = "Failed to execute 'removeSourceBuffer' on 'MediaSource'";
+        args(arguments.length, 1, where);
+        if (!has(buffers, sourceBuffer)) throw new TE(where + ": parameter 1 is not of type 'SourceBuffer'.");
+        const b = apply(wmGet, buffers, [sourceBuffer]);
+        if (b.m !== m) throw new DOMException(where + ': The SourceBuffer provided is not contained in this MediaSource.', 'NotFoundError');
+        removeBuffer(m, b);
+        if (m.host !== null) m.host.monitor();
+    });
+    method('MediaSource', 'endOfStream', 0, function (error) {
+        const m = sourceOf(this), where = "Failed to execute 'endOfStream' on 'MediaSource'";
+        if (error !== undefined) {
+            error = String(error);
+            if (error !== 'network' && error !== 'decode') throw new TE(where + ": The provided value '" + error + "' is not a valid enum value of type EndOfStreamError.");
+        }
+        if (m.readyState !== 'open') throw state(where, "The MediaSource's readyState is not 'open'.");
+        if (anyUpdating(m)) throw state(where, "The 'updating' attribute is true on one or more of this MediaSource's SourceBuffers.");
+        endOfStream(m, error);
+    });
+    method('MediaSource', 'setLiveSeekableRange', 2, function (start, end) {
+        const m = sourceOf(this), where = "Failed to execute 'setLiveSeekableRange' on 'MediaSource'";
+        args(arguments.length, 2, where);
+        start = +start; end = +end;
+        if (!isFinite(start) || !isFinite(end)) throw new TE(where + ': The provided double value is non-finite.');
+        if (m.readyState !== 'open') throw state(where, "The MediaSource's readyState is not 'open'.");
+        if (start < 0 || start > end) throw new TE(where + ": The 'start' value is negative or greater than the 'end' value.");
+        m.live = [start, end];
+    });
+    method('MediaSource', 'clearLiveSeekableRange', 0, function () {
+        const m = sourceOf(this);
+        if (m.readyState !== 'open') throw state("Failed to execute 'clearLiveSeekableRange' on 'MediaSource'", "The MediaSource's readyState is not 'open'.");
+        m.live = null;
+    });
+    function isTypeSupported(type) {
+        args(arguments.length, 1, "Failed to execute 'isTypeSupported' on 'MediaSource'");
+        type = String(type);
+        return type !== '' && nSupported(type);
+    }
+
+    // ----- SourceBuffer -----
+
+    const attached = (b, where) => { if (b.m === null) throw state(where, 'This SourceBuffer has been removed from the parent media source.'); };
+    const idle = (b, where) => { attached(b, where); if (b.updating) throw state(where, 'This SourceBuffer is still processing an \'appendBuffer\' or \'remove\' operation.'); };
+    both('SourceBuffer', 'mode', function () { return bufferOf(this).mode; }, function (value) {
+        const b = bufferOf(this), where = "Failed to set the 'mode' property on 'SourceBuffer'";
+        value = String(value);
+        if (value !== 'segments' && value !== 'sequence') return;
+        idle(b, where);
+        reopen(b.m);
+        if (nGet(b.id, 4)) throw state(where, 'The mode cannot be changed while the SourceBuffer is parsing a media segment.');
+        b.mode = value;
+        nSet(b.id, 0, value === 'sequence' ? 1 : 0);
+    });
+    get('SourceBuffer', 'updating', function () { return bufferOf(this).updating; });
+    get('SourceBuffer', 'buffered', function () {
+        const b = bufferOf(this);
+        attached(b, "Failed to read the 'buffered' property from 'SourceBuffer'");
+        return bridge.ranges(pairs(nBuffered(b.id, b.m.readyState === 'ended')));
+    });
+    both('SourceBuffer', 'timestampOffset', function () { const b = bufferOf(this); return b.m === null ? 0 : nGet(b.id, 1); }, function (value) {
+        const b = bufferOf(this), where = "Failed to set the 'timestampOffset' property on 'SourceBuffer'";
+        value = +value;
+        if (!isFinite(value)) throw new TE(where + ': The provided double value is non-finite.');
+        idle(b, where);
+        reopen(b.m);
+        if (nGet(b.id, 4)) throw state(where, 'The timestamp offset may not be set while the SourceBuffer\'s append state is \'PARSING_MEDIA_SEGMENT\'.');
+        nSet(b.id, 1, value);
+    });
+    both('SourceBuffer', 'appendWindowStart', function () { return bufferOf(this).windowStart; }, function (value) {
+        const b = bufferOf(this), where = "Failed to set the 'appendWindowStart' property on 'SourceBuffer'";
+        value = +value;
+        if (!isFinite(value)) throw new TE(where + ': The provided double value is non-finite.');
+        idle(b, where);
+        if (value < 0 || value >= b.windowEnd) throw new TE(where + ': The value provided (' + value + ') is outside the range [0, ' + b.windowEnd + ').');
+        b.windowStart = value;
+        nSet(b.id, 2, value);
+    });
+    both('SourceBuffer', 'appendWindowEnd', function () { return bufferOf(this).windowEnd; }, function (value) {
+        const b = bufferOf(this), where = "Failed to set the 'appendWindowEnd' property on 'SourceBuffer'";
+        value = +value;
+        idle(b, where);
+        if (value !== value) throw new TE(where + ': The value provided is NaN.');
+        if (value <= b.windowStart) throw new TE(where + ': The value provided (' + value + ') is less than or equal to the minimum value (' + b.windowStart + ').');
+        b.windowEnd = value;
+        nSet(b.id, 3, value);
+    });
+    for (const type of ['updatestart', 'update', 'updateend', 'error', 'abort']) handler('SourceBuffer', type, bufferOf);
+    // The bytes of a BufferSource, copied.
+    function copyOf(data, where) {
+        if (data instanceof AB) return new U8(data.slice(0));
+        if (isView(data)) {
+            const dv = data instanceof DV;
+            const buffer = apply(dv ? dvBuffer : viewBuffer, data, []), offset = apply(dv ? dvOffset : viewOffset, data, []), length = apply(dv ? dvLength : viewLength, data, []);
+            return apply(u8Slice, new U8(buffer, offset, length), []);
+        }
+        throw new TE(where + ': The provided value is not of type \'(ArrayBuffer or ArrayBufferView)\'.');
+    }
+    // The append error algorithm.
+    function appendError(b) {
+        nReset(b.id);
+        b.updating = false;
+        queue(b.obj, 'error');
+        queue(b.obj, 'updateend');
+        if (b.m !== null && b.m.readyState === 'open') endOfStream(b.m, 'decode');
+    }
+    method('SourceBuffer', 'appendBuffer', 1, function (data) {
+        const b = bufferOf(this), where = "Failed to execute 'appendBuffer' on 'SourceBuffer'";
+        args(arguments.length, 1, where);
+        const bytes = copyOf(data, where);
+        // The prepare append algorithm.
+        idle(b, where);
+        const m = b.m;
+        if (m.host !== null && m.host.errored()) throw state(where, 'The HTMLMediaElement.error attribute is not null.');
+        reopen(m);
+        if (nEvict(b.id, m.host === null ? 0 : m.host.time(), bytes.length)) throw new DOMException(where + ': The SourceBuffer is full, and cannot free space to append additional buffers.', 'QuotaExceededError');
+        b.updating = true;
+        queue(b.obj, 'updatestart');
+        const generation = b.generation;
+        later(() => {
+            if (generation !== b.generation || b.m === null) return;
+            // [code, end, inits..., each (first, duration, tracks, each (kind, width, height))]
+            const r = nAppend(b.id, bytes);
+            if (r[0] !== 0) { appendError(b); return; }
+            let at = 3;
+            for (let i = 0; i < r[2]; i++) {
+                const duration = r[at + 1], tracks = r[at + 2];
+                at += 3;
+                for (let t = 0; t < tracks; t++) {
+                    if (r[at] === 0 && r[at + 1] > 0) { m.width = r[at + 1]; m.height = r[at + 2]; }
+                    at += 3;
+                }
+                if (m.duration !== m.duration) changeDuration(m, duration < 0 ? Infinity : duration, null);
+                if (!b.gotInit) {
+                    b.gotInit = true;
+                    listAdd(m.active, b);
+                    let all = true;
+                    for (const other of m.list.items) if (!other.gotInit) all = false;
+                    if (all && m.host !== null) m.host.metadata();
+                } else if (m.host !== null) m.host.resized();
+            }
+            if (r[1] >= 0 && r[1] > m.duration) changeDuration(m, r[1], null);
+            b.updating = false;
+            queue(b.obj, 'update');
+            queue(b.obj, 'updateend');
+            if (m.host !== null) m.host.monitor();
+        }, 0);
+    });
+    method('SourceBuffer', 'abort', 0, function () {
+        const b = bufferOf(this), where = "Failed to execute 'abort' on 'SourceBuffer'";
+        attached(b, where);
+        if (b.m.readyState !== 'open') throw state(where, "The parent media source's readyState is not 'open'.");
+        if (b.removing) throw state(where, 'Aborting asynchronous remove() operation is disallowed.');
+        if (b.updating) {
+            b.generation++; b.updating = false;
+            queue(b.obj, 'abort'); queue(b.obj, 'updateend');
+        }
+        nReset(b.id);
+        b.windowStart = 0; b.windowEnd = Infinity;
+        nSet(b.id, 2, 0); nSet(b.id, 3, Infinity);
+    });
+    method('SourceBuffer', 'changeType', 1, function (type) {
+        const b = bufferOf(this), where = "Failed to execute 'changeType' on 'SourceBuffer'";
+        args(arguments.length, 1, where);
+        type = String(type);
+        if (type === '') throw new TE(where + ': The type provided is empty');
+        idle(b, where);
+        if (!nSupported(type)) throw new DOMException(where + ": The type provided ('" + type + "') is unsupported.", 'NotSupportedError');
+        reopen(b.m);
+        nReset(b.id);
+    });
+    method('SourceBuffer', 'remove', 2, function (start, end) {
+        const b = bufferOf(this), where = "Failed to execute 'remove' on 'SourceBuffer'";
+        args(arguments.length, 2, where);
+        start = +start; end = +end;
+        if (!isFinite(start)) throw new TE(where + ': The provided double value is non-finite.');
+        idle(b, where);
+        const m = b.m;
+        if (m.duration !== m.duration) throw new TE(where + ': The duration is NaN.');
+        if (start < 0 || start > m.duration) throw new TE(where + ': The start provided (' + start + ') is outside the range (0, ' + m.duration + ').');
+        if (end <= start || end !== end) throw new TE(where + ': The end provided (' + end + ') must be greater than the start provided (' + start + ').');
+        reopen(m);
+        b.updating = true; b.removing = true;
+        queue(b.obj, 'updatestart');
+        later(() => {
+            b.removing = false;
+            if (b.m === null) return;
+            nRemove(b.id, start, end);
+            b.updating = false;
+            queue(b.obj, 'update');
+            queue(b.obj, 'updateend');
+            if (m.host !== null) m.host.monitor();
+        }, 0);
+    });
+
+    get('SourceBufferList', 'length', function () { return listOf(this).items.length; });
+    for (const type of ['addsourcebuffer', 'removesourcebuffer']) handler('SourceBufferList', type, listOf);
+
+    // ----- object URLs -----
+
+    function createObjectURL(object) {
+        args(arguments.length, 1, "Failed to execute 'createObjectURL' on 'URL'");
+        if (!has(sources, object) && !(object instanceof Blob)) throw new TE("Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.");
+        const origin = location.origin;
+        const url = 'blob:' + (origin === 'null' ? 'null' : origin) + '/' + randomUUID();
+        apply(mapSet, urls, [url, object]);
+        return url;
+    }
+    function revokeObjectURL(url) {
+        args(arguments.length, 1, "Failed to execute 'revokeObjectURL' on 'URL'");
+        apply(mapDelete, urls, [String(url)]);
+    }
+
+    return {
+        entries: out, bridge,
+        constructors: { MediaSource: constructMediaSource },
+        statics: { isTypeSupported, createObjectURL, revokeObjectURL },
+        init: given => { protos = given; Object.defineProperty(protos.SourceBufferList, Symbol.iterator, { value: arrayValues, writable: true, configurable: true }); },
+    };
+})"#;
+
+type Native = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
+
+fn trampoline(this: &JsValue, args: &[JsValue], function: &JsObject, context: &mut Context) -> JsResult<JsValue> {
+    function.call(this, args, context)
+}
+
+fn shared(context: &mut Context) -> JsResult<SharedMse> {
+    context.get_data::<SharedMse>().cloned().ok_or_else(|| JsNativeError::typ().with_message("no media source state").into())
+}
+
+fn id_arg(args: &[JsValue], context: &mut Context) -> JsResult<u32> {
+    args.get_or_undefined(0).to_u32(context)
+}
+
+fn supported(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let mime = args.get_or_undefined(0).to_string(context)?.to_std_string_escaped();
+    Ok(browser_media::types::supported(&mime).into())
+}
+
+fn create(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let shared = shared(context)?;
+    let mut state = shared.borrow_mut();
+    state.next += 1;
+    let id = state.next;
+    state.buffers.insert(id, SourceBuffer::new());
+    Ok(id.into())
+}
+
+fn drop_buffer(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let id = id_arg(args, context)?;
+    shared(context)?.borrow_mut().buffers.remove(&id);
+    Ok(JsValue::undefined())
+}
+
+/// `evict(id, currentTime, incoming)`: true when the buffer stays full.
+fn evict(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let id = id_arg(args, context)?;
+    let time = args.get_or_undefined(1).to_number(context)?;
+    let incoming = args.get_or_undefined(2).to_number(context)?.max(0.0) as usize;
+    let shared = shared(context)?;
+    let mut state = shared.borrow_mut();
+    Ok(state.buffers.get_mut(&id).is_some_and(|b| b.evict(time, incoming)).into())
+}
+
+/// `append(id, bytes)`: `[code, end, inits, each (first, duration,
+/// tracks, each (kind, width, height))]`; code 1 is an append error,
+/// `end` and a duration are -1 when there is none.
+fn append(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let id = id_arg(args, context)?;
+    let bytes = match args.get_or_undefined(1).as_object() {
+        Some(o) => crate::fonts::buffer_bytes(&o, context)?.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let shared = shared(context)?;
+    let result = shared.borrow_mut().buffers.get_mut(&id).map(|b| b.append(&bytes));
+    let mut out: Vec<JsValue> = Vec::new();
+    match result {
+        Some(Ok(done)) => {
+            out.push(0.into());
+            out.push(done.highest_end.unwrap_or(-1.0).into());
+            out.push((done.inits.len() as u32).into());
+            for init in done.inits {
+                out.push(init.first.into());
+                out.push(init.duration.unwrap_or(-1.0).into());
+                out.push((init.tracks.len() as u32).into());
+                for (kind, width, height) in init.tracks {
+                    out.push((if kind == TrackKind::Video { 0 } else { 1 }).into());
+                    out.push(width.into());
+                    out.push(height.into());
+                }
+            }
+        }
+        _ => out.push(1.into()),
+    }
+    Ok(JsArray::from_iter(out, context).into())
+}
+
+/// `buffered(id, ended)`: the ranges, flat.
+fn buffered(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let id = id_arg(args, context)?;
+    let ended = args.get_or_undefined(1).to_boolean();
+    let shared = shared(context)?;
+    let ranges = shared.borrow_mut().buffers.get_mut(&id).map(|b| b.buffered(ended)).unwrap_or_default();
+    let flat = ranges.into_iter().flat_map(|(start, end)| [JsValue::from(start), JsValue::from(end)]);
+    Ok(JsArray::from_iter(flat, context).into())
+}
+
+fn remove(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let id = id_arg(args, context)?;
+    let start = args.get_or_undefined(1).to_number(context)?;
+    let end = args.get_or_undefined(2).to_number(context)?;
+    if let Some(b) = shared(context)?.borrow_mut().buffers.get_mut(&id) {
+        b.remove(start, end);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn reset(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let id = id_arg(args, context)?;
+    if let Some(b) = shared(context)?.borrow_mut().buffers.get_mut(&id) {
+        b.reset_parser();
+    }
+    Ok(JsValue::undefined())
+}
+
+/// `set(id, what, value)`: 0 mode (1 is sequence), 1 timestamp offset,
+/// 2 and 3 the append window's start and end.
+fn set(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let id = id_arg(args, context)?;
+    let what = args.get_or_undefined(1).to_u32(context)?;
+    let value = args.get_or_undefined(2).to_number(context)?;
+    if let Some(b) = shared(context)?.borrow_mut().buffers.get_mut(&id) {
+        match what {
+            0 => b.set_mode(if value == 1.0 { Mode::Sequence } else { Mode::Segments }),
+            1 => b.set_timestamp_offset(value),
+            2 => b.window_start = value,
+            _ => b.window_end = value,
+        }
+    }
+    Ok(JsValue::undefined())
+}
+
+/// `get(id, what)`: 1 timestamp offset, 4 whether a media segment is
+/// being parsed, 5 the highest end time.
+fn get(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let id = id_arg(args, context)?;
+    let what = args.get_or_undefined(1).to_u32(context)?;
+    let shared = shared(context)?;
+    let mut state = shared.borrow_mut();
+    let Some(b) = state.buffers.get_mut(&id) else { return Ok(0.into()) };
+    Ok(match what {
+        1 => b.timestamp_offset.into(),
+        4 => b.parsing_media_segment().into(),
+        _ => b.highest_end().into(),
+    })
+}
+
+/// Register the interfaces and members; after `EventTarget`, `Event`,
+/// `DOMException`, `URL`, `Blob` and `crypto`, and before `mediael`.
+pub(crate) fn register(context: &mut Context) -> JsResult<()> {
+    if context.get_data::<SharedMse>().is_none() {
+        context.insert_data(SharedMse::default());
+    }
+    let global = context.global_object();
+    let mut given = vec![global.get(js_string!("DOMException"), context)?];
+    let natives: [Native; 10] = [supported, create, drop_buffer, evict, append, buffered, remove, reset, set, get];
+    for native in natives {
+        let function: JsObject = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(native)).build().into();
+        given.push(function.into());
+    }
+    let factory = context.eval(Source::from_bytes(SOURCE.as_bytes()))?;
+    let Some(made) = factory.as_object().map(|f| f.call(&JsValue::undefined(), &given, context)).transpose()?.and_then(|v| v.as_object()) else {
+        return Ok(());
+    };
+    let event_target = crate::members::interface_pair("EventTarget", context)?;
+    let protos = ObjectInitializer::new(context).build();
+    let construct = made
+        .get(js_string!("constructors"), context)?
+        .as_object()
+        .map(|c| c.get(js_string!("MediaSource"), context))
+        .transpose()?
+        .and_then(|f| f.as_object())
+        .map(|f| NativeFunction::from_copy_closure_with_captures(trampoline, f));
+    let Some(construct) = construct else { return Ok(()) };
+    let source = crate::window::interface_with("MediaSource", event_target.clone(), construct, context)?;
+    protos.create_data_property_or_throw(js_string!("MediaSource"), source, context)?;
+    for name in ["SourceBuffer", "SourceBufferList"] {
+        let proto = crate::window::interface(name, event_target.clone(), context)?;
+        protos.create_data_property_or_throw(JsString::from(name), proto, context)?;
+    }
+    if let Some(init) = made.get(js_string!("init"), context)?.as_object() {
+        init.call(&JsValue::undefined(), &[protos.into()], context)?;
+    }
+    // The static members: `MediaSource.isTypeSupported` and the object
+    // URL pair on `URL`.
+    if let Some(statics) = made.get(js_string!("statics"), context)?.as_object() {
+        let place = |on: &str, name: &str, context: &mut Context| -> JsResult<()> {
+            let (Some(target), Some(function)) = (global.get(JsString::from(on), context)?.as_object(), statics.get(JsString::from(name), context)?.as_object()) else {
+                return Ok(());
+            };
+            target.define_property_or_throw(
+                JsString::from(name),
+                boa_engine::property::PropertyDescriptor::builder().value(function).writable(true).enumerable(true).configurable(true),
+                context,
+            )?;
+            Ok(())
+        };
+        place("MediaSource", "isTypeSupported", context)?;
+        place("URL", "createObjectURL", context)?;
+        place("URL", "revokeObjectURL", context)?;
+    }
+    if let Some(bridge) = made.get(js_string!("bridge"), context)?.as_object() {
+        context.insert_data(Bridge(bridge));
+    }
+    let Some(entries) = made.get(js_string!("entries"), context)?.as_object() else { return Ok(()) };
+    crate::members::install(&entries, context)
+}

@@ -1,0 +1,12 @@
+[package]
+name = "browser-media"
+description = "Media containers and the Media Source buffer model: what a media element plays from. No script, no drawing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

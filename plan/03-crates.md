@@ -8,6 +8,18 @@ All versions below are what `Cargo.lock` resolved on 2026-09-26 in Phase 0
 with cargo 1.93. The lockfile is committed; these numbers are documentation.
 Re-resolve the whole set at the start of every phase and update this table.
 
+LICENCE RULE (owner, 2026-12-10): a dependency may only have a
+do-whatever-you-want licence: MIT, Apache-2.0, BSD, ISC, Zlib, Unlicense,
+CC0. No MPL, LGPL, GPL, AGPL, no source-available or commercial licence.
+Crates in the workspace before that date meet it and are not checked again;
+a crate is checked when it is about to be added.
+
+Media decoders chosen on 2026-12-10, to be added block by block (the
+record is "ROAD TO YOUTUBE, third part" in `04-roadmap.md`): `rust_h264`
+(MIT/Apache), `rusty_vp9` (Apache-2.0), `rusty_aac` (Apache-2.0),
+`opus-pure` (BSD-3-Clause). Each has no dependencies and no build script.
+They contain `unsafe` for SIMD, which the owner accepted for decoders.
+
 ## Approved
 
 ### Window and GPU

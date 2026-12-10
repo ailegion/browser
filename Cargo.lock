@@ -719,6 +719,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "browser-media"
+version = "0.0.1"
+
+[[package]]
 name = "browser-net"
 version = "0.0.1"
 dependencies = [
@@ -776,6 +780,7 @@ dependencies = [
  "browser-dom",
  "browser-ipc-types",
  "browser-layout",
+ "browser-media",
  "browser-style",
  "encoding_rs",
  "html5ever",

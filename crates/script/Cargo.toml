@@ -14,6 +14,8 @@ browser-dom.workspace = true
 browser-ipc-types.workspace = true
 browser-style.workspace = true
 browser-layout.workspace = true
+# Media Source Extensions: the byte stream parser and the buffer model.
+browser-media.workspace = true
 html5ever.workspace = true
 boa_engine.workspace = true
 boa_gc.workspace = true

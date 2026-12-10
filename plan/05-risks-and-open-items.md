@@ -47,12 +47,16 @@ Ordered by likelihood of stalling the project.
 | R7 | Hand-drawn chrome takes longer than expected (text input with IME is the hard part) | Medium | Phase 2 slips | D05 records the fallback: Masonry or iced with CPU copy |
 | R8 | Tables and floats missing from taffy break common layouts | Certain | Some pages misrender | Phase 5 item; write on top of taffy's grid for tables |
 | R9 | Cross-platform surprises on Linux (fontconfig, portals) and macOS (Metal via wgpu) | Medium | Phase 2 CI matrix fails | Start the matrix in Phase 2, not later |
-| R10 | Scope creep toward video, WebGL, extensions | Medium | Dilution | Out of scope until Phase 5 lists them; video declared out |
+| R10 | Scope creep toward video, WebGL, extensions | Medium | Dilution | Out of scope until Phase 5 lists them; video brought in by the owner 2026-12-10 |
 | R11 | Version drift between this plan and crates.io | Certain | Wasted effort | Re-resolve the set at each phase start; update `03-crates.md` |
 
 ## Explicitly out of scope
 
-- Video decoding (no production pure-Rust decoder exists).
+- ~~Video decoding (no production pure-Rust decoder exists).~~ Brought
+  into scope by the owner on 2026-12-10: pure-Rust H.264, VP9, AAC and
+  Opus decoders with permissive licences exist now. See "ROAD TO
+  YOUTUBE, third part" in `04-roadmap.md`. Still out: encrypted media
+  (needs a closed vendor module) and AV1 (no decoder chosen).
 - WebGL and WebGPU exposure to pages.
 - Browser extensions, unless a pure-Rust design that preserves D01 is found.
 - Sync, accounts, telemetry, crash reporting to a server, any network

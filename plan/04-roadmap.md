@@ -2789,6 +2789,140 @@ remaining lists as they stand.
         `inline_svg_is_drawn_with_the_pages_cascade`; layout, the
         text-overflow test's new flex-column case.
 
+        ROAD TO YOUTUBE, third part: PLAYBACK (2026-12-10/11).
+        OWNER'S DECISIONS (settled, do not re-ask):
+        - Video and audio decoding come into scope ("lets go with what
+          we have"); `plan/05` is updated.
+        - LICENCE RULE: a dependency may only have a
+          do-whatever-you-want licence (MIT, Apache-2.0, BSD, ISC,
+          Zlib, Unlicense, CC0). No MPL, LGPL, GPL, AGPL, no
+          source-available or commercial licence. Crates already in
+          the workspace before this part meet it and are NOT to be
+          checked again; only a crate about to be added is checked.
+        - The owner's reason for pure Rust is the build: `cargo run`
+          and nothing else to install. On Linux a system development
+          package is acceptable.
+        - `unsafe` inside decoder crates is accepted (writing our own
+          H.264/VP9 would be re-inventing the wheel).
+        - Large pieces we can write ourselves are written here.
+        - The 403 of the video hosts was not to hold the work up; it
+          went away by itself once Media Source Extensions existed
+          (see below).
+        - Speed is dealt with later ("dont worry about slowness").
+        DECODER CRATES CHOSEN (verified 2026-12-10 in a scratch
+        project in %TEMP%, not yet in the workspace; each built with
+        cargo alone, no dependencies of its own, and decoded a real
+        file with no errors on a 32-thread machine):
+        - H.264: `rust_h264` 0.6.1 (MIT/Apache). 1080p60: 75 fps on
+          one thread, 174 on four.
+        - VP9: `rusty_vp9` 0.3.0 (Apache-2.0). 1080p30: 89 fps on one
+          thread; it has no threaded mode.
+        - AAC: `rusty_aac` 2.3.0 (Apache-2.0), LC and HE. 1,690 times
+          real time.
+        - Opus: `opus-pure` 0.2.6 (BSD-3-Clause). 553 times real time.
+        - AV1: none chosen (`rav1d` needs its assembly off and has a
+          C-shaped interface; `oxideav-av1` calls itself unfinished).
+        - Rejected on licence: `symphonia`, `opuscule` (MPL-2.0);
+          `rivet-*` (source-available); `fdk-aac-rust` (Fraunhofer
+          licence, C++ compiler by default); `rav1d-safe` (AGPL).
+        - Audio output: PROPOSED, not confirmed by the owner in so
+          many words: `cpal` (Apache-2.0; cargo alone on Windows, the
+          ALSA development package on Linux; macOS not looked at).
+        - Known about these crates: all are from 2026 and young;
+          three share one publisher; their conformance figures are
+          their own; one frame of each video decoder was looked at,
+          no bit-exact comparison was made; the audio was not
+          listened to.
+        BLOCK 1, BUILT: Media Source Extensions with no decoder.
+        - `crates/media` (new, no dependencies): `mp4` (the ISO BMFF
+          byte stream: `moov` with `trak`/`mvex`/`trex`/`mehd`, the
+          `avc1`/`avc3` + `avcC` and `mp4a` + `esds` sample entries,
+          edit lists, `moof` with `tfhd`/`tfdt`/`trun`, fed in pieces
+          of any size), `buffer` (a `SourceBuffer`'s state: segment
+          parser loop, initialization segment received, coded frame
+          processing in both modes, the append window, removal,
+          eviction, buffered ranges), `types` (which MIME types and
+          codec strings are taken: `video/mp4` and `audio/mp4` with
+          `avc1`/`avc3` Baseline, Main, Extended, High and
+          `mp4a.40.2`/`.5`/`.29`/`mp4a.67`).
+        - `crates/script/src/mse.rs` (new): `MediaSource`,
+          `SourceBuffer`, `SourceBufferList`, their events and
+          handler attributes, `MediaSource.isTypeSupported`,
+          `URL.createObjectURL`/`revokeObjectURL`.
+        - `mediael.rs`: a media element whose `src` is the object URL
+          of a `MediaSource` attaches to it: `loadedmetadata`,
+          `durationchange`, `resize`, the ready states from what is
+          buffered at the position, `canplay`/`canplaythrough`/
+          `waiting`/`playing`, seeking with `seeking`/`seeked`,
+          `ended`, `buffered`/`seekable`/`played` with real ranges,
+          `duration`, `videoWidth`/`videoHeight`, `canPlayType`, and
+          a playback position that a wall clock moves while playing.
+        - RESULT ON THE SITE (release probe of a watch page): the
+          player attaches a `MediaSource`, the video hosts serve the
+          media (no 403 any more), 66 s of 854x480 H.264 and AAC were
+          buffered, the player's state is "playing" and its time
+          advances; the "can't play this video" message is gone.
+          Nothing is drawn or heard: no decoder is wired in yet.
+        - The first probe showed the range starting at 0.03 s and the
+          element stuck: the stream's edit list starts presentation
+          one frame in. Edit lists are now applied.
+        DECISIONS TAKEN IN BLOCK 1:
+        - `play()` is always allowed (no autoplay policy); the
+          `autoplay` attribute plays when there is enough data.
+        - "Enough data" (`HAVE_ENOUGH_DATA`) is 3 s buffered ahead, or
+          buffered to the end of an ended stream. Our number.
+        - Two frames join into one buffered range when the gap is at
+          most twice the longest frame of the track. Our number.
+        - Buffer limits are 150 MiB of video and 12 MiB of audio per
+          `SourceBuffer`.
+        SKIPPED in block 1 (not browser-equal):
+        - NOTHING IS DECODED: no picture, no sound; the position is
+          moved by a clock, not by audio. Blocks 2 to 4.
+        - `canPlayType` and `isTypeSupported` already answer yes for
+          H.264/AAC in MP4, before the decoders are wired in.
+        - A plain media file in `src` (`<video src="a.mp4">`) and
+          `<source>` children still end in "not supported", although
+          `canPlayType` now says the type can play.
+        - WebM (VP9, Opus) is not parsed: `isTypeSupported` says no.
+        - A media segment's frames appear when its whole `mdat` has
+          arrived, not as bytes come in.
+        - Only the first edit with media of an edit list is applied.
+        - Audio frames that overlap are not spliced; an overlapped
+          audio frame is replaced whole.
+        - `SourceBuffer.audioTracks`/`videoTracks`/`textTracks`,
+          `MediaSource.handle` and `MediaSourceHandle`,
+          `MediaSource` in workers
+          (`canConstructInDedicatedWorker` is absent),
+          `ManagedMediaSource`, `appendBufferAsync`/`removeAsync`.
+        - `changeType` checks the type and resets the parser; a new
+          container or codec after it is not switched to.
+        - `URL.createObjectURL(blob)` gives a URL nothing can load
+          yet (no blob URL store for fetch, images, workers).
+        - A media element removed from the document is not paused;
+          a `MediaSource` that is dropped without being detached
+          keeps its buffers until the page goes.
+        - The events are not trusted events (`isTrusted` is false),
+          as the media element's already were.
+        - Negative playback rates do not move the position.
+        - `paused` becoming true at the end of the media follows the
+          HTML standard's text; not checked against a browser.
+        - `timeupdate` fires every 250 ms while playing.
+        - Encrypted media (`encv`/`enca`, EME): NEVER by the crate
+          rule (a closed vendor module); PROPOSED, the owner has not
+          confirmed the word NEVER.
+        Tests: media 13 (`mp4`, `buffer`, `types`); script
+        `media_source_feeds_a_video_element`,
+        `media_elements_without_decoders` (its `canPlayType` answer
+        changed from '' to 'maybe').
+        Timing: watch page load 20.0 s and 26.7 s in two release
+        probes of this build against 24.6 s and 30.2 s before; live
+        network, script-bound, not a like-for-like measurement.
+        NEXT BLOCKS: 2. `rust_h264` in `crates/media`, decoded frames
+        to the painter (a video element draws its current frame).
+        3. `rusty_aac`, audio output, the audio clock driving the
+        position. 4. WebM parser, `rusty_vp9`, `opus-pure`.
+        5. Plain files in `src`.
+
         SKIPPED after block 3:
         - CSS nesting: the engine has none, so a nested rule is not
           kept and `CSSStyleRule.cssRules` is always empty

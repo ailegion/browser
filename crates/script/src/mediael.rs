@@ -11,9 +11,13 @@
 
 use boa_engine::{Context, JsResult, JsValue, Source, js_string};
 
-const SOURCE: &str = r#"(function (DOMException) {
+const SOURCE: &str = r#"(function (DOMException, bridge) {
     'use strict';
     const TE = TypeError, apply = Reflect.apply, WM = WeakMap;
+    const now = performance.now.bind(performance), clear = clearTimeout;
+    // Two times this close are the same time; this much buffered ahead
+    // is "enough data".
+    const EPS = 1e-6, ENOUGH = 3;
     const wmGet = WM.prototype.get, wmSet = WM.prototype.set, wmHas = WM.prototype.has;
     const desc = (proto, name) => Object.getOwnPropertyDescriptor(proto, name);
     const E = Element.prototype, N = Node.prototype;
@@ -31,6 +35,10 @@ const SOURCE: &str = r#"(function (DOMException) {
         const s = {
             el, error: null, networkState: 0, readyState: 0, paused: true, pending: [], currentSrc: '', srcObject: null, volume: 1, muted: apply(hasAttribute, el, ['muted']),
             defaultPlaybackRate: 1, playbackRate: 1, preservesPitch: true, defaultTime: 0, generation: 0, tracks: null, selecting: false,
+            // With a MediaSource attached: the source, the playback
+            // position, and the clock that moves it while playing.
+            ms: null, position: 0, running: false, anchorPos: 0, anchorAt: 0, limit: 0, tick: 0, seeking: false, endedFired: false, loadedData: false,
+            width: 0, height: 0, played: [], autoplaying: true,
         };
         apply(wmSet, states, [el, s]);
         // What the element had before a script looked: its `src` or
@@ -65,7 +73,12 @@ const SOURCE: &str = r#"(function (DOMException) {
             s.networkState = 2;
             queue(s, 'loadstart', generation);
             if (src !== null || s.srcObject !== null) {
-                if (src !== null && src !== '') { const url = resolve(el, src); if (url !== null) s.currentSrc = url; }
+                let url = null;
+                if (src !== null && src !== '') { url = resolve(el, src); if (url !== null) s.currentSrc = url; }
+                // The object URL of a MediaSource: the element attaches
+                // to it and plays what its source buffers are given.
+                const m = bridge !== undefined && url !== null && s.srcObject === null ? bridge.lookup(url) : null;
+                if (m !== null && bridge.attach(m, hostOf(s))) { s.ms = m; return; }
                 later(() => {
                     if (generation !== s.generation) return;
                     s.error = makeError(4, src === '' ? 'MEDIA_ELEMENT_ERROR: Empty src attribute' : 'MEDIA_ELEMENT_ERROR: Format error');
@@ -89,6 +102,7 @@ const SOURCE: &str = r#"(function (DOMException) {
     }
     // The media element load algorithm (§4.8.11.5).
     function load(s) {
+        stop(s);
         s.generation++;
         reject(s, 'AbortError', 'The play() request was interrupted by a new load request.');
         if (s.networkState === 2 || s.networkState === 1) queue(s, 'abort');
@@ -97,15 +111,196 @@ const SOURCE: &str = r#"(function (DOMException) {
             s.networkState = 0; s.readyState = 0;
             if (!s.paused) { s.paused = true; }
         }
+        // The MediaSource the element played from is detached (after
+        // `emptied` is queued, as the load algorithm orders them).
+        if (s.ms !== null) { const m = s.ms; s.ms = null; bridge.detach(m); }
+        s.position = 0; s.seeking = false; s.endedFired = false; s.loadedData = false; s.width = 0; s.height = 0; s.played = []; s.autoplaying = true;
         s.playbackRate = s.defaultPlaybackRate;
         s.error = null;
         select(s);
     }
+    // ----- playing from a MediaSource -----
+
+    // The current playback position: where the clock has it while it
+    // runs, never past the end of the buffered range it runs in.
+    function position(s) {
+        if (!s.running) return s.position;
+        const rate = s.playbackRate > 0 ? s.playbackRate : 0;
+        return Math.min(s.anchorPos + (now() - s.anchorAt) / 1000 * rate, s.limit);
+    }
+    function addPlayed(s, from, to) {
+        if (!(to > from)) return;
+        const all = s.played.concat([[from, to]]).sort((a, b) => a[0] - b[0]);
+        const merged = [];
+        for (const r of all) {
+            const last = merged[merged.length - 1];
+            if (last !== undefined && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]); else merged.push([r[0], r[1]]);
+        }
+        s.played = merged;
+    }
+    function stop(s) {
+        if (!s.running) return;
+        s.position = position(s);
+        addPlayed(s, s.anchorPos, s.position);
+        s.running = false;
+        if (s.tick !== 0) { clear(s.tick); s.tick = 0; }
+    }
+    function start(s, limit) {
+        s.anchorPos = s.position; s.anchorAt = now(); s.limit = limit; s.running = true;
+        const generation = s.generation;
+        const tick = () => {
+            s.tick = 0;
+            if (!s.running || generation !== s.generation) return;
+            monitor(s);
+            if (s.running) { fire(s.el, 'timeupdate'); s.tick = later(tick, 250); }
+        };
+        s.tick = later(tick, 250);
+    }
+    function resolvePlay(s) {
+        const pending = s.pending; s.pending = [];
+        for (const p of pending) p.resolve(undefined);
+    }
+    function notifyPlaying(s) {
+        const generation = s.generation;
+        later(() => { if (generation !== s.generation) return; fire(s.el, 'playing'); resolvePlay(s); }, 0);
+    }
+    // The ready state changed (HTML §4.8.11.7).
+    function setReady(s, next) {
+        const prev = s.readyState;
+        if (prev === next) return;
+        s.readyState = next;
+        const generation = s.generation;
+        if (prev <= 1 && next >= 2 && !s.loadedData) { s.loadedData = true; queue(s, 'loadeddata', generation); }
+        if (prev >= 3 && next <= 2) {
+            if (!s.paused && !s.endedFired) { queue(s, 'timeupdate', generation); queue(s, 'waiting', generation); }
+            return;
+        }
+        if (prev <= 2 && next >= 3) {
+            queue(s, 'canplay', generation);
+            if (!s.paused) notifyPlaying(s);
+        }
+        if (next === 4) {
+            if (s.paused && apply(hasAttribute, s.el, ['autoplay']) && s.autoplaying) {
+                s.paused = false;
+                queue(s, 'play', generation);
+                notifyPlaying(s);
+            }
+            queue(s, 'canplaythrough', generation);
+        }
+    }
+    // The position reached the end of the media (§4.8.11.8).
+    function reachEnd(s, duration) {
+        if (s.endedFired) return;
+        stop(s);
+        s.position = duration;
+        if (apply(hasAttribute, s.el, ['loop'])) { seek(s, 0); return; }
+        s.endedFired = true;
+        const generation = s.generation;
+        later(() => {
+            if (generation !== s.generation) return;
+            fire(s.el, 'timeupdate');
+            if (!s.paused) {
+                s.paused = true;
+                fire(s.el, 'pause');
+                reject(s, 'AbortError', 'The play() request was interrupted because the media ended.');
+            }
+            fire(s.el, 'ended');
+        }, 0);
+    }
+    // The ready state from what is buffered at the playback position
+    // (Media Source Extensions §3.15.5), a seek that was waiting for
+    // data, the end of the media, and whether the clock runs.
+    function monitor(s) {
+        const m = s.ms;
+        if (m === null || s.readyState === 0) return;
+        const t = position(s), duration = bridge.duration(m), ended = bridge.ended(m);
+        const ranges = bridge.buffered(m);
+        let range = null;
+        for (const r of ranges) if (r[0] - EPS <= t && t < r[1] - EPS) { range = r; break; }
+        if (range === null) for (const r of ranges) if (r[0] - EPS <= t && t <= r[1] + EPS) { range = r; break; }
+        const atEnd = ended && duration === duration && t >= duration - EPS;
+        let next = 1;
+        if (range !== null) {
+            const ahead = range[1] - t;
+            next = ahead <= EPS ? 2 : ahead >= ENOUGH || (ended && range[1] >= duration - EPS) ? 4 : 3;
+        }
+        if (s.running) s.limit = range !== null ? range[1] : t;
+        setReady(s, next);
+        if (s.seeking && next >= 2) {
+            s.seeking = false;
+            queue(s, 'timeupdate', s.generation); queue(s, 'seeked', s.generation);
+        }
+        if (atEnd && !s.seeking) { reachEnd(s, duration); return; }
+        const want = !s.paused && !s.seeking && next >= 3;
+        if (want && !s.running) start(s, range[1]); else if (!want && s.running) stop(s);
+    }
+    // The seek algorithm (§4.8.11.9) over a MediaSource: the position
+    // moves at once; `seeked` waits for data there.
+    function seek(s, time) {
+        if (s.ms === null || s.readyState === 0) return;
+        stop(s);
+        const duration = bridge.duration(s.ms);
+        if (duration === duration) time = Math.min(time, duration);
+        s.position = Math.max(time, 0);
+        s.seeking = true; s.endedFired = false;
+        queue(s, 'seeking', s.generation);
+        monitor(s);
+    }
+    const playing = s => s.ms !== null && s.readyState > 0;
+    const isEnded = s => playing(s) && bridge.ended(s.ms) && position(s) >= bridge.duration(s.ms) - EPS;
+    // What a MediaSource calls on the element it is attached to.
+    function hostOf(s) {
+        const generation = s.generation + 0;
+        const live = () => generation === s.generation && s.ms !== null;
+        return {
+            // Every source buffer has its initialization segment.
+            metadata() {
+                if (!live() || s.readyState !== 0) return;
+                const size = bridge.size(s.ms);
+                s.width = size[0]; s.height = size[1];
+                s.readyState = 1;
+                queue(s, 'loadedmetadata', generation);
+                if (s.width > 0) queue(s, 'resize', generation);
+                if (s.defaultTime > 0) { const t = s.defaultTime; s.defaultTime = 0; seek(s, t); } else monitor(s);
+            },
+            resized() {
+                if (!live() || s.readyState === 0) return;
+                const size = bridge.size(s.ms);
+                if (size[0] === s.width && size[1] === s.height) return;
+                s.width = size[0]; s.height = size[1];
+                queue(s, 'resize', generation);
+            },
+            monitor() { if (live()) monitor(s); },
+            durationChanged() {
+                if (!live()) return;
+                queue(s, 'durationchange', generation);
+                if (s.readyState > 0 && position(s) > bridge.duration(s.ms)) seek(s, bridge.duration(s.ms));
+            },
+            // `endOfStream('network' | 'decode')`, or an append error.
+            fail(code) {
+                if (!live()) return;
+                stop(s);
+                if (s.readyState === 0) {
+                    s.error = makeError(4, 'MEDIA_ELEMENT_ERROR: Format error');
+                    s.networkState = 3;
+                    later(() => { if (generation !== s.generation) return; fire(s.el, 'error'); reject(s, 'NotSupportedError', 'The element has no supported sources.'); }, 0);
+                } else {
+                    s.error = makeError(code, code === 2 ? 'MEDIA_ELEMENT_ERROR: Network error' : 'PIPELINE_ERROR_DECODE');
+                    s.networkState = 1;
+                    queue(s, 'error', generation);
+                }
+            },
+            time() { return position(s); },
+            errored() { return s.error !== null; },
+        };
+    }
+
     const errors = new WM(), ranges = new WM();
     function makeError(code, message) { const e = Object.create(MediaError.prototype); apply(wmSet, errors, [e, { code, message }]); return e; }
     const errorOf = o => { if (o === null || typeof o !== 'object' || !apply(wmHas, errors, [o])) throw new TE('Illegal invocation'); return apply(wmGet, errors, [o]); };
-    function emptyRanges() { const r = Object.create(TimeRanges.prototype); apply(wmSet, ranges, [r, true]); return r; }
-    const rangeOf = o => { if (o === null || typeof o !== 'object' || !apply(wmHas, ranges, [o])) throw new TE('Illegal invocation'); };
+    function makeRanges(list) { const r = Object.create(TimeRanges.prototype); apply(wmSet, ranges, [r, list]); return r; }
+    const rangeOf = o => { if (o === null || typeof o !== 'object' || !apply(wmHas, ranges, [o])) throw new TE('Illegal invocation'); return apply(wmGet, ranges, [o]); };
+    if (bridge !== undefined) bridge.ranges = makeRanges;
     const out = [];
     const M = 'HTMLMediaElement', V = 'HTMLVideoElement';
     const get = (i, name, f) => out.push([i, name, f, undefined, undefined, 0, true]);
@@ -113,11 +308,13 @@ const SOURCE: &str = r#"(function (DOMException) {
     const method = (i, name, length, f) => out.push([i, name, undefined, undefined, f, length, true]);
     get('MediaError', 'code', function () { return errorOf(this).code; });
     get('MediaError', 'message', function () { return errorOf(this).message; });
-    get('TimeRanges', 'length', function () { rangeOf(this); return 0; });
-    for (const name of ['start', 'end']) method('TimeRanges', name, 1, function (index) {
-        rangeOf(this);
+    get('TimeRanges', 'length', function () { return rangeOf(this).length; });
+    for (const [name, at] of [['start', 0], ['end', 1]]) method('TimeRanges', name, 1, function (index) {
+        const list = rangeOf(this);
         if (arguments.length === 0) throw new TE("Failed to execute '" + name + "' on 'TimeRanges': 1 argument required, but only 0 present.");
-        throw new DOMException("Failed to execute '" + name + "' on 'TimeRanges': The index provided (" + (index >>> 0) + ") is greater than or equal to the maximum bound (0).", 'IndexSizeError');
+        index >>>= 0;
+        if (index >= list.length) throw new DOMException("Failed to execute '" + name + "' on 'TimeRanges': The index provided (" + index + ") is greater than or equal to the maximum bound (" + list.length + ").", 'IndexSizeError');
+        return list[index][at];
     });
     for (const [name, value] of [['MEDIA_ERR_ABORTED', 1], ['MEDIA_ERR_NETWORK', 2], ['MEDIA_ERR_DECODE', 3], ['MEDIA_ERR_SRC_NOT_SUPPORTED', 4]]) {
         Object.defineProperty(MediaError, name, { value, enumerable: true });
@@ -156,32 +353,63 @@ const SOURCE: &str = r#"(function (DOMException) {
         const l = v.toLowerCase();
         return l === 'none' || l === 'metadata' ? l : l === 'auto' || l === '' ? 'auto' : 'metadata';
     }, function (value) { media(this); apply(setAttribute, this, ['preload', String(value)]); });
-    for (const name of ['buffered', 'played', 'seekable']) get(M, name, function () { media(this); return emptyRanges(); });
+    get(M, 'buffered', function () { const s = media(this); return makeRanges(s.ms === null ? [] : bridge.buffered(s.ms)); });
+    get(M, 'played', function () {
+        const s = media(this);
+        if (!playing(s)) return makeRanges([]);
+        const list = s.played.map(r => [r[0], r[1]]);
+        if (s.running) { const t = position(s); if (t > s.anchorPos) list.push([s.anchorPos, t]); }
+        return makeRanges(list);
+    });
+    // Media Source Extensions §3.15.2: the seekable ranges of a source.
+    get(M, 'seekable', function () {
+        const s = media(this);
+        if (!playing(s)) return makeRanges([]);
+        const duration = bridge.duration(s.ms);
+        if (duration !== duration) return makeRanges([]);
+        if (duration !== Infinity) return makeRanges([[0, duration]]);
+        const buffered = bridge.buffered(s.ms), live = bridge.live(s.ms);
+        if (live !== null) {
+            if (buffered.length === 0) return makeRanges([[live[0], live[1]]]);
+            return makeRanges([[Math.min(live[0], buffered[0][0]), Math.max(live[1], buffered[buffered.length - 1][1])]]);
+        }
+        return makeRanges(buffered.length === 0 ? [] : [[0, buffered[buffered.length - 1][1]]]);
+    });
     method(M, 'load', 0, function () { load(media(this)); });
     method(M, 'canPlayType', 1, function (type) {
         media(this);
         if (arguments.length === 0) throw new TE("Failed to execute 'canPlayType' on 'HTMLMediaElement': 1 argument required, but only 0 present.");
-        String(type);
-        return '';
+        type = String(type);
+        if (bridge === undefined || !bridge.supported(type)) return '';
+        return /;\s*codecs\s*=/i.test(type) ? 'probably' : 'maybe';
     });
     get(M, 'readyState', function () { return media(this).readyState; });
-    get(M, 'seeking', function () { media(this); return false; });
-    both(M, 'currentTime', function () { return media(this).defaultTime; }, function (value) {
+    get(M, 'seeking', function () { return media(this).seeking; });
+    both(M, 'currentTime', function () { const s = media(this); return playing(s) ? position(s) : s.defaultTime; }, function (value) {
         const s = media(this);
         value = +value;
         if (!isFinite(value)) throw new TE("Failed to set the 'currentTime' property on 'HTMLMediaElement': The provided double value is non-finite.");
-        s.defaultTime = value;
+        if (playing(s)) seek(s, value); else s.defaultTime = value;
     });
-    method(M, 'fastSeek', 1, function (time) { const s = media(this); time = +time; if (!isFinite(time)) throw new TE("Failed to execute 'fastSeek' on 'HTMLMediaElement': The provided double value is non-finite."); s.defaultTime = time; });
-    get(M, 'duration', function () { media(this); return NaN; });
+    method(M, 'fastSeek', 1, function (time) {
+        const s = media(this);
+        time = +time;
+        if (!isFinite(time)) throw new TE("Failed to execute 'fastSeek' on 'HTMLMediaElement': The provided double value is non-finite.");
+        if (playing(s)) seek(s, time); else s.defaultTime = time;
+    });
+    get(M, 'duration', function () { const s = media(this); return playing(s) ? bridge.duration(s.ms) : NaN; });
     get(M, 'paused', function () { return media(this).paused; });
-    get(M, 'ended', function () { media(this); return false; });
+    get(M, 'ended', function () { return isEnded(media(this)); });
     function rate(name) {
         both(M, name, function () { return media(this)[name]; }, function (value) {
             const s = media(this);
             value = +value;
             if (!isFinite(value)) throw new TE("Failed to set the '" + name + "' property on 'HTMLMediaElement': The provided double value is non-finite.");
-            if (s[name] !== value) { s[name] = value; queue(s, 'ratechange'); }
+            if (s[name] !== value) {
+                // A running clock goes on from where it is at the new rate.
+                if (name === 'playbackRate' && s.running) { const t = position(s); addPlayed(s, s.anchorPos, t); s.position = t; s.anchorPos = t; s.anchorAt = now(); }
+                s[name] = value; queue(s, 'ratechange');
+            }
         });
     }
     rate('defaultPlaybackRate'); rate('playbackRate');
@@ -200,14 +428,23 @@ const SOURCE: &str = r#"(function (DOMException) {
         const promise = new P((resolve, reject) => { entry = { resolve, reject }; });
         s.pending.push(entry);
         if (s.networkState === 0 && !s.selecting) select(s);
-        if (s.paused) { s.paused = false; queue(s, 'play'); queue(s, 'waiting'); }
+        if (isEnded(s)) seek(s, 0);
+        s.autoplaying = false;
+        if (s.paused) {
+            s.paused = false;
+            queue(s, 'play');
+            if (s.readyState <= 2) queue(s, 'waiting'); else notifyPlaying(s);
+        } else if (s.readyState >= 3) later(() => resolvePlay(s), 0);
+        monitor(s);
         return promise;
     });
     method(M, 'pause', 0, function () {
         const s = media(this);
         if (s.networkState === 0 && !s.selecting) select(s);
+        s.autoplaying = false;
         if (!s.paused) {
             s.paused = true;
+            stop(s);
             later(() => { fire(s.el, 'timeupdate'); fire(s.el, 'pause'); reject(s, 'AbortError', 'The play() request was interrupted by a call to pause().'); }, 0);
         }
     });
@@ -281,8 +518,8 @@ const SOURCE: &str = r#"(function (DOMException) {
         }, function (value) { media(this, true); value >>>= 0; apply(setAttribute, this, [name, String(value > 2147483647 ? 0 : value)]); });
     }
     size('width'); size('height');
-    get(V, 'videoWidth', function () { media(this, true); return 0; });
-    get(V, 'videoHeight', function () { media(this, true); return 0; });
+    get(V, 'videoWidth', function () { const s = media(this, true); return s.readyState > 0 ? s.width : 0; });
+    get(V, 'videoHeight', function () { const s = media(this, true); return s.readyState > 0 ? s.height : 0; });
     both(V, 'poster', function () {
         media(this, true);
         const raw = apply(getAttribute, this, ['poster']);
@@ -311,7 +548,8 @@ pub(crate) fn register(context: &mut Context) -> JsResult<()> {
             crate::window::interface(name, target.clone(), context)?;
         }
     }
-    let given = [context.global_object().get(js_string!("DOMException"), context)?];
+    let bridge = context.get_data::<crate::mse::Bridge>().map_or(JsValue::undefined(), |b| b.0.clone().into());
+    let given = [context.global_object().get(js_string!("DOMException"), context)?, bridge];
     let factory = context.eval(Source::from_bytes(SOURCE.as_bytes()))?;
     let Some(entries) = factory.as_object().map(|f| f.call(&JsValue::undefined(), &given, context)).transpose()?.and_then(|v| v.as_object()) else {
         return Ok(());

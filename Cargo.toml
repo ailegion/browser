@@ -33,6 +33,7 @@ browser-style = { path = "crates/style" }
 browser-layout = { path = "crates/layout" }
 browser-paint = { path = "crates/paint" }
 browser-script = { path = "crates/script" }
+browser-media = { path = "crates/media" }
 browser-tab = { path = "crates/tab" }
 browser-chrome = { path = "crates/chrome" }
 browser-store = { path = "crates/store" }

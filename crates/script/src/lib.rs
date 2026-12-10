@@ -52,6 +52,7 @@ mod history;
 mod media;
 mod animations;
 mod mediael;
+mod mse;
 mod members;
 mod messaging;
 mod mime;
@@ -1553,6 +1554,7 @@ fn register_window(context: &mut Context) -> JsResult<()> {
     traversal::register(context)?;
     platform::register(context)?;
     range::register(context)?;
+    mse::register(context)?;
     mediael::register(context)?;
     sheets::register(context)?;
     observers::register(context)?;
@@ -5688,7 +5690,113 @@ mod tests {
                            a.buffered instanceof TimeRanges, p instanceof Promise, v.width, v.height, v.videoWidth, v.muted, v.loop, v.autoplay, v.preload, v.src, v.currentSrc, \
                            HTMLMediaElement.HAVE_ENOUGH_DATA, v.NETWORK_NO_SOURCE, MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED, v.textTracks.length, v.addTextTrack('captions', 'x').kind, \
                            v.textTracks.length, a.playbackRate, a.defaultMuted].join(' ')"),
-            "function  true 0 3  true 0 1 0 true true 320 0 0 true true false metadata   4 3 4 0 captions 1 1 false"
+            "function maybe true 0 3  true 0 1 0 true true 320 0 0 true true false metadata   4 3 4 0 captions 1 1 false"
+        );
+        assert!(lines(&mut h).is_empty());
+    }
+
+    /// Media Source Extensions: a `<video>` attached to a `MediaSource`
+    /// by an object URL, fed an initialization segment and media
+    /// segments; the ready states, the events, seeking, the clock, the
+    /// end of the stream, removal and the errors.
+    #[test]
+    fn media_source_feeds_a_video_element() {
+        use browser_media::mp4::testing::{init_segment, media_segment};
+        let js = |bytes: Vec<u8>| format!("new Uint8Array([{}])", bytes.iter().map(u8::to_string).collect::<Vec<_>>().join(","));
+        let second = |start: u64| js(media_segment(1, start, &(0..25).map(|i| (40, 0, i == 0)).collect::<Vec<_>>()));
+        let mut h = host();
+        h.lend_document(browser_dom::parse_html(b"<!DOCTYPE html><body><video id=v></video></body>"), false, Default::default());
+        let spin = |h: &mut ScriptHost| {
+            for _ in 0..12 {
+                h.run_timers(Instant::now() + std::time::Duration::from_millis(2));
+            }
+        };
+        assert_eq!(
+            eval(&mut h, "var v = document.getElementById('v'), ms = new MediaSource(), log = [], t = function (f) { try { f(); return 'no'; } catch (e) { return e.name; } }; \
+                          ['sourceopen', 'sourceended', 'sourceclose'].forEach(function (n) { ms.addEventListener(n, function () { log.push(n); }); }); \
+                          ['loadstart', 'durationchange', 'loadedmetadata', 'resize', 'loadeddata', 'canplay', 'canplaythrough', 'play', 'playing', 'waiting', 'seeking', 'seeked', 'ended', 'pause', 'error', 'emptied'] \
+                              .forEach(function (n) { v.addEventListener(n, function () { log.push(n); }); }); \
+                          var url = URL.createObjectURL(ms); v.src = url; \
+                          [ms.readyState, isNaN(ms.duration), ms instanceof EventTarget, MediaSource.isTypeSupported('video/mp4; codecs=\"avc1.640028\"'), MediaSource.isTypeSupported('video/webm'), \
+                           MediaSource.isTypeSupported(''), url.indexOf('blob:') === 0, v.canPlayType('video/mp4; codecs=\"avc1.640028\"'), v.canPlayType('video/ogg'), \
+                           t(function () { ms.addSourceBuffer('video/mp4'); }), ms.sourceBuffers instanceof SourceBufferList, ms.sourceBuffers.length].join(' ')"),
+            "closed true true true false false true probably  InvalidStateError true 0"
+        );
+        spin(&mut h);
+        assert_eq!(eval(&mut h, "[ms.readyState, v.networkState, v.readyState, v.currentSrc === url, log.join(',')].join(' ')"), "open 2 0 true loadstart,sourceopen");
+        // The initialization segment: metadata.
+        assert_eq!(
+            eval(&mut h, &format!(
+                "log = []; var sb = ms.addSourceBuffer('video/mp4; codecs=\"avc1.640028\"'); \
+                 ['updatestart', 'update', 'updateend', 'error', 'abort'].forEach(function (n) {{ sb.addEventListener(n, function () {{ log.push(n); }}); }}); \
+                 sb.onupdateend = function () {{ log.push('on'); }}; \
+                 sb.appendBuffer({}); \
+                 [sb.updating, sb.mode, sb.timestampOffset, sb.appendWindowStart, sb.appendWindowEnd, ms.sourceBuffers.length, ms.sourceBuffers[0] === sb, ms.activeSourceBuffers.length, \
+                  t(function () {{ sb.appendBuffer(new Uint8Array(1)); }}), t(function () {{ ms.addSourceBuffer('video/webm'); }}), t(function () {{ ms.addSourceBuffer(''); }}), \
+                  t(function () {{ sb.appendBuffer(1); }}), t(function () {{ ms.duration = 5; }})].join(' ')",
+                js(init_segment(&[(1, true, 1000)], 0))
+            )),
+            "true segments 0 0 Infinity 1 true 0 InvalidStateError NotSupportedError TypeError TypeError InvalidStateError"
+        );
+        spin(&mut h);
+        assert_eq!(
+            eval(&mut h, "[sb.updating, ms.activeSourceBuffers[0] === sb, v.readyState, v.videoWidth, v.videoHeight, v.duration, ms.duration, v.buffered.length, v.seekable.length, log.join(',')].join(' ')"),
+            "false true 1 640 360 Infinity Infinity 0 0 updatestart,durationchange,loadedmetadata,resize,update,updateend,on"
+        );
+        // One second of frames: data at the position, some of it ahead.
+        eval(&mut h, &format!("log = []; sb.appendBuffer({});", second(0)));
+        spin(&mut h);
+        assert_eq!(
+            eval(&mut h, "[v.readyState, v.buffered.length, v.buffered.start(0), v.buffered.end(0), sb.buffered.end(0), v.seekable.end(0), v.paused, t(function () { v.buffered.end(1); }), log.join(',')].join(' ')"),
+            "3 1 0 1 1 1 true IndexSizeError updatestart,update,updateend,on,loadeddata,canplay"
+        );
+        // Three more: enough to play through.
+        for start in [1000, 2000, 3000] {
+            eval(&mut h, &format!("sb.appendBuffer({});", second(start)));
+            spin(&mut h);
+        }
+        assert_eq!(eval(&mut h, "[v.readyState, v.buffered.end(0), log.indexOf('canplaythrough') > 0].join(' ')"), "4 4 true");
+        // Playing: the clock moves the position; pausing holds it.
+        eval(&mut h, "log = []; var played = 'no'; v.play().then(function () { played = 'yes'; });");
+        spin(&mut h);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert_eq!(eval(&mut h, "[v.paused, played, v.currentTime > 0.02, v.currentTime < 1, v.ended, log.join(',')].join(' ')"), "false yes true true false play,playing");
+        eval(&mut h, "log = []; v.pause(); var held = v.currentTime;");
+        spin(&mut h);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert_eq!(eval(&mut h, "[v.paused, v.currentTime === held, v.played.length, v.played.start(0), v.played.end(0) === held, log.join(',')].join(' ')"), "true true 1 0 true pause");
+        // A seek to where nothing is buffered waits for data there.
+        eval(&mut h, "log = []; v.currentTime = 10;");
+        spin(&mut h);
+        assert_eq!(eval(&mut h, "[v.seeking, v.currentTime, v.readyState, log.join(',')].join(' ')"), "true 10 1 seeking");
+        eval(&mut h, &format!("log = []; sb.appendBuffer({});", second(10000)));
+        spin(&mut h);
+        assert_eq!(
+            eval(&mut h, "[v.seeking, v.readyState, v.buffered.length, v.buffered.start(1), v.buffered.end(1), log.join(',')].join(' ')"),
+            "false 3 2 10 11 updatestart,update,updateend,on,canplay,seeked"
+        );
+        // The end of the stream: the duration is the highest end time.
+        eval(&mut h, "log = []; ms.endOfStream();");
+        spin(&mut h);
+        assert_eq!(eval(&mut h, "[ms.readyState, ms.duration, v.duration, v.seekable.end(0), v.readyState, log.join(',')].join(' ')"), "ended 11 11 11 4 sourceended,durationchange,canplaythrough");
+        eval(&mut h, "log = []; v.currentTime = 11;");
+        spin(&mut h);
+        assert_eq!(eval(&mut h, "[v.ended, v.currentTime, v.paused, log.join(',')].join(' ')"), "true 11 true seeking,seeked,ended");
+        // Removal reopens the source; the ranges follow.
+        eval(&mut h, "log = []; sb.remove(0, 2);");
+        assert_eq!(eval(&mut h, "[sb.updating, ms.readyState, t(function () { sb.remove(1, 0); })].join(' ')"), "true open InvalidStateError");
+        spin(&mut h);
+        assert_eq!(eval(&mut h, "[sb.updating, v.buffered.start(0), v.buffered.end(0), t(function () { sb.remove(1, 0); }), log.join(',')].join(' ')"), "false 2 4 TypeError sourceopen,updatestart,update,updateend,on");
+        // Bytes that are no segment: the append error, then a decode error.
+        eval(&mut h, "log = []; sb.appendBuffer(new Uint8Array([0, 0, 0, 4, 1, 2, 3, 4]));");
+        spin(&mut h);
+        assert_eq!(eval(&mut h, "[ms.readyState, v.error.code, sb.updating, log.join(',')].join(' ')"), "ended 3 false updatestart,error,updateend,on,sourceended,error");
+        // Loading something else detaches the source.
+        eval(&mut h, "log = []; v.removeAttribute('src'); v.load();");
+        spin(&mut h);
+        assert_eq!(
+            eval(&mut h, "[ms.readyState, ms.sourceBuffers.length, isNaN(ms.duration), v.readyState, v.buffered.length, t(function () { sb.buffered; }), t(function () { sb.appendBuffer(new Uint8Array(1)); }), log.join(',')].join(' ')"),
+            "closed 0 true 0 0 InvalidStateError InvalidStateError emptied,sourceclose"
         );
         assert!(lines(&mut h).is_empty());
     }
