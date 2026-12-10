@@ -742,6 +742,7 @@ impl LayoutEngine {
             gutter_right: 0.0,
             gutter_left: 0.0,
             gutter_bottom: 0.0,
+            overlay: false,
             rtl: false,
             offset: (0.0, 0.0),
         };
@@ -780,6 +781,7 @@ impl LayoutEngine {
             overflow_x: vo.x,
             overflow_y: vo.y,
             thickness: 0.0,
+            bar: 0.0,
             gutter_x: false,
             gutter_y: false,
             start_gutter: false,
@@ -2926,7 +2928,17 @@ fn finish_scroll_info(
 ) -> ScrollInfo {
     let overflows_x = crate::overflow_past(scroll_width, scrollport.width) > 0.0;
     let overflows_y = crate::overflow_past(scroll_height, scrollport.height) > 0.0;
-    let bar = |o: Overflow, overflows: bool| plan.thickness > 0.0 && (o == Overflow::Scroll || (o == Overflow::Auto && overflows));
+    // An overlay bar shows what can be scrolled: only an axis that
+    // overflows has one (`overflow: scroll` alone brings none).
+    let overlay = plan.thickness <= 0.0 && plan.bar > 0.0;
+    let bar = |o: Overflow, overflows: bool| {
+        plan.bar > 0.0
+            && if overlay {
+                overflows && matches!(o, Overflow::Scroll | Overflow::Auto)
+            } else {
+                o == Overflow::Scroll || (o == Overflow::Auto && overflows)
+            }
+    };
     ScrollInfo {
         padding_box,
         scrollport,
@@ -2935,12 +2947,13 @@ fn finish_scroll_info(
         scroll_height,
         overflow_x: plan.overflow_x,
         overflow_y: plan.overflow_y,
-        thickness: plan.thickness,
+        thickness: plan.bar,
         vertical_bar: bar(plan.overflow_y, overflows_y),
         horizontal_bar: bar(plan.overflow_x, overflows_x),
         gutter_right: gr,
         gutter_left: gl,
         gutter_bottom: gb,
+        overlay,
         rtl: plan.rtl,
         offset: (0.0, 0.0),
     }
@@ -4745,6 +4758,85 @@ mod tests {
         let (label, button) = (box_of(&tree, by_id(&doc, "label")), box_of(&tree, by_id(&doc, "b")));
         assert!(label.y < button.y + button.height && button.y < label.y + label.height && label.height < 30.0 && button.height < 30.0, "the heading row: label {label:?} button {button:?} menu {:?}", box_of(&tree, by_id(&doc, "m")));
         assert_eq!(lines.len(), texts.len() + 2, "one line per text: {lines:?}");
+    }
+
+    /// A menu that scrolls: its scrollbar's gutter narrows the heading row,
+    /// the button wraps under the label, and the heading is two lines high
+    /// (the list starts under the button, not under it drawn on top).
+    #[test]
+    fn a_heading_row_that_wraps_for_a_scrollbar_gutter_grows() {
+        if crate::SCROLLBAR_THICKNESS == 0.0 {
+            return;
+        }
+        let rows: String = (0..20).map(|i| format!("<li><a href=#>row {i}</a></li>")).collect();
+        let (doc, tree) = layout(
+            &format!(
+                "<body><div style='position:relative'><div id=m style='position:absolute;overflow:hidden auto;width:max-content;max-width:200px;max-height:200px;padding:16px'>\
+                 <div id=h><div id=label>Main menu and tools</div><button id=b>move to sidebar</button></div><ul id=u>{rows}</ul></div></div></body>"
+            ),
+            "ul { margin: 0; padding: 0; list-style: none } li { margin: 0 } a { display: flex; padding: 6px 0 } \
+             #m { font-size: 14px; line-height: 22.4px } \
+             #label { display: inline-block; vertical-align: middle; margin: 0 8px 0 0; font-weight: bold } \
+             #b { font-size: 12px; padding: 4px 8px; border: 0 }",
+        );
+        let info = tree.scroller(by_id(&doc, "m")).expect("a scroll container").clone();
+        assert!(info.gutter_right > 0.0, "it scrolls");
+        let (h, label, button, list) = (box_of(&tree, by_id(&doc, "h")), box_of(&tree, by_id(&doc, "label")), box_of(&tree, by_id(&doc, "b")), box_of(&tree, by_id(&doc, "u")));
+        assert!(button.y >= label.y + label.height - 1.0, "the case: the button wrapped under the label: {label:?} {button:?}");
+        assert!(button.y + button.height <= h.y + h.height + 0.5 && list.y >= button.y + button.height - 0.5, "heading {h:?} button {button:?} list {list:?}");
+    }
+
+    /// Overlay scrollbars take no room: no gutter for `auto`, `scroll` or
+    /// `scrollbar-gutter: stable`; a bar only on an axis that overflows,
+    /// at the padding box's edge over the content, each ending where the
+    /// other runs, without arrow buttons or a corner.
+    #[test]
+    fn overlay_scrollbars_take_no_room() {
+        crate::with_overlay_scrollbars(true, || {
+            let t = crate::OVERLAY_SCROLLBAR_THICKNESS;
+            let (doc, tree) = layout(
+                "<body style='margin:0'><div id=a style='overflow:auto;width:200px;height:100px'><div id=ac style='height:300px'>x</div></div>\
+                 <div id=s style='overflow:scroll;width:200px;height:100px'><div id=sc>x</div></div>\
+                 <div id=g style='overflow:auto;scrollbar-gutter:stable both-edges;width:200px;height:100px'><div id=gc>x</div></div>\
+                 <div id=b style='overflow:auto;width:200px;height:100px'><div style='width:500px;height:300px'>x</div></div>\
+                 <div id=n style='overflow:auto;scrollbar-width:thin;width:200px;height:100px'><div style='height:300px'>x</div></div>\
+                 <div style='height:3000px'></div></body>",
+                "",
+            );
+            let info = |id: &str| tree.scroller(by_id(&doc, id)).expect("a scroll container").clone();
+            // `auto` with overflow: the content keeps the whole width.
+            let a = info("a");
+            assert_eq!((a.gutter_right, a.gutter_left, a.gutter_bottom), (0.0, 0.0, 0.0));
+            assert_eq!(a.scrollport, a.padding_box);
+            assert_eq!(box_of(&tree, by_id(&doc, "ac")).width, 200.0);
+            assert_eq!((a.overlay, a.vertical_bar, a.horizontal_bar), (true, true, false));
+            let g = a.vertical_scrollbar().expect("a bar");
+            assert_eq!(g.bar, Rect::new(200.0 - t, 0.0, t, 100.0));
+            assert_eq!((g.overlay, g.button, g.button_start_rect()), (true, 0.0, None));
+            assert_eq!(g.thumb_length(), 100.0 * 100.0 / 300.0);
+            assert_eq!(a.corner(), None);
+            // `scroll` and a stable gutter reserve nothing, and nothing
+            // overflows: no bars.
+            for id in ["s", "g"] {
+                let i = info(id);
+                assert_eq!((i.gutter_right, i.gutter_left, i.gutter_bottom, i.vertical_bar, i.horizontal_bar), (0.0, 0.0, 0.0, false, false), "{id}");
+                assert_eq!(i.scrollport, i.padding_box, "{id}");
+            }
+            assert_eq!(box_of(&tree, by_id(&doc, "sc")).width, 200.0);
+            assert_eq!(box_of(&tree, by_id(&doc, "gc")).x, 0.0);
+            // Both axes overflow: each bar ends where the other runs.
+            let b = info("b");
+            let top = b.padding_box.y;
+            assert_eq!(b.vertical_scrollbar().expect("a bar").bar, Rect::new(200.0 - t, top, t, 100.0 - t));
+            assert_eq!(b.horizontal_scrollbar().expect("a bar").bar, Rect::new(0.0, top + 100.0 - t, 200.0 - t, t));
+            assert_eq!(b.corner(), None);
+            // `thin`.
+            assert_eq!(info("n").thickness, crate::THIN_OVERLAY_SCROLLBAR_THICKNESS);
+            // The page: the root is as wide as the viewport.
+            let v = &tree.viewport;
+            assert_eq!((v.overlay, v.vertical_bar, v.scrollport.width, tree.content_width), (true, true, 800.0, 800.0));
+            assert_eq!(v.vertical_scrollbar().expect("a bar").bar, Rect::new(800.0 - t, 0.0, t, 600.0));
+        });
     }
 
     /// The top of every line of text in the tree, in tree order.

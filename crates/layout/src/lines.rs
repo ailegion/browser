@@ -125,8 +125,16 @@ pub(crate) fn place_lines(
         let top = tops.and_then(|t| t.get(i).copied()).unwrap_or(y);
         let mut p = place_line(&line, content, decor, fonts, &mut metrics, top, base);
         // As browsers: the line parley makes after a trailing newline holds
-        // nothing and takes no room (`<p>a<br></p>` is one line tall).
-        if i + 1 == count && i > 0 && line.text_range().is_empty() {
+        // nothing and takes no room (`<p>a<br></p>` is one line tall). A
+        // last line with a box on it (an inline-block that wrapped, which
+        // has no text of the root's) is a line like any other.
+        let has_atomic = || {
+            line.items().any(|item| {
+                matches!(item, PositionedLayoutItem::InlineBox(b)
+                    if matches!(LineItemId::decode(b.id, content.atomics.len(), content.boxes.len()), LineItemId::Atomic(_)))
+            })
+        };
+        if i + 1 == count && i > 0 && line.text_range().is_empty() && !has_atomic() {
             p.height = 0.0;
         }
         y = p.bottom();

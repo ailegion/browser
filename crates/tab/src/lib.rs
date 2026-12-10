@@ -16,6 +16,13 @@ mod storage;
 
 pub use storage::{SessionStorage, StorageChange, TabStores, WebStorage};
 
+/// Whether pages get overlay scrollbars (`browser_layout::
+/// set_overlay_scrollbars`): the shell says so once at start, before any
+/// tab, from the system's setting.
+pub fn set_overlay_scrollbars(on: bool) {
+    browser_layout::set_overlay_scrollbars(on);
+}
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};

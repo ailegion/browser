@@ -660,6 +660,9 @@ pub(crate) struct TabState {
     /// highlights: the target, whether the vertical bar, the part.
     bar_hover: Option<(ScrollTarget, bool, ScrollbarPart)>,
     bar_pressed: Option<(ScrollTarget, bool, ScrollbarPart)>,
+    /// The overlay scrollbars showing: each target with when it was last
+    /// scrolled or under the pointer (`scrolling.rs`, `bar_opacity`).
+    bars_shown: HashMap<ScrollTarget, std::time::Instant>,
     /// Middle-click autoscroll.
     pan: Option<Pan>,
     /// The scrolls in flight, one per target (`scrolling.rs`).
@@ -984,6 +987,7 @@ impl TabState {
             bar_repeat: None,
             bar_hover: None,
             bar_pressed: None,
+            bars_shown: HashMap::new(),
             pan: None,
             scroll_animations: HashMap::new(),
             press_scroll_start: None,
@@ -2783,6 +2787,7 @@ impl TabState {
             self.autoscroll,
             self.bar_repeat.as_ref().map(|r| r.next),
             self.scroll_drag_wake(),
+            self.bars_shown_wake(),
             self.pan_next_wake(),
             self.scrollend_wake(),
             self.scroll_animation_wake(),
@@ -2808,6 +2813,7 @@ impl TabState {
         }
         self.bar_repeat_tick(now);
         self.scroll_drag_tick(now);
+        self.bars_shown_tick(now);
         self.pan_tick(now);
         self.scroll_animations_tick(now);
         // A web font's block period ended (its text is drawn in the
@@ -6033,17 +6039,33 @@ impl TabState {
                 Some((ScrollTarget::Element(n), v, p)) => Some((n, v, p)),
                 _ => None,
             },
+            scrollbars_shown: {
+                let now = std::time::Instant::now();
+                self.bars_shown
+                    .keys()
+                    .filter_map(|t| match t {
+                        ScrollTarget::Element(n) => Some((*n, self.bar_opacity(*t, now))),
+                        ScrollTarget::Page => None,
+                    })
+                    .collect()
+            },
         };
         let started = std::time::Instant::now();
         paint(tree, &self.images, &options, &mut self.scene);
         tracing::debug!(tab = self.id.0, paint_ms = started.elapsed().as_millis(), "repaint");
-        // The page's classic scrollbars, over everything, in their gutters
-        // (the elements' are the painter's, roadmap 4a (4s) block 4).
+        // The page's scrollbars, over everything: classic ones in their
+        // gutters, overlay ones while they show (the elements' are the
+        // painter's, roadmap 4a (4s) block 4).
         let page = tree.viewport.clone();
         let (vertical, horizontal, corner) = {
             let mut page = page;
             page.offset = (self.scroll_x, self.scroll_y);
-            (page.vertical_scrollbar(), page.horizontal_scrollbar(), page.corner())
+            let opacity = if page.overlay { self.bar_opacity(ScrollTarget::Page, std::time::Instant::now()) } else { 1.0 };
+            (
+                page.vertical_scrollbar().map(|g| g.shown(opacity)),
+                page.horizontal_scrollbar().map(|g| g.shown(opacity)),
+                page.corner(),
+            )
         };
         let transform = vello::kurbo::Affine::scale(f64::from(self.viewport.scale_factor));
         // The viewport's bars take the root element's `scrollbar-color`.
@@ -6656,6 +6678,60 @@ mod tests {
         h.state.handle_shell(ShellToTab::MouseUp { x, y: grab + 80.0, button: MouseButton::Left });
         assert!(h.state.scroll_y > latest, "the release applies the last move");
         assert!(h.state.scroll_drag.is_none());
+    }
+
+    /// Overlay scrollbars: the page keeps the viewport's whole width; the
+    /// bar is hidden and takes no press until the pointer moves in the
+    /// page or it scrolls; shown, its track pages and its thumb drags;
+    /// left alone it fades and is gone.
+    #[test]
+    fn overlay_scrollbars_show_when_used_and_fade() {
+        browser_layout::with_overlay_scrollbars(true, || {
+            use std::time::{Duration, Instant};
+            let t = browser_layout::OVERLAY_SCROLLBAR_THICKNESS;
+            let mut h = Harness::load(TALL);
+            let page = |h: &Harness| h.state.scroll_info(ScrollTarget::Page).expect("layout");
+            assert_eq!((page(&h).scrollport.width, page(&h).overlay), (800.0, true));
+            let bar = page(&h).vertical_scrollbar().expect("tall page has a scrollbar");
+            assert_eq!(bar.bar, Rect::new(800.0 - t, 0.0, t, 600.0));
+            let x = 800.0 - t / 2.0;
+            // Hidden: nothing there for the pointer.
+            assert_eq!(h.state.bar_opacity(ScrollTarget::Page, Instant::now()), 0.0);
+            assert!(h.state.scrollbar_at(x, 500.0).is_none());
+            assert!(!h.state.over_page_scrollbar(x, 500.0));
+            // The pointer moves in the page: the bar shows, and can be
+            // pressed. A press on the track below the thumb pages down.
+            h.send(ShellToTab::MouseMove { x: 100.0, y: 100.0 });
+            assert_eq!(h.state.bar_opacity(ScrollTarget::Page, Instant::now()), 1.0);
+            h.send(ShellToTab::MouseMove { x, y: 500.0 });
+            assert!(matches!(h.state.scrollbar_at(x, 500.0), Some((ScrollTarget::Page, _, ScrollbarPart::TrackAfter))));
+            h.send(ShellToTab::MouseDown { x, y: 500.0, button: MouseButton::Left });
+            h.send(ShellToTab::MouseUp { x, y: 500.0, button: MouseButton::Left });
+            assert_eq!(h.state.scroll_y, 560.0);
+            // The thumb drags.
+            let thumb = page(&h).vertical_scrollbar().expect("bar").thumb_rect();
+            h.send(ShellToTab::MouseDown { x, y: thumb.y + 5.0, button: MouseButton::Left });
+            h.send(ShellToTab::MouseMove { x, y: 5.0 });
+            assert_eq!(h.state.scroll_y, 0.0);
+            // Held, it stays whatever the time.
+            assert_eq!(h.state.bar_opacity(ScrollTarget::Page, Instant::now() + Duration::from_secs(60)), 1.0);
+            h.send(ShellToTab::MouseUp { x, y: 5.0, button: MouseButton::Left });
+            // The pointer leaves the bar: whole for a second, then fading,
+            // then gone.
+            h.send(ShellToTab::MouseMove { x: 100.0, y: 100.0 });
+            let left = Instant::now();
+            assert_eq!(h.state.bar_opacity(ScrollTarget::Page, left), 1.0);
+            let fading = h.state.bar_opacity(ScrollTarget::Page, left + Duration::from_millis(1150));
+            assert!(fading > 0.0 && fading < 1.0, "{fading}");
+            assert_eq!(h.state.bar_opacity(ScrollTarget::Page, left + Duration::from_secs(3)), 0.0);
+            assert!(h.state.bars_shown_wake().is_some());
+            h.state.needs_paint = false;
+            h.state.bars_shown_tick(left + Duration::from_secs(3));
+            assert!(h.state.needs_paint && h.state.bars_shown.is_empty() && h.state.bars_shown_wake().is_none());
+            // A scroll from anywhere shows it again.
+            h.state.set_scroll(ScrollTarget::Page, (0.0, 40.0), false);
+            assert_eq!(h.state.bar_opacity(ScrollTarget::Page, Instant::now()), 1.0);
+        });
     }
 
     #[test]

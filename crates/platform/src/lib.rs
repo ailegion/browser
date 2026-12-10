@@ -93,3 +93,61 @@ pub fn reset_heap_peak() {
 pub fn mib(bytes: usize) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
+
+/// Whether the system hides scrollbars while they are not in use (overlay
+/// scrollbars). Windows: the "Always show scrollbars" accessibility
+/// setting, off unless the user turned it on (the `DynamicScrollbars`
+/// value of `HKCU\Control Panel\Accessibility`: 0 when the bars always
+/// show; a value never written means the system's default, hiding them).
+/// macOS hides them by default; elsewhere bars always show.
+pub fn scrollbars_hide_automatically() -> bool {
+    #[cfg(windows)]
+    {
+        windows_dynamic_scrollbars().unwrap_or(true)
+    }
+    #[cfg(not(windows))]
+    {
+        cfg!(target_os = "macos")
+    }
+}
+
+#[cfg(windows)]
+fn windows_dynamic_scrollbars() -> Option<bool> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            key: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut core::ffi::c_void,
+            size: *mut u32,
+        ) -> i32;
+    }
+    // `HKEY_CURRENT_USER` is `(HKEY)(ULONG_PTR)((LONG)0x80000001)`.
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let sub_key = wide("Control Panel\\Accessibility");
+    let value = wide("DynamicScrollbars");
+    let mut data: u32 = 0;
+    let mut size: u32 = 4;
+    // SAFETY: `sub_key` and `value` are NUL-terminated UTF-16 strings that
+    // live past the call; `data` is a `u32` and `size` says it is 4 bytes,
+    // which is all `RRF_RT_REG_DWORD` lets the call write; the type
+    // out-pointer may be null. The call reads the registry and has no
+    // other effect.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub_key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut data).cast(),
+            &raw mut size,
+        )
+    };
+    (status == 0).then_some(data != 0)
+}

@@ -2482,6 +2482,61 @@ remaining lists as they stand.
         - not found yet: which 19b change makes the script fail
         The fix is the script working again, not hiding the text.
 
+        Layout fixes and overlay scrollbars (2026-12-10, found on
+        Wikipedia's menus against Firefox; the owner's go on each):
+        - an intrinsic-size run of a box laid out on its own no longer
+          adds `auto` scrollbar gutters (they stayed for the real layout)
+        - a line width is rounded up to the quarter pixel, never down,
+          and an inline root's lines are broken at its unrounded width;
+          an intrinsic width of an atomic, positioned or caption box is
+          rounded up to the whole pixel (text in a box of its own width
+          wrapped). Cells keep the old rounding (their text shortcut
+          answers the same). A box sized to its content can be up to
+          1px wider than in browsers, which keep fractions.
+        - content less than 1px past its scrollport is not overflow (no
+          bar, no gutter, nothing to scroll): boxes are whole pixels,
+          text is not. Not checked against a browser for a fixed-height
+          box with content a part of a pixel taller.
+        - a last line holding only an atomic box (an inline-block that
+          wrapped) has its height; it was taken for the empty line
+          after a trailing newline
+        - UA sheet: form controls have `line-height: normal`; buttons
+          and button inputs `box-sizing: border-box` (HTML rendering,
+          section numbers in the comments not re-read)
+        - OVERLAY SCROLLBARS (owner's decision: as Firefox on Windows
+          11). `browser_layout::set_overlay_scrollbars`, set once at
+          start by the shell from `browser_platform::
+          scrollbars_hide_automatically` (Windows: `DynamicScrollbars`
+          under `HKCU\Control Panel\Accessibility`, absent = hidden;
+          macOS on; elsewhere off). Overlay: no gutter of any kind
+          (`auto`, `scroll`, `scrollbar-gutter`), a bar only on an
+          axis that overflows, at the padding box's edge over the
+          content, 12px (thin 8px), no arrows, no corner; shown while
+          the box is scrolled or the pointer moves in it or is on the
+          bar, whole for 1s after, fading over 250ms; a hidden bar
+          takes no pointer. Classic bars are unchanged and are what
+          every older test runs with.
+          Decisions taken alone: the look, sizes and timings are ours
+          (no specification; Firefox's not measured); the system
+          setting is read at start only; the registry value's name is
+          from memory, not from documentation.
+          Not built: a change of the system setting while running; the
+          thumb's width animating between idle and hover; on macOS the
+          bars were not looked at (no machine).
+        Tests: layout `a_max_content_scroller_that_fits_has_no_gutter`,
+        `rows_of_a_max_content_menu_are_one_line_each`,
+        `a_heading_row_that_wraps_for_a_scrollbar_gutter_grows`,
+        `overlay_scrollbars_take_no_room`,
+        `a_gutter_from_a_closed_box_goes_when_it_opens`; tab
+        `overlay_scrollbars_show_when_used_and_fade`. Paint snapshot
+        `01-text-and-boxes` differs by 526 pixels (no difference
+        visible to the eye); the baseline was not replaced.
+        Open: Wikipedia's `jquery` module throws at start in our
+        engine ("TypeError: cannot convert 'null' or 'undefined' to
+        object", load.php bundle line 544 column 341), so nothing
+        built on it runs (the Tools menu's "Edit interlanguage links"
+        is one thing missing for it). The statement was not found yet.
+
         SKIPPED after block 3:
         - CSS nesting: the engine has none, so a nested rule is not
           kept and `CSSStyleRule.cssRules` is always empty

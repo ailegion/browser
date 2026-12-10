@@ -109,6 +109,56 @@ pub fn scrollbar_thickness(width: ScrollbarWidth) -> f32 {
     }
 }
 
+/// Overlay scrollbars (what Firefox draws on Windows 11 and every browser
+/// on macOS while the system hides scrollbars): a bar takes no room in
+/// layout (no gutter; `scrollbar-gutter` and `overflow: scroll` reserve
+/// nothing, CSS Overflow 3 §4.1), is drawn over the content of a box that
+/// overflows, and shows only while the box is scrolled or the pointer is
+/// over it. The shell sets this once at start from the system's setting;
+/// classic scrollbars (`SCROLLBAR_THICKNESS`) are the other mode.
+pub fn set_overlay_scrollbars(on: bool) {
+    OVERLAY_SCROLLBARS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether scrollbars are overlay ones (`set_overlay_scrollbars`).
+pub fn overlay_scrollbars() -> bool {
+    OVERLAY_OVERRIDE.with(std::cell::Cell::get).unwrap_or_else(|| OVERLAY_SCROLLBARS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Run `f` with overlay scrollbars on or off on this thread (tests).
+pub fn with_overlay_scrollbars<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let before = OVERLAY_OVERRIDE.with(|c| c.replace(Some(on)));
+    let out = f();
+    OVERLAY_OVERRIDE.with(|c| c.set(before));
+    out
+}
+
+static OVERLAY_SCROLLBARS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static OVERLAY_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The room across an overlay bar the pointer can press, and its thumb's
+/// width while the pointer is on the bar; idle, the thumb is thinner
+/// (`paint::scrollbar`).
+pub const OVERLAY_SCROLLBAR_THICKNESS: f32 = 12.0;
+pub const THIN_OVERLAY_SCROLLBAR_THICKNESS: f32 = 8.0;
+/// An overlay thumb is at least this long.
+pub const OVERLAY_MIN_THUMB: f32 = 24.0;
+
+/// The thickness of the bar drawn and pressed for a `scrollbar-width`:
+/// the classic one's, which is also its gutter's, or an overlay bar's.
+pub fn scrollbar_bar_thickness(width: ScrollbarWidth) -> f32 {
+    if !overlay_scrollbars() {
+        return scrollbar_thickness(width);
+    }
+    match width {
+        ScrollbarWidth::Auto => OVERLAY_SCROLLBAR_THICKNESS,
+        ScrollbarWidth::Thin => THIN_OVERLAY_SCROLLBAR_THICKNESS,
+        ScrollbarWidth::None => 0.0,
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub const SCROLLBAR_THICKNESS: f32 = 17.0;
 #[cfg(target_os = "macos")]
@@ -172,6 +222,10 @@ pub struct ScrollInfo {
     pub gutter_right: f32,
     pub gutter_left: f32,
     pub gutter_bottom: f32,
+    /// The bars are overlay ones (`set_overlay_scrollbars`): no gutters,
+    /// a bar only on an axis that overflows, drawn over the content at
+    /// the padding box's edge.
+    pub overlay: bool,
     /// `direction: rtl`: the scroll origin is the scrollport's top-right
     /// corner, the vertical scrollbar is on the left, and `offset.0` runs
     /// from `-(scroll_width - scrollport.width)` to 0.
@@ -245,7 +299,9 @@ impl ScrollInfo {
         }
         let p = &self.padding_box;
         let x = if self.rtl { p.x } else { p.right() - self.thickness };
-        Some(Rect::new(x, p.y, self.thickness, p.height - self.gutter_bottom))
+        // An overlay bar ends where the other one runs.
+        let bottom = if self.overlay && self.horizontal_bar { self.thickness } else { self.gutter_bottom };
+        Some(Rect::new(x, p.y, self.thickness, p.height - bottom))
     }
 
     /// The horizontal scrollbar's track, if one is shown.
@@ -254,17 +310,20 @@ impl ScrollInfo {
             return None;
         }
         let p = &self.padding_box;
-        Some(Rect::new(
-            p.x + self.gutter_left,
-            p.bottom() - self.thickness,
-            p.width - self.gutter_left - self.gutter_right,
-            self.thickness,
-        ))
+        // An overlay bar ends where the other one runs.
+        let (left, right) = if self.overlay {
+            let across = if self.vertical_bar { self.thickness } else { 0.0 };
+            if self.rtl { (across, 0.0) } else { (0.0, across) }
+        } else {
+            (self.gutter_left, self.gutter_right)
+        };
+        Some(Rect::new(p.x + left, p.bottom() - self.thickness, p.width - left - right, self.thickness))
     }
 
-    /// The square where both scrollbars meet, when both are shown.
+    /// The square where both scrollbars meet, when both are shown (overlay
+    /// bars leave it to the content).
     pub fn corner(&self) -> Option<Rect> {
-        if !self.vertical_bar || !self.horizontal_bar || self.thickness <= 0.0 {
+        if !self.vertical_bar || !self.horizontal_bar || self.thickness <= 0.0 || self.overlay {
             return None;
         }
         let p = &self.padding_box;
@@ -280,14 +339,7 @@ impl ScrollInfo {
     /// The geometry of the vertical scrollbar, if one is shown.
     pub fn vertical_scrollbar(&self) -> Option<ScrollbarGeometry> {
         let track = self.vertical_track()?;
-        Some(ScrollbarGeometry::new(
-            track,
-            true,
-            self.thickness,
-            self.scroll_height,
-            self.scrollport.height,
-            self.offset.1,
-        ))
+        Some(ScrollbarGeometry::new(track, true, self.thickness, self.scroll_height, self.scrollport.height, self.offset.1).overlay(self.overlay))
     }
 
     /// The geometry of the horizontal scrollbar, if one is shown. Its
@@ -298,7 +350,7 @@ impl ScrollInfo {
         let track = self.horizontal_track()?;
         let (mx, _) = self.max_offset();
         let position = if self.rtl { self.offset.0 + mx } else { self.offset.0 };
-        Some(ScrollbarGeometry::new(track, false, self.thickness, self.scroll_width, self.scrollport.width, position))
+        Some(ScrollbarGeometry::new(track, false, self.thickness, self.scroll_width, self.scrollport.width, position).overlay(self.overlay))
     }
 
     /// The scroll offset for a horizontal scrollbar position (the inverse
@@ -342,6 +394,11 @@ pub struct ScrollbarGeometry {
     /// The position along the bar's axis, 0 at the start, up to
     /// `max_position`.
     pub position: f32,
+    /// An overlay bar: no arrow buttons, a thumb no shorter than
+    /// `OVERLAY_MIN_THUMB`, drawn over the content with `opacity` (what
+    /// the tab shows of it: 1 while in use, fading out after, 0 hidden).
+    pub overlay: bool,
+    pub opacity: f32,
 }
 
 impl ScrollbarGeometry {
@@ -357,7 +414,24 @@ impl ScrollbarGeometry {
             content,
             viewport,
             position,
+            overlay: false,
+            opacity: 1.0,
         }
+    }
+
+    /// The same bar as an overlay one (or not).
+    pub fn overlay(mut self, overlay: bool) -> Self {
+        if overlay {
+            self.overlay = true;
+            self.button = 0.0;
+        }
+        self
+    }
+
+    /// The same bar shown with `opacity`.
+    pub fn shown(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
     }
 
     pub fn max_position(&self) -> f32 {
@@ -403,7 +477,8 @@ impl ScrollbarGeometry {
         if self.content <= 0.0 {
             return track;
         }
-        (track * self.viewport / self.content).max(self.thickness.min(track)).min(track)
+        let least = if self.overlay { OVERLAY_MIN_THUMB } else { self.thickness };
+        (track * self.viewport / self.content).max(least.min(track)).min(track)
     }
 
     pub fn thumb_rect(&self) -> Rect {

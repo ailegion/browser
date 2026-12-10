@@ -37,6 +37,11 @@ const REPEAT: Duration = Duration::from_millis(50);
 /// further than this many bar thicknesses from the bar (Blink's
 /// off-side multiplier).
 const SNAP_BACK_MULTIPLIER: f32 = 8.0;
+/// An overlay scrollbar stays whole this long after its box was last
+/// scrolled or the pointer last moved in it, then fades out over
+/// `BAR_FADE` (our own timing: no specification gives one).
+const BAR_HOLD: Duration = Duration::from_millis(1000);
+const BAR_FADE: Duration = Duration::from_millis(250);
 /// Middle-click autoscroll (Blink's `AutoscrollController`, as recalled):
 /// nothing within this radius of the press, then a speed in px/ms of
 /// `multiplier × distance^exponent` toward the pointer.
@@ -368,6 +373,7 @@ impl TabState {
         if changed {
             self.needs_paint = true;
             self.hover_dirty = true;
+            self.show_bars(target);
             // Boxes moved in the tree: what scripts read of it is found
             // again.
             self.view_rects_stale |= moves_boxes;
@@ -648,12 +654,19 @@ impl TabState {
     /// container there. The geometry is in page coordinates for an
     /// element's bar, viewport coordinates for the page's (the same at
     /// the viewport box).
+    ///
+    /// An overlay bar lies over the content and is there for the pointer
+    /// only while it shows (`bar_opacity`); the innermost scroll container
+    /// at the point whose shown bar is under it takes it.
     pub(super) fn scrollbar_at(&self, x: f32, y: f32) -> Option<(ScrollTarget, ScrollbarGeometry, ScrollbarPart)> {
         let tree = self.layout.as_ref()?;
+        let now = Instant::now();
         let page = self.scroll_info(ScrollTarget::Page)?;
-        for g in [page.vertical_scrollbar(), page.horizontal_scrollbar()].into_iter().flatten() {
-            if let Some(part) = g.hit(x, y) {
-                return Some((ScrollTarget::Page, g, part));
+        if !page.overlay || self.bar_opacity(ScrollTarget::Page, now) > 0.0 {
+            for g in [page.vertical_scrollbar(), page.horizontal_scrollbar()].into_iter().flatten() {
+                if let Some(part) = g.hit(x, y) {
+                    return Some((ScrollTarget::Page, g, part));
+                }
             }
         }
         if page.corner().is_some_and(|c| c.contains(x, y)) {
@@ -661,16 +674,100 @@ impl TabState {
         }
         let (px, py) = (x + self.scroll_x, y + self.scroll_y);
         let node = tree.hit_test(px, py)?;
-        let info = tree.scroller(node)?;
-        if !info.padding_box.contains(px, py) || info.scrollport.contains(px, py) {
+        if !page.overlay {
+            let info = tree.scroller(node)?;
+            if !info.padding_box.contains(px, py) || info.scrollport.contains(px, py) {
+                return None;
+            }
+            for g in [info.vertical_scrollbar(), info.horizontal_scrollbar()].into_iter().flatten() {
+                if let Some(part) = g.hit(px, py) {
+                    return Some((ScrollTarget::Element(node), g, part));
+                }
+            }
             return None;
         }
-        for g in [info.vertical_scrollbar(), info.horizontal_scrollbar()].into_iter().flatten() {
-            if let Some(part) = g.hit(px, py) {
-                return Some((ScrollTarget::Element(node), g, part));
+        for target in self.scroll_chain(Some(node)) {
+            let ScrollTarget::Element(n) = target else { continue };
+            if self.bar_opacity(target, now) <= 0.0 {
+                continue;
+            }
+            let Some(info) = tree.scroller(n) else { continue };
+            for g in [info.vertical_scrollbar(), info.horizontal_scrollbar()].into_iter().flatten() {
+                if let Some(part) = g.hit(px, py) {
+                    return Some((target, g, part));
+                }
             }
         }
         None
+    }
+
+    // ----- overlay scrollbars: when they show -----
+
+    /// A target with overlay bars was scrolled, or the pointer moved in
+    /// it: its bars show from now.
+    pub(super) fn show_bars(&mut self, target: ScrollTarget) {
+        let Some(info) = self.scroll_info(target) else { return };
+        if !info.overlay || !(info.vertical_bar || info.horizontal_bar) {
+            return;
+        }
+        let now = Instant::now();
+        // A bar hidden or fading comes back whole.
+        if !self.bars_shown.get(&target).is_some_and(|t| now.duration_since(*t) <= BAR_HOLD) {
+            self.needs_paint = true;
+        }
+        self.bars_shown.insert(target, now);
+    }
+
+    /// Whether the pointer is on a target's bar or holds it: the bar
+    /// stays as it is.
+    fn bar_held(&self, target: ScrollTarget) -> bool {
+        self.bar_hover.is_some_and(|(t, _, _)| t == target)
+            || self.bar_pressed.is_some_and(|(t, _, _)| t == target)
+            || self.scroll_drag.is_some_and(|d| d.target == target)
+            || self.bar_repeat.is_some_and(|r| r.target == target)
+    }
+
+    /// How much of a target's overlay bars shows: all of them while held
+    /// and for `BAR_HOLD` after the last scroll or pointer move, then
+    /// less over `BAR_FADE`, then nothing.
+    pub(super) fn bar_opacity(&self, target: ScrollTarget, now: Instant) -> f32 {
+        let Some(last) = self.bars_shown.get(&target) else { return 0.0 };
+        if self.bar_held(target) {
+            return 1.0;
+        }
+        let since = now.saturating_duration_since(*last);
+        if since <= BAR_HOLD {
+            1.0
+        } else {
+            (1.0 - (since - BAR_HOLD).as_secs_f32() / BAR_FADE.as_secs_f32()).max(0.0)
+        }
+    }
+
+    /// When a shown bar next changes: it starts to fade, or its fade
+    /// draws its next frame.
+    pub(super) fn bars_shown_wake(&self) -> Option<Instant> {
+        let now = Instant::now();
+        self.bars_shown
+            .iter()
+            .filter(|(t, _)| !self.bar_held(**t))
+            .map(|(_, last)| if now < *last + BAR_HOLD { *last + BAR_HOLD } else { now + ANIMATION_TICK })
+            .min()
+    }
+
+    /// Draw the fading bars again; the ones faded out are gone.
+    pub(super) fn bars_shown_tick(&mut self, now: Instant) {
+        let fading: Vec<(ScrollTarget, bool)> = self
+            .bars_shown
+            .iter()
+            .filter(|(t, last)| !self.bar_held(**t) && now >= **last + BAR_HOLD)
+            .map(|(t, last)| (*t, now >= *last + BAR_HOLD + BAR_FADE))
+            .collect();
+        for (target, gone) in fading {
+            self.needs_paint = true;
+            if gone {
+                self.bars_shown.remove(&target);
+            }
+        }
     }
 
     /// Whether a viewport point is on a scrollbar or a corner, the page's
@@ -694,6 +791,10 @@ impl TabState {
     pub(super) fn over_page_scrollbar(&self, x: f32, y: f32) -> bool {
         let Some(tree) = self.layout.as_ref() else { return false };
         let v = &tree.viewport;
+        // Hidden overlay bars cover nothing.
+        if v.overlay && self.bar_opacity(ScrollTarget::Page, Instant::now()) <= 0.0 {
+            return false;
+        }
         [v.vertical_track(), v.horizontal_track(), v.corner()]
             .into_iter()
             .flatten()
@@ -839,6 +940,10 @@ impl TabState {
     pub(super) fn scrollbar_mouse_up(&mut self) -> bool {
         self.apply_scroll_drag();
         let had = self.scroll_drag.is_some() || self.bar_repeat.is_some() || self.bar_pressed.is_some();
+        // A bar let go stays for its hold from now.
+        if let Some((target, _, _)) = self.bar_pressed {
+            self.show_bars(target);
+        }
         self.scroll_drag = None;
         self.bar_repeat = None;
         self.bar_pressed = None;
@@ -872,12 +977,27 @@ impl TabState {
     }
 
     /// Keep the scrollbar hover highlight current for the pointer.
+    ///
+    /// The pointer moving in a scroll container (and in the page) shows
+    /// its overlay bars, so a bar is there before the pointer reaches it.
     pub(super) fn update_bar_hover(&mut self) {
+        if let Some((x, y)) = self.mouse
+            && self.layout.as_ref().is_some_and(|t| t.viewport.overlay)
+        {
+            let under = self.layout.as_ref().and_then(|t| t.hit_test(x + self.scroll_x, y + self.scroll_y));
+            for target in self.scroll_chain(under) {
+                self.show_bars(target);
+            }
+        }
         let hover = self
             .mouse
             .and_then(|(x, y)| self.scrollbar_at(x, y))
             .map(|(t, g, p)| (t, g.vertical, p));
         if hover != self.bar_hover {
+            // A bar the pointer left stays for its hold from now.
+            if let Some((target, _, _)) = self.bar_hover {
+                self.show_bars(target);
+            }
             self.bar_hover = hover;
             self.needs_paint = true;
         }

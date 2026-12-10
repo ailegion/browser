@@ -38,9 +38,51 @@ fn krect(r: &Rect) -> KRect {
     KRect::new(r.x as f64, r.y as f64, r.right() as f64, r.bottom() as f64)
 }
 
+/// An overlay bar (`browser_layout::set_overlay_scrollbars`), over the
+/// content: a rounded translucent thumb, thin while the bar is only shown
+/// (the box was scrolled, the pointer is in it), as wide as the bar less a
+/// margin with a faint track under it while the pointer is on the bar or
+/// holds it. Our own look (no specification gives one): dark grey, which
+/// reads on light and dark pages; `scrollbar-color` gives the thumb's and
+/// the track's colours. The whole bar fades with `g.opacity`.
+fn draw_overlay(scene: &mut Scene, transform: Affine, g: &ScrollbarGeometry, state: ScrollbarState) {
+    const IDLE: f32 = 6.0;
+    const MARGIN: f32 = 2.0;
+    if g.opacity <= 0.0 || g.max_position() <= 0.0 {
+        return;
+    }
+    let active = state.hover.is_some() || state.pressed.is_some();
+    let faded = |c: Color, alpha: f32| c.multiply_alpha(alpha * g.opacity);
+    if active {
+        let track = state.colors.map_or(Color::from_rgb8(0x80, 0x80, 0x80), |(_, t)| t);
+        scene.fill(Fill::NonZero, transform, faded(track, 0.18), None, &krect(&g.bar));
+    }
+    let width = if active { g.thickness - 2.0 * MARGIN } else { IDLE.min(g.thickness - 2.0 * MARGIN) }.max(1.0);
+    let thumb = g.thumb_rect();
+    // Across the bar the thumb hugs the outer edge; along it, it keeps
+    // the margin from the bar's ends.
+    let r = if g.vertical {
+        Rect::new(thumb.right() - MARGIN - width, thumb.y + MARGIN, width, (thumb.height - 2.0 * MARGIN).max(1.0))
+    } else {
+        Rect::new(thumb.x + MARGIN, thumb.bottom() - MARGIN - width, (thumb.width - 2.0 * MARGIN).max(1.0), width)
+    };
+    let (color, alpha) = match state.colors {
+        Some((thumb, _)) => (thumb, 1.0),
+        None if state.pressed == Some(ScrollbarPart::Thumb) => (Color::from_rgb8(0x30, 0x30, 0x30), 0.8),
+        None if state.hover == Some(ScrollbarPart::Thumb) => (Color::from_rgb8(0x40, 0x40, 0x40), 0.7),
+        None => (Color::from_rgb8(0x50, 0x50, 0x50), 0.55),
+    };
+    let shape = vello::kurbo::RoundedRect::from_rect(krect(&r), f64::from(width) / 2.0);
+    scene.fill(Fill::NonZero, transform, faded(color, alpha), None, &shape);
+}
+
 /// Draw one bar. `transform` maps the geometry's coordinates to the
 /// scene's.
 pub fn draw_scrollbar(scene: &mut Scene, transform: Affine, g: &ScrollbarGeometry, state: ScrollbarState) {
+    if g.overlay {
+        draw_overlay(scene, transform, g, state);
+        return;
+    }
     let track = state.colors.map_or(TRACK, |(_, t)| t);
     scene.fill(Fill::NonZero, transform, track, None, &krect(&g.bar));
     let max = g.max_position();

@@ -1488,6 +1488,9 @@ fn main() -> Result<()> {
         .init();
 
     let options = parse_args()?;
+    // Pages' scrollbars as the system's: overlay ones where it hides
+    // scrollbars not in use (read once; a change takes the next start).
+    browser_tab::set_overlay_scrollbars(browser_platform::scrollbars_hide_automatically());
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .context("create event loop")?;

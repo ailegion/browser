@@ -152,6 +152,9 @@ pub(crate) struct ScrollPlan {
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
     pub thickness: f32,
+    /// The thickness of the bar drawn: `thickness`, or an overlay bar's
+    /// (which has no gutter: `thickness` is zero then).
+    pub bar: f32,
     pub gutter_x: bool,
     pub gutter_y: bool,
     /// `scrollbar-gutter: stable both-edges`: a gutter at the inline-start
@@ -189,12 +192,14 @@ impl ScrollPlan {
         if !scrolls(overflow_x) && !scrolls(overflow_y) {
             return None;
         }
-        let thickness = crate::scrollbar_thickness(style.scrollbar_width);
+        // Overlay scrollbars take no room: no gutter of any kind.
+        let thickness = if crate::overlay_scrollbars() { 0.0 } else { crate::scrollbar_thickness(style.scrollbar_width) };
         let stable = thickness > 0.0 && style.scrollbar_gutter != ScrollbarGutter::Auto;
         Some(Self {
             overflow_x,
             overflow_y,
             thickness,
+            bar: crate::scrollbar_bar_thickness(style.scrollbar_width),
             gutter_x: thickness > 0.0 && overflow_x == Overflow::Scroll,
             // `scrollbar-gutter` applies to the inline axis only (CSS
             // Overflow 3 §4.2): the vertical scrollbar's gutter is kept

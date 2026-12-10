@@ -261,6 +261,10 @@ pub struct PaintOptions {
     /// highlights (roadmap 4a (4s)).
     pub scrollbar_hover: Option<(NodeId, bool, ScrollbarPart)>,
     pub scrollbar_pressed: Option<(NodeId, bool, ScrollbarPart)>,
+    /// The elements whose overlay scrollbars show now, each with its
+    /// opacity (the tab's: shown while scrolled or under the pointer,
+    /// then fading); an overlay bar of any other element is not drawn.
+    pub scrollbars_shown: Vec<(NodeId, f32)>,
 }
 
 /// Controls: the border, the fill of a checked box, and the marks.
@@ -350,6 +354,7 @@ pub fn paint(tree: &LayoutTree, images: &ImageStore, options: &PaintOptions, sce
         scrollers: &tree.scrollers,
         scrollbar_hover: options.scrollbar_hover,
         scrollbar_pressed: options.scrollbar_pressed,
+        scrollbars_shown: &options.scrollbars_shown,
         clips: &list.clips,
         clip_stack: Vec::new(),
     };
@@ -410,6 +415,7 @@ struct Painter<'a> {
     scrollers: &'a HashMap<NodeId, ScrollInfo>,
     scrollbar_hover: Option<(NodeId, bool, ScrollbarPart)>,
     scrollbar_pressed: Option<(NodeId, bool, ScrollbarPart)>,
+    scrollbars_shown: &'a [(NodeId, f32)],
     /// The overflow clips of the paint list and the ones open in the
     /// scene, outermost first, each with how many clip layers it took.
     clips: &'a [ClipNode<'a>],
@@ -677,11 +683,20 @@ impl<'a> Painter<'a> {
             pressed: self.scrollbar_pressed.filter(|&(n, v, _)| n == node && v == vertical).map(|(_, _, p)| p),
             colors,
         };
+        // An overlay bar is drawn while the tab shows it.
+        let opacity = if info.overlay {
+            match self.scrollbars_shown.iter().find(|(n, _)| *n == node) {
+                Some((_, opacity)) => *opacity,
+                None => return,
+            }
+        } else {
+            1.0
+        };
         if let Some(g) = info.vertical_scrollbar() {
-            draw_scrollbar(self.scene, self.transform, &g, state(true));
+            draw_scrollbar(self.scene, self.transform, &g.shown(opacity), state(true));
         }
         if let Some(g) = info.horizontal_scrollbar() {
-            draw_scrollbar(self.scene, self.transform, &g, state(false));
+            draw_scrollbar(self.scene, self.transform, &g.shown(opacity), state(false));
         }
         if let Some(c) = info.corner() {
             scrollbar::draw_corner_colored(self.scene, self.transform, &c, colors);
