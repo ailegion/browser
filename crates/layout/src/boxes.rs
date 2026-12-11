@@ -1400,6 +1400,12 @@ impl BoxBuilder<'_> {
             .is_some_and(|e| e.name.ns == ns!(html) && e.name.local == local_name!("img"))
     }
 
+    fn is_video(&self, id: NodeId) -> bool {
+        self.doc
+            .element(id)
+            .is_some_and(|e| e.name.ns == ns!(html) && e.name.local == local_name!("video"))
+    }
+
     /// An `<svg>` element in the SVG namespace: a replaced box, drawn by
     /// the painter from its subtree.
     fn is_inline_svg(&self, id: NodeId) -> bool {
@@ -1741,6 +1747,14 @@ impl BoxBuilder<'_> {
                 }
             });
             return BoxNode::new(BoxKind::Image { source: url.map(ImageSource::Url), intrinsic }, Some(id), style);
+        }
+        if self.is_video(id) {
+            // A `<video>` is a replaced box (HTML §4.8.9): its natural
+            // size is the video's once known, else 300 by 150. The
+            // picture is named after the node; the tab keeps it current.
+            let url = crate::video_frame_url(id);
+            let intrinsic = url.as_ref().and_then(|u| self.images.intrinsic_size(u)).filter(|&(w, h)| w > 0.0 && h > 0.0).unwrap_or((300.0, 150.0));
+            return BoxNode::new(BoxKind::Image { source: url.map(ImageSource::Url), intrinsic: Some(intrinsic) }, Some(id), style);
         }
 
         if style.display.is_table() {
@@ -2221,6 +2235,7 @@ impl BoxBuilder<'_> {
             return InlineKind::Break;
         }
         let atomic = self.is_image(id)
+            || self.is_video(id)
             || self.is_inline_svg(id)
             || matches!(style.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable)
             || element.is_some_and(|e| {

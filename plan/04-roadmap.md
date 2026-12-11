@@ -2922,6 +2922,124 @@ remaining lists as they stand.
         3. `rusty_aac`, audio output, the audio clock driving the
         position. 4. WebM parser, `rusty_vp9`, `opus-pure`.
         5. Plain files in `src`.
+        BLOCKS 2 AND 3, BUILT (2026-12-11): picture, sound, sync.
+        The owner's words: "go ahead and do them and dont stop until
+        done".
+        - Workspace dependencies added: `rust_h264` 0.6.1,
+          `rusty_aac` 2.3.0, `cpal` 0.18 (resolved 0.18.2), all used
+          by `crates/media` only. `cpal` was the PROPOSED audio
+          output; it was built on that proposal, the owner has not
+          said yes to it in so many words. The licences of `cpal`'s
+          own dependencies were read from cargo metadata in the
+          scratch project: all MIT/Apache/BSD/ISC/Zlib class.
+        - `crates/media/src/buffer.rs`: a track's frames are shared
+          (`TrackReader`: the next frame after a decode time, the
+          random access point for a time), so the decode thread reads
+          what the script thread appends.
+        - `crates/media/src/audio.rs`: the default output device at
+          its own rate, channel count and sample type (every PCM
+          type `cpal` names), on a thread of its own; its callback
+          counts the frames it played.
+        - `crates/media/src/player.rs`: one decode thread per attached
+          element ("media-decode"). H.264 through
+          `rust_h264::decoder::OrderedDecoder` (display order, the
+          presentation time carried with each frame), a new decoder
+          configuration when the quality switches, YUV to RGBA
+          (BT.709 from 720 lines or 1280 columns up, BT.601 below,
+          limited range). AAC through `rusty_aac`, mixed to the
+          device's channels, brought to the device's rate. THE CLOCK:
+          with a device open and rate 1 the position is the sound the
+          device has played; without sound it is the wall clock.
+        - `mse.rs`/`mediael.rs`: a player is made when an element
+          attaches, takes the active source buffers' tracks, and is
+          told play, pause, seek, rate, volume (0 when muted), ended.
+          `currentTime` is the player's clock.
+        - `<video>` is a replaced box (`boxes.rs`, in the element box
+          builder beside `<img>`; no flow change): natural size the
+          video's, 300 by 150 before metadata; its children make no
+          boxes. Its picture is the image named
+          `video-frame:<node key>` (as inline SVG's is named); the
+          natural size reaches layout through `ImageStore::set_size`.
+        - Paint: a video's picture is drawn as `object-fit: contain`
+          does (whole, centred).
+        - Tab: `ScriptHost::take_video_updates` after every script
+          run (`apply_video_updates`): size (the box is laid out
+          again), picture (repaint), gone. The frame loop stays
+          armed while a player has pictures coming
+          (`has_frame_callbacks`).
+        - Probe tool: `BROWSER_PROBE_PRELOAD_JS` (test builds only)
+          runs a script before the page's.
+        RESULT ON THE SITE (release probes of a watch page):
+        - The picture is drawn in the player and changes between
+          captures; the video is 854x480 H.264.
+        - The device opened (192000 Hz, 2 channels, f32), the AAC
+          decoder ran with no failed frame, and the position (the
+          device's count) moved 3.000 s in 3.002 s, 4.190 in 4.185,
+          7.740 in 7.737 of wall time. NOBODY LISTENED: that it
+          sounds right is not verified. These probes played sound on
+          the owner's speakers.
+        - FOUND, NOT FIXED, the owner decides: in 3 probes of 7 the
+          picture was off screen. The player's script put the video
+          at `top: 944px`. Cause, measured: for about 15 s
+          `#movie_player` was 2510 px tall in a 422 px parent, the
+          player's stylesheet (`www-player.css`, a `<link>` in the
+          head before the scripts) not yet applied when the player's
+          script ran and measured itself. `run_ready_scripts_loop`
+          runs a parser-blocking script as soon as it has arrived; it
+          does not wait for the stylesheets before it (HTML: "a style
+          sheet that is blocking scripts"). A window `resize` event
+          makes the player measure again and the picture is in place.
+          Also seen in that probe: no `load` event was caught on any
+          `<link>`.
+        - The 403 answers of the video hosts came back in one probe
+          of seven (6 requests); playback went on.
+        - A 3 s wait in the probe took 4.2 to 7.7 s: the main loop is
+          busy while the video plays. Sound is on its own thread.
+        SKIPPED in blocks 2 and 3 (not browser-equal), with reasons:
+        - `object-fit` and `object-position` on a video (and on any
+          replaced element): the style crate has no such property;
+          the video always draws as `contain`. A property for every
+          replaced element is its own item.
+        - `poster`: not fetched or shown. It needs the tab's image
+          fetching taught a new element and attribute and the "show
+          poster" state of the element.
+        - `<video controls>` and `<audio controls>`: no controls are
+          drawn. They are a piece of user interface of their own.
+        - A playback rate other than 1 plays silent, by the wall
+          clock: browsers play sound faster or slower with the pitch
+          kept, which needs a time-stretcher that is not written.
+        - The sound is brought to the device's rate by linear
+          interpolation; browsers use a band-limited resampler. Not
+          written yet.
+        - More than two channels are mixed to the first two; the
+          device's other channels get silence. No 5.1 layout mapping
+          is written.
+        - A frame that fails to decode is passed over and decoding
+          goes on from the next random access point; a browser ends
+          with `MEDIA_ERR_DECODE`. Kept so until the decoder crates'
+          errors on real streams are known.
+        - The audio device's own latency is not taken off the clock
+          (the picture can lead the sound by the device's buffer).
+          `cpal` gives a timestamp per callback; not used yet.
+        - One decode thread; `rust_h264`'s threaded decoder is not
+          used. Speed was put off by the owner.
+        - A video's frames go to the painter as RGBA made on the
+          decode thread and uploaded whole each frame. Speed, put off.
+        - Colour: the matrix is chosen by size, not read from the
+          stream's VUI; full-range streams are shown as limited.
+          `rust_h264`'s frame does not carry the VUI colour fields.
+        - The pixel aspect ratio of the stream is not applied.
+        - A tab that is not shown keeps decoding pictures.
+        - Linux and macOS audio output: not built, not run.
+        - Still from block 1: plain files in `src`, WebM, an element
+          removed from the document is not paused.
+        Tests: media 15; layout `a_video_is_a_replaced_box`; script
+        `media_source_feeds_a_video_element` (the size and the "gone"
+        updates, no frames asked for when none can come). Layout 125,
+        script 60, tab 120 pass. Paint: `01-text-and-boxes` fails as
+        before this part (526 pixels).
+        Timing: watch page load 21.3 to 27.6 s in seven release
+        probes against 20.0 s and 26.7 s for block 1; live network.
 
         SKIPPED after block 3:
         - CSS nesting: the engine has none, so a nested rule is not

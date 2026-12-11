@@ -52,6 +52,9 @@ pub use vello::peniko;
 pub struct ImageStore {
     images: HashMap<Url, ImageData>,
     svgs: HashMap<Url, SvgImage>,
+    /// Natural sizes given apart from pixels: a video's, known from its
+    /// metadata before its first picture.
+    sized: HashMap<Url, (f32, f32)>,
 }
 
 impl std::fmt::Debug for ImageStore {
@@ -89,13 +92,29 @@ impl ImageStore {
             .iter()
             .map(|(u, i)| (u.clone(), (i.width as f32, i.height as f32)))
             .chain(self.svgs.iter().map(|(u, s)| (u.clone(), (s.width, s.height))))
+            .chain(self.sized.iter().map(|(u, s)| (u.clone(), *s)))
             .collect()
+    }
+
+    /// The natural size of what `url` names, whatever pixels it has (a
+    /// video's size comes with its metadata). `None` takes it back.
+    /// True when it changed.
+    pub fn set_size(&mut self, url: &Url, size: Option<(f32, f32)>) -> bool {
+        if self.sized.get(url).copied() == size {
+            return false;
+        }
+        match size {
+            Some(size) => self.sized.insert(url.clone(), size),
+            None => self.sized.remove(url),
+        };
+        true
     }
 
     /// Forget the image at `url`.
     pub fn remove(&mut self, url: &Url) {
         self.images.remove(url);
         self.svgs.remove(url);
+        self.sized.remove(url);
     }
 
     pub fn get(&self, url: &Url) -> Option<&ImageData> {
@@ -127,9 +146,10 @@ impl ImageStore {
 
 impl browser_layout::ImageSizes for ImageStore {
     fn intrinsic_size(&self, url: &Url) -> Option<(f32, f32)> {
-        self.images
+        self.sized
             .get(url)
-            .map(|i| (i.width as f32, i.height as f32))
+            .copied()
+            .or_else(|| self.images.get(url).map(|i| (i.width as f32, i.height as f32)))
             .or_else(|| self.svgs.get(url).map(|s| (s.width, s.height)))
     }
 }
@@ -196,6 +216,15 @@ pub fn decode_image(bytes: &[u8]) -> Option<ImageData> {
         width,
         height,
     })
+}
+
+/// A decoded video picture (straight RGBA, 8 bits a channel, `width`
+/// by `height`) as an image; `None` when the bytes are not that size.
+pub fn frame_image(rgba: Arc<Vec<u8>>, width: u32, height: u32) -> Option<ImageData> {
+    if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
+        return None;
+    }
+    Some(ImageData { data: Blob::new(rgba), format: ImageFormat::Rgba8, alpha_type: ImageAlphaType::Alpha, width, height })
 }
 
 /// Style, lay out, paint and rasterize an HTML document with no network,
@@ -1684,6 +1713,17 @@ impl<'a> Painter<'a> {
         }
         let sx = content.width as f64 / img.width as f64;
         let sy = content.height as f64 / img.height as f64;
+        if url.scheme() == browser_layout::VIDEO_FRAME_SCHEME {
+            // A video's picture keeps its shape, as large as fits, in
+            // the middle of the content box (`object-fit: contain`, the
+            // user-agent style of `video`).
+            let s = sx.min(sy);
+            let dx = (content.width as f64 - img.width as f64 * s) / 2.0;
+            let dy = (content.height as f64 - img.height as f64 * s) / 2.0;
+            let t = self.transform * Affine::translate((content.x as f64 + dx, content.y as f64 + dy)) * Affine::scale(s);
+            self.scene.draw_image(&ImageBrush::new(img.clone()), t);
+            return;
+        }
         let t = self.transform
             * Affine::translate((content.x as f64, content.y as f64))
             * Affine::scale_non_uniform(sx, sy);

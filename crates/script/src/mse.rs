@@ -15,14 +15,53 @@ use std::rc::Rc;
 use boa_engine::object::builtins::JsArray;
 use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::{Context, JsArgs, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction, Source, js_string};
+use browser_dom::NodeId;
 use browser_media::buffer::{Mode, SourceBuffer};
 use browser_media::mp4::TrackKind;
+use browser_media::player::Player;
 
 /// The source buffers of the page, by the id the script side holds.
 #[derive(Debug, Default)]
 struct MseState {
     next: u32,
     buffers: HashMap<u32, SourceBuffer>,
+    /// The players of attached sources, each with the element it
+    /// plays in.
+    players: HashMap<u32, (Option<NodeId>, Player)>,
+    /// What changed for the tab since it last asked, in order.
+    updates: Vec<VideoUpdate>,
+}
+
+/// What the tab draws of a media element changed.
+#[derive(Debug, Clone)]
+pub enum VideoUpdate {
+    /// The element's natural size (`videoWidth` by `videoHeight`); zero
+    /// by zero when it has none.
+    Size(NodeId, u32, u32),
+    /// The picture to show now: its width, height and RGBA bytes.
+    Frame(NodeId, u32, u32, std::sync::Arc<Vec<u8>>),
+    /// The element plays nothing any more: no picture, no size.
+    Gone(NodeId),
+}
+
+/// Whether a player has pictures coming (the tab keeps its frame loop
+/// going while one does).
+pub(crate) fn wants_frames(context: &Context) -> bool {
+    context.get_data::<SharedMse>().is_some_and(|s| s.borrow().players.values().any(|(node, p)| node.is_some() && p.wants_frames()))
+}
+
+/// The changes since they were last taken: sizes and removals as they
+/// happened, then each player's picture when it is a new one.
+pub(crate) fn take_updates(context: &Context) -> Vec<VideoUpdate> {
+    let Some(shared) = context.get_data::<SharedMse>() else { return Vec::new() };
+    let mut state = shared.borrow_mut();
+    let mut out = std::mem::take(&mut state.updates);
+    for (node, player) in state.players.values() {
+        if let (Some(node), Some(frame)) = (node, player.take_frame()) {
+            out.push(VideoUpdate::Frame(*node, frame.width, frame.height, frame.rgba.clone()));
+        }
+    }
+    out
 }
 
 type SharedMse = Rc<RefCell<MseState>>;
@@ -31,7 +70,7 @@ type SharedMse = Rc<RefCell<MseState>>;
 #[derive(Debug, Clone)]
 pub(crate) struct Bridge(pub(crate) JsObject);
 
-const SOURCE: &str = r#"(function (DOMException, nSupported, nCreate, nDrop, nEvict, nAppend, nBuffered, nRemove, nReset, nSet, nGet) {
+const SOURCE: &str = r#"(function (DOMException, nSupported, nCreate, nDrop, nEvict, nAppend, nBuffered, nRemove, nReset, nSet, nGet, nPlayer, nSources, nOp) {
     'use strict';
     const TE = TypeError, apply = Reflect.apply, WM = WeakMap, M = Map;
     const wmGet = WM.prototype.get, wmSet = WM.prototype.set, wmHas = WM.prototype.has;
@@ -95,11 +134,18 @@ const SOURCE: &str = r#"(function (DOMException, nSupported, nCreate, nDrop, nEv
 
     function makeSource(proto) {
         const obj = Object.setPrototypeOf(new ET(), proto);
-        const m = { obj, readyState: 'closed', duration: NaN, list: makeList(), active: makeList(), host: null, live: null, handlers: {}, width: 0, height: 0 };
+        const m = { obj, readyState: 'closed', duration: NaN, list: makeList(), active: makeList(), host: null, live: null, handlers: {}, width: 0, height: 0, player: 0 };
         apply(wmSet, sources, [obj, m]);
         return m;
     }
     function constructMediaSource() { return makeSource(protoFor(this, 'MediaSource')).obj; }
+    // The player of an attached source plays from its active buffers.
+    function playFrom(m) {
+        if (m.player === 0) return;
+        const ids = [];
+        for (const b of m.active.items) ids.push(b.id);
+        nSources(m.player, ids);
+    }
     const anyUpdating = m => { for (const b of m.list.items) if (b.updating) return true; return false; };
     // The highest end time over every source buffer.
     function highestEnd(m) { let end = 0; for (const b of m.list.items) end = Math.max(end, nGet(b.id, 5)); return end; }
@@ -115,11 +161,13 @@ const SOURCE: &str = r#"(function (DOMException, nSupported, nCreate, nDrop, nEv
     function reopen(m) {
         if (m.readyState !== 'ended') return;
         m.readyState = 'open';
+        if (m.player !== 0) nOp(m.player, 7, 0);
         queue(m.obj, 'sourceopen');
     }
     // The end of stream algorithm.
     function endOfStream(m, error) {
         m.readyState = 'ended';
+        if (m.player !== 0) nOp(m.player, 7, 1);
         queue(m.obj, 'sourceended');
         if (error === undefined) {
             changeDuration(m, highestEnd(m), null);
@@ -131,9 +179,10 @@ const SOURCE: &str = r#"(function (DOMException, nSupported, nCreate, nDrop, nEv
             b.generation++; b.updating = false;
             queue(b.obj, 'abort'); queue(b.obj, 'updateend');
         }
-        listRemove(m.active, b);
+        const wasActive = listRemove(m.active, b);
         listRemove(m.list, b);
         b.m = null;
+        if (wasActive) playFrom(m);
         nDrop(b.id);
     }
     // Detaching from a media element.
@@ -143,6 +192,7 @@ const SOURCE: &str = r#"(function (DOMException, nSupported, nCreate, nDrop, nEv
         m.duration = NaN;
         m.host = null;
         m.width = 0; m.height = 0;
+        if (m.player !== 0) { nOp(m.player, 6, 0); m.player = 0; }
         for (const b of m.list.items.slice()) removeBuffer(m, b);
         queue(m.obj, 'sourceclose');
     }
@@ -176,9 +226,17 @@ const SOURCE: &str = r#"(function (DOMException, nSupported, nCreate, nDrop, nEv
         return out;
     }
     bridge.lookup = url => { const o = apply(mapGet, urls, [url]); return o !== undefined && has(sources, o) ? apply(wmGet, sources, [o]) : null; };
-    bridge.attach = (m, host) => {
+    bridge.play = (m, position) => { if (m.player !== 0) nOp(m.player, 0, position); };
+    bridge.pause = m => { if (m.player !== 0) nOp(m.player, 1, 0); };
+    bridge.seek = (m, position) => { if (m.player !== 0) nOp(m.player, 2, position); };
+    bridge.time = m => m.player !== 0 ? nOp(m.player, 3, 0) : 0;
+    bridge.rate = (m, rate) => { if (m.player !== 0) nOp(m.player, 4, rate); };
+    bridge.volume = (m, volume) => { if (m.player !== 0) nOp(m.player, 5, volume); };
+    bridge.sized = (m, width, height) => { if (m.player !== 0) nOp(m.player, 8, Math.min(width, 65535) * 65536 + Math.min(height, 65535)); };
+    bridge.attach = (m, host, element) => {
         if (m.readyState !== 'closed') return false;
         m.host = host;
+        m.player = nPlayer(element);
         m.readyState = 'open';
         queue(m.obj, 'sourceopen');
         return true;
@@ -367,6 +425,7 @@ const SOURCE: &str = r#"(function (DOMException, nSupported, nCreate, nDrop, nEv
                 if (!b.gotInit) {
                     b.gotInit = true;
                     listAdd(m.active, b);
+                    playFrom(m);
                     let all = true;
                     for (const other of m.list.items) if (!other.gotInit) all = false;
                     if (all && m.host !== null) m.host.metadata();
@@ -507,6 +566,10 @@ fn append(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsVa
     };
     let shared = shared(context)?;
     let result = shared.borrow_mut().buffers.get_mut(&id).map(|b| b.append(&bytes));
+    // More is buffered: the players look for frames again.
+    for (_, player) in shared.borrow().players.values() {
+        player.poke();
+    }
     let mut out: Vec<JsValue> = Vec::new();
     match result {
         Some(Ok(done)) => {
@@ -589,6 +652,93 @@ fn get(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue
     })
 }
 
+/// `player(element)`: a player for the source attached to the element.
+fn player_create(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let node = crate::dom::node_id_of(args.get_or_undefined(0), context)?;
+    let shared = shared(context)?;
+    let mut state = shared.borrow_mut();
+    state.next += 1;
+    let id = state.next;
+    state.players.insert(id, (node, Player::new()));
+    Ok(id.into())
+}
+
+/// `sources(player, ids)`: the source buffers the player plays from.
+fn player_sources(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let id = id_arg(args, context)?;
+    let mut ids = Vec::new();
+    if let Some(list) = args.get_or_undefined(1).as_object() {
+        let length = list.get(js_string!("length"), context)?.to_u32(context)?;
+        for index in 0..length {
+            ids.push(list.get(index, context)?.to_u32(context)?);
+        }
+    }
+    let shared = shared(context)?;
+    let state = shared.borrow();
+    if let Some((_, player)) = state.players.get(&id) {
+        player.set_readers(ids.iter().filter_map(|b| state.buffers.get(b)).flat_map(SourceBuffer::readers).collect());
+    }
+    Ok(JsValue::undefined())
+}
+
+/// `op(player, what, value)`: 0 play at, 1 pause, 2 seek to, 3 the
+/// time, 4 the rate, 5 the volume, 6 drop, 7 ended (1) or not (0),
+/// 8 the natural size.
+fn player_op(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let id = id_arg(args, context)?;
+    let what = args.get_or_undefined(1).to_u32(context)?;
+    let value = args.get_or_undefined(2).to_number(context)?;
+    let shared = shared(context)?;
+    if what == 6 {
+        // Dropped outside the borrow: it joins its worker thread.
+        let gone = {
+            let mut state = shared.borrow_mut();
+            let gone = state.players.remove(&id);
+            if let Some((Some(node), _)) = &gone {
+                state.updates.push(VideoUpdate::Gone(*node));
+            }
+            gone
+        };
+        drop(gone);
+        return Ok(JsValue::undefined());
+    }
+    if what == 8 {
+        // The natural size, as width * 65536 + height.
+        let mut state = shared.borrow_mut();
+        if let Some((Some(node), _)) = state.players.get(&id) {
+            let (node, packed) = (*node, value.max(0.0) as u64);
+            state.updates.push(VideoUpdate::Size(node, (packed >> 16) as u32, (packed & 0xFFFF) as u32));
+        }
+        return Ok(JsValue::undefined());
+    }
+    let state = shared.borrow();
+    let Some((_, player)) = state.players.get(&id) else { return Ok(0.into()) };
+    Ok(match what {
+        0 => {
+            player.play(value);
+            JsValue::undefined()
+        }
+        1 => player.pause().into(),
+        2 => {
+            player.seek(value);
+            JsValue::undefined()
+        }
+        3 => player.time().into(),
+        4 => {
+            player.set_rate(value);
+            JsValue::undefined()
+        }
+        5 => {
+            player.set_volume(value as f32);
+            JsValue::undefined()
+        }
+        _ => {
+            player.set_ended(value == 1.0);
+            JsValue::undefined()
+        }
+    })
+}
+
 /// Register the interfaces and members; after `EventTarget`, `Event`,
 /// `DOMException`, `URL`, `Blob` and `crypto`, and before `mediael`.
 pub(crate) fn register(context: &mut Context) -> JsResult<()> {
@@ -597,7 +747,7 @@ pub(crate) fn register(context: &mut Context) -> JsResult<()> {
     }
     let global = context.global_object();
     let mut given = vec![global.get(js_string!("DOMException"), context)?];
-    let natives: [Native; 10] = [supported, create, drop_buffer, evict, append, buffered, remove, reset, set, get];
+    let natives: [Native; 13] = [supported, create, drop_buffer, evict, append, buffered, remove, reset, set, get, player_create, player_sources, player_op];
     for native in natives {
         let function: JsObject = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(native)).build().into();
         given.push(function.into());

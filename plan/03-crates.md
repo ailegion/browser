@@ -20,6 +20,17 @@ record is "ROAD TO YOUTUBE, third part" in `04-roadmap.md`): `rust_h264`
 `opus-pure` (BSD-3-Clause). Each has no dependencies and no build script.
 They contain `unsafe` for SIMD, which the owner accepted for decoders.
 
+In the workspace since 2026-12-11 (blocks 2 and 3 of that record), used by
+`crates/media` only:
+
+| Crate | Version | Role | Notes |
+|-------|---------|------|-------|
+| `rust_h264` | 0.6.1 | H.264 decoding | MIT/Apache. No dependencies. `OrderedDecoder` gives frames in display order |
+| `rusty_aac` | 2.3.0 | AAC decoding (LC, HE) | Apache-2.0. No dependencies |
+| `cpal` | 0.18.2 | Audio output | Apache-2.0. PROPOSED by the AI and built on that proposal; the owner has not confirmed it in so many words. Windows: WASAPI through the `windows` crate, cargo alone. Linux: needs the ALSA development package (the owner accepted a system development package on Linux). macOS: CoreAudio bindings, not built here. Its dependencies' licences were read from cargo metadata on 2026-12-10: all MIT/Apache/BSD/ISC/Zlib class. Not built or run on Linux or macOS |
+
+`rusty_vp9` and `opus-pure` are not in the workspace yet.
+
 ## Approved
 
 ### Window and GPU

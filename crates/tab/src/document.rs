@@ -4223,6 +4223,14 @@ impl TabState {
                 if let Some(entry) = self.history.get(self.history_index) {
                     host.set_history(self.history_index, self.history.len(), entry.state.clone(), entry.manual_scroll);
                 }
+                // The page probe (`probe_page_timings`) can run a script
+                // of its own before the page's: `BROWSER_PROBE_PRELOAD_JS`.
+                #[cfg(test)]
+                if let Ok(path) = std::env::var("BROWSER_PROBE_PRELOAD_JS")
+                    && let Ok(src) = std::fs::read_to_string(&path)
+                {
+                    let _ = host.eval_to_string(&src);
+                }
                 Some(host)
             }
             Err(e) => {
@@ -4914,9 +4922,11 @@ impl TabState {
         let lines = host.take_console();
         let focus_change = host.take_focus_change();
         let text_selection = host.take_text_selection();
+        let video_updates = host.take_video_updates();
         if host.has_frame_callbacks() && self.frame_due.is_none() {
             self.frame_due = Some(std::time::Instant::now() + Self::FRAME);
         }
+        self.apply_video_updates(video_updates);
         for line in lines {
             self.console_line(line);
         }
@@ -4949,6 +4959,41 @@ impl TabState {
         self.drive_images();
         if answered {
             self.settle_imports();
+        }
+    }
+
+    /// What `<video>` elements show changed: a natural size (the box is
+    /// laid out again when it takes its size from it), a new picture (a
+    /// repaint), or an element that plays nothing any more.
+    fn apply_video_updates(&mut self, updates: Vec<browser_script::VideoUpdate>) {
+        use browser_script::VideoUpdate;
+        for update in updates {
+            match update {
+                VideoUpdate::Size(node, width, height) => {
+                    let Some(url) = browser_layout::video_frame_url(node) else { continue };
+                    let size = (width > 0 && height > 0).then_some((width as f32, height as f32));
+                    if self.images.set_size(&url, size) {
+                        self.image_sizes = ImageSizeMap(Arc::new(self.images.sizes()));
+                        self.image_arrived(&url);
+                    }
+                }
+                VideoUpdate::Frame(node, width, height, rgba) => {
+                    let Some(url) = browser_layout::video_frame_url(node) else { continue };
+                    if let Some(image) = browser_paint::frame_image(rgba, width, height) {
+                        self.images.insert(url, image);
+                        self.needs_paint = true;
+                    }
+                }
+                VideoUpdate::Gone(node) => {
+                    let Some(url) = browser_layout::video_frame_url(node) else { continue };
+                    if self.images.contains(&url) || self.images.set_size(&url, None) {
+                        self.images.remove(&url);
+                        self.image_sizes = ImageSizeMap(Arc::new(self.images.sizes()));
+                        self.image_arrived(&url);
+                        self.needs_paint = true;
+                    }
+                }
+            }
         }
     }
 

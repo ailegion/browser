@@ -119,6 +119,15 @@ rand = "0.10"
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["alloc"] }
 
+# media decoders (owner's decision 2026-12-10, plan/03-crates.md): each is
+# pure Rust with no dependencies and no build script.
+rust_h264 = "0.6.1"
+rusty_aac = "2.3.0"
+# Audio output. On Windows it builds with cargo alone (the `windows`
+# crate); on Linux it needs the ALSA development package, which the owner
+# accepted for Linux (plan/03-crates.md).
+cpal = "0.18"
+
 # shell
 # Defaults are xdg-portal + wayland (pure Rust). Never enable `gtk3`.
 rfd = "0.17"

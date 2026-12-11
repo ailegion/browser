@@ -7969,6 +7969,42 @@ mod generated_content {
         assert_eq!((marker_of("d1"), marker_of("d2")), ("1. ".into(), "2. ".into()));
     }
 
+    /// A `<video>` is a replaced box: 300 by 150 until its natural size
+    /// is known, then that size; one dimension given keeps the ratio; its
+    /// children make no boxes; its picture is named after the node.
+    #[test]
+    fn a_video_is_a_replaced_box() {
+        struct Sized(std::collections::HashMap<url::Url, (f32, f32)>);
+        impl ImageSizes for Sized {
+            fn intrinsic_size(&self, url: &url::Url) -> Option<(f32, f32)> {
+                self.0.get(url).copied()
+            }
+        }
+        let html = "<!DOCTYPE html><body style='margin:0'><video id=a>fallback <b>text</b></video><video id=b style='display:block;width:600px'></video><video id=c width=100 height=80></video>";
+        let (doc, tree) = layout(html, "", &());
+        let size = |tree: &LayoutTree, id: &str| {
+            let r = rect_of(tree, by_id(&doc, id));
+            (r.width, r.height)
+        };
+        assert_eq!(size(&tree, "a"), (300.0, 150.0));
+        assert_eq!(size(&tree, "b"), (600.0, 300.0));
+        assert_eq!(size(&tree, "c"), (100.0, 80.0));
+        assert_eq!(text_in(&tree, by_id(&doc, "a")), "", "the fallback content is not shown");
+        let a = by_id(&doc, "a");
+        let url = crate::video_frame_url(a).expect("url");
+        let mut named = false;
+        tree.root.walk(&mut |f| named |= f.node == Some(a) && matches!(&f.content, FragmentContent::Image(ImageSource::Url(u)) if *u == url));
+        assert!(named, "the box draws the node's picture");
+        // The natural size once the metadata is in.
+        let sizes = Sized([(url, (854.0, 480.0)), (crate::video_frame_url(by_id(&doc, "b")).expect("url"), (854.0, 480.0))].into_iter().collect());
+        let (doc2, tree2) = layout(html, "", &sizes);
+        let r = rect_of(&tree2, by_id(&doc2, "a"));
+        assert_eq!((r.width, r.height), (854.0, 480.0));
+        let r = rect_of(&tree2, by_id(&doc2, "b"));
+        // The height keeps the ratio, on the pixel grid as an `<img>`'s is.
+        assert!((r.width, (r.height - 600.0 * 480.0 / 854.0).abs() < 0.5) == (600.0, true), "{r:?}");
+    }
+
     #[test]
     fn content_images_and_gradients_are_replaced_boxes() {
         let (doc, tree) = layout(

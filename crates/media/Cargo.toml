@@ -10,3 +10,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# H.264 and AAC decoding (plan/03-crates.md).
+rust_h264.workspace = true
+rusty_aac.workspace = true
+cpal.workspace = true
+tracing.workspace = true

@@ -7,7 +7,60 @@
 //! the `MediaSource`'s `readyState` and duration; it asks here for what
 //! the bytes mean.
 
+use std::sync::{Arc, Mutex, MutexGuard};
+
 use crate::mp4::{self, Codec, Event, Sample, Track, TrackKind};
+
+/// What a decoder needs to know of a track: from the initialization
+/// segment that was in force when a frame was appended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackConfig {
+    pub kind: TrackKind,
+    pub codec: Codec,
+    pub width: u32,
+    pub height: u32,
+    pub channels: u32,
+    pub sample_rate: u32,
+    /// The `avcC` payload or the AudioSpecificConfig.
+    pub config: Vec<u8>,
+}
+
+impl TrackConfig {
+    fn of(track: &Track) -> Arc<Self> {
+        Arc::new(Self { kind: track.kind, codec: track.codec, width: track.width, height: track.height, channels: track.channels, sample_rate: track.sample_rate, config: track.config.clone() })
+    }
+}
+
+/// A track buffer's frames, in decode order: the script's thread
+/// appends and removes, a decoder's thread reads.
+type SharedFrames = Arc<Mutex<Vec<Frame>>>;
+
+fn locked(frames: &SharedFrames) -> MutexGuard<'_, Vec<Frame>> {
+    frames.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A decoder's view of one track buffer.
+#[derive(Debug, Clone)]
+pub struct TrackReader {
+    pub kind: TrackKind,
+    frames: SharedFrames,
+}
+
+impl TrackReader {
+    /// The frame to decode after the one with decode time `after`.
+    pub fn next(&self, after: f64) -> Option<Frame> {
+        let frames = locked(&self.frames);
+        let at = frames.partition_point(|f| f.dts <= after);
+        frames.get(at).cloned()
+    }
+
+    /// The random access point to start decoding from to show `time`:
+    /// the last keyframe presented at or before it.
+    pub fn keyframe_for(&self, time: f64) -> Option<Frame> {
+        let frames = locked(&self.frames);
+        frames.iter().filter(|f| f.keyframe && f.pts <= time + 1e-6).max_by(|a, b| a.pts.total_cmp(&b.pts)).cloned()
+    }
+}
 
 /// `SourceBuffer.mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,15 +76,17 @@ pub struct Frame {
     pub dts: f64,
     pub duration: f64,
     pub keyframe: bool,
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
+    pub config: Arc<TrackConfig>,
 }
 
 /// One track's buffer and the per-track state of §3.5.
 #[derive(Debug)]
 struct TrackBuffer {
     info: Track,
+    config: Arc<TrackConfig>,
     /// In decode order.
-    frames: Vec<Frame>,
+    frames: SharedFrames,
     last_decode: Option<f64>,
     last_duration: Option<f64>,
     highest_end: Option<f64>,
@@ -45,7 +100,8 @@ struct TrackBuffer {
 
 impl TrackBuffer {
     fn new(info: Track) -> Self {
-        Self { info, frames: Vec::new(), last_decode: None, last_duration: None, highest_end: None, need_random_access: true, bytes: 0, longest: 0.0, ranges: None }
+        let config = TrackConfig::of(&info);
+        Self { info, config, frames: SharedFrames::default(), last_decode: None, last_duration: None, highest_end: None, need_random_access: true, bytes: 0, longest: 0.0, ranges: None }
     }
 
     /// Remove the frames `gone` picks and, after each, the frames that
@@ -53,7 +109,7 @@ impl TrackBuffer {
     fn remove_where(&mut self, gone: impl Fn(&Frame) -> bool) {
         let mut dropping = false;
         let mut bytes = self.bytes;
-        self.frames.retain(|f| {
+        locked(&self.frames).retain(|f| {
             let drop = if gone(f) {
                 dropping = true;
                 true
@@ -77,8 +133,10 @@ impl TrackBuffer {
     fn insert(&mut self, frame: Frame) {
         self.bytes += frame.data.len();
         self.longest = self.longest.max(frame.duration);
-        let at = self.frames.partition_point(|f| f.dts <= frame.dts);
-        self.frames.insert(at, frame);
+        let mut frames = locked(&self.frames);
+        let at = frames.partition_point(|f| f.dts <= frame.dts);
+        frames.insert(at, frame);
+        drop(frames);
         self.ranges = None;
     }
 
@@ -87,7 +145,7 @@ impl TrackBuffer {
     /// the longest frame.
     fn ranges(&mut self) -> &[(f64, f64)] {
         if self.ranges.is_none() {
-            let mut spans: Vec<(f64, f64)> = self.frames.iter().map(|f| (f.pts, f.pts + f.duration)).collect();
+            let mut spans: Vec<(f64, f64)> = locked(&self.frames).iter().map(|f| (f.pts, f.pts + f.duration)).collect();
             spans.sort_by(|a, b| a.0.total_cmp(&b.0));
             let fudge = self.longest * 2.0;
             let mut out: Vec<(f64, f64)> = Vec::new();
@@ -252,6 +310,7 @@ impl SourceBuffer {
                 };
                 if let Some(slot) = slot {
                     slot.info = track.clone();
+                    slot.config = TrackConfig::of(track);
                 }
             }
             for track in &mut self.tracks {
@@ -327,7 +386,8 @@ impl SourceBuffer {
             Some(highest) if highest <= pts => track.remove_where(|f| f.pts >= highest && f.pts < end),
             Some(_) => {}
         }
-        track.insert(Frame { pts, dts, duration, keyframe: sample.keyframe, data: sample.data });
+        let config = track.config.clone();
+        track.insert(Frame { pts, dts, duration, keyframe: sample.keyframe, data: sample.data.into(), config });
         track.last_decode = Some(dts);
         track.last_duration = Some(duration);
         track.highest_end = Some(track.highest_end.map_or(end, |h| h.max(end)));
@@ -341,7 +401,7 @@ impl SourceBuffer {
             // The removal ends at the first random access point at or
             // after `end`, so no frame is left without what it decodes
             // from.
-            let remove_end = track.frames.iter().filter(|f| f.keyframe && f.pts >= end).map(|f| f.pts).fold(f64::INFINITY, f64::min);
+            let remove_end = locked(&track.frames).iter().filter(|f| f.keyframe && f.pts >= end).map(|f| f.pts).fold(f64::INFINITY, f64::min);
             track.remove_where(|f| f.pts >= start && f.pts < remove_end);
         }
     }
@@ -361,9 +421,10 @@ impl SourceBuffer {
             while track.bytes + incoming > limit {
                 // The start of the group being played: nothing at or
                 // after it is evicted.
-                let playing = track.frames.iter().filter(|f| f.keyframe && f.pts <= current_time).map(|f| f.pts).fold(f64::NEG_INFINITY, f64::max);
-                let Some(oldest) = track.frames.iter().filter(|f| f.keyframe && f.pts < playing).map(|f| f.pts).min_by(f64::total_cmp) else { break };
-                let next = track.frames.iter().filter(|f| f.keyframe && f.pts > oldest).map(|f| f.pts).fold(f64::INFINITY, f64::min);
+                let keys: Vec<f64> = locked(&track.frames).iter().filter(|f| f.keyframe).map(|f| f.pts).collect();
+                let playing = keys.iter().copied().filter(|pts| *pts <= current_time).fold(f64::NEG_INFINITY, f64::max);
+                let Some(oldest) = keys.iter().copied().filter(|pts| *pts < playing).min_by(f64::total_cmp) else { break };
+                let next = keys.iter().copied().filter(|pts| *pts > oldest).fold(f64::INFINITY, f64::min);
                 let before = track.bytes;
                 track.remove_where(|f| f.pts >= oldest && f.pts < next);
                 if track.bytes == before {
@@ -402,9 +463,15 @@ impl SourceBuffer {
         self.tracks.iter().map(|t| (t.info.kind, t.info.codec, t.info.width, t.info.height)).collect()
     }
 
-    /// The frames of the track of `kind`, in decode order.
-    pub fn frames(&self, kind: TrackKind) -> &[Frame] {
-        self.tracks.iter().find(|t| t.info.kind == kind).map_or(&[], |t| &t.frames)
+    /// How many frames the track of `kind` holds.
+    pub fn frame_count(&self, kind: TrackKind) -> usize {
+        self.tracks.iter().find(|t| t.info.kind == kind).map_or(0, |t| locked(&t.frames).len())
+    }
+
+    /// A decoder's view of each track buffer. The views stay valid as
+    /// frames are appended and removed.
+    pub fn readers(&self) -> Vec<TrackReader> {
+        self.tracks.iter().map(|t| TrackReader { kind: t.info.kind, frames: t.frames.clone() }).collect()
     }
 
     /// The bytes the track buffers hold.
@@ -461,12 +528,19 @@ mod tests {
         b.append(&gop(1000, 25)).expect("second");
         b.append(&gop(5000, 25)).expect("far");
         assert!(close(&b.buffered(false), &[(0.0, 2.0), (5.0, 6.0)]));
-        assert_eq!(b.frames(TrackKind::Video).len(), 75);
+        assert_eq!(b.frame_count(TrackKind::Video), 75);
         assert_eq!(b.size(), 300);
         // The same second again replaces it, frame for frame.
         b.append(&gop(1000, 25)).expect("again");
-        assert_eq!(b.frames(TrackKind::Video).len(), 75);
+        assert_eq!(b.frame_count(TrackKind::Video), 75);
         assert!(close(&b.buffered(false), &[(0.0, 2.0), (5.0, 6.0)]));
+        // A decoder's view: the keyframe to start from, then each next.
+        let reader = b.readers().remove(0);
+        let key = reader.keyframe_for(1.5).expect("keyframe");
+        assert!((key.pts - 1.0).abs() < 1e-9 && key.keyframe);
+        let next = reader.next(key.dts).expect("next");
+        assert!((next.pts - 1.04).abs() < 1e-9 && !next.keyframe);
+        assert!(reader.next(5.96).is_none());
     }
 
     #[test]

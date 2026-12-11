@@ -74,6 +74,7 @@ mod xhr;
 pub use events::{EventTargetRef, MOUSE_POINTER_ID, UiClass, UiEventInit, forwarded_to_window};
 pub use focus::FocusChange;
 pub use members::TextSelection;
+pub use mse::VideoUpdate;
 pub use fetch::{
     CredentialsMode, NetFailure, NetOp, NetRequest, NetResponseHead, RedirectMode, RequestCache, RequestMode, ResponseKind,
     ScriptReferrer, SyncNet, is_cors_safelisted_request_header,
@@ -2554,7 +2555,16 @@ impl ScriptHost {
 
     /// Whether a frame should be scheduled: something asked for one.
     pub fn has_frame_callbacks(&self) -> bool {
-        !self.frames.borrow().pending.is_empty() || self.context.get_data::<animations::SharedAnimations>().is_some_and(|a| a.needs_frame.get())
+        !self.frames.borrow().pending.is_empty()
+            || self.context.get_data::<animations::SharedAnimations>().is_some_and(|a| a.needs_frame.get())
+            || mse::wants_frames(&self.context)
+    }
+
+    /// What changed in what media elements show (natural sizes, the
+    /// pictures of playing videos, elements that stopped playing) since
+    /// this was last asked.
+    pub fn take_video_updates(&mut self) -> Vec<VideoUpdate> {
+        mse::take_updates(&self.context)
     }
 
     /// One of the animations' frame steps (`update`, `send`, `end`).
@@ -5743,6 +5753,9 @@ mod tests {
             eval(&mut h, "[sb.updating, ms.activeSourceBuffers[0] === sb, v.readyState, v.videoWidth, v.videoHeight, v.duration, ms.duration, v.buffered.length, v.seekable.length, log.join(',')].join(' ')"),
             "false true 1 640 360 Infinity Infinity 0 0 updatestart,durationchange,loadedmetadata,resize,update,updateend,on"
         );
+        // The tab is told the natural size, for the element's box.
+        let updates = h.take_video_updates();
+        assert!(updates.iter().any(|u| matches!(u, VideoUpdate::Size(_, 640, 360))), "{updates:?}");
         // One second of frames: data at the position, some of it ahead.
         eval(&mut h, &format!("log = []; sb.appendBuffer({});", second(0)));
         spin(&mut h);
@@ -5756,6 +5769,13 @@ mod tests {
             spin(&mut h);
         }
         assert_eq!(eval(&mut h, "[v.readyState, v.buffered.end(0), log.indexOf('canplaythrough') > 0].join(' ')"), "4 4 true");
+        // These frames hold no picture: once the decoder has been through
+        // them none is coming, and a paused element asks for no frames.
+        let waited = Instant::now();
+        while h.has_frame_callbacks() && waited.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!h.has_frame_callbacks(), "nothing to draw, no frames asked for");
         // Playing: the clock moves the position; pausing holds it.
         eval(&mut h, "log = []; var played = 'no'; v.play().then(function () { played = 'yes'; });");
         spin(&mut h);
@@ -5798,6 +5818,10 @@ mod tests {
             eval(&mut h, "[ms.readyState, ms.sourceBuffers.length, isNaN(ms.duration), v.readyState, v.buffered.length, t(function () { sb.buffered; }), t(function () { sb.appendBuffer(new Uint8Array(1)); }), log.join(',')].join(' ')"),
             "closed 0 true 0 0 InvalidStateError InvalidStateError emptied,sourceclose"
         );
+        // The tab is told the element shows nothing any more.
+        let updates = h.take_video_updates();
+        assert!(matches!(updates.last(), Some(VideoUpdate::Gone(_))), "{updates:?}");
+        assert!(!h.has_frame_callbacks());
         assert!(lines(&mut h).is_empty());
     }
 

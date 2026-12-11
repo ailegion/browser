@@ -1418,6 +1418,15 @@ pub trait ImageSizes {
     fn intrinsic_size(&self, url: &Url) -> Option<(f32, f32)>;
 }
 
+/// The scheme of the URLs that name a `<video>` element's picture.
+pub const VIDEO_FRAME_SCHEME: &str = "video-frame";
+
+/// The URL that names the picture a `<video>` element shows: the image
+/// its replaced box draws, and the key of its natural size.
+pub fn video_frame_url(node: browser_dom::NodeId) -> Option<Url> {
+    Url::parse(&format!("{VIDEO_FRAME_SCHEME}:{}", browser_dom::node_key(node))).ok()
+}
+
 /// No images known.
 impl ImageSizes for () {
     fn intrinsic_size(&self, _url: &Url) -> Option<(f32, f32)> {

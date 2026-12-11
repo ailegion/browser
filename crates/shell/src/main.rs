@@ -14,6 +14,10 @@
 //! See plan/02-architecture.md, "Shell".
 
 #![forbid(unsafe_code)]
+// A release build is a window program on Windows: starting it opens the
+// browser and no console. Its log lines go where its output is redirected
+// to, and nowhere otherwise. A debug build keeps its console.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;

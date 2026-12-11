@@ -78,7 +78,12 @@ const SOURCE: &str = r#"(function (DOMException, bridge) {
                 // The object URL of a MediaSource: the element attaches
                 // to it and plays what its source buffers are given.
                 const m = bridge !== undefined && url !== null && s.srcObject === null ? bridge.lookup(url) : null;
-                if (m !== null && bridge.attach(m, hostOf(s))) { s.ms = m; return; }
+                if (m !== null && bridge.attach(m, hostOf(s), el)) {
+                    s.ms = m;
+                    bridge.rate(m, s.playbackRate);
+                    bridge.volume(m, s.muted ? 0 : s.volume);
+                    return;
+                }
                 later(() => {
                     if (generation !== s.generation) return;
                     s.error = makeError(4, src === '' ? 'MEDIA_ELEMENT_ERROR: Empty src attribute' : 'MEDIA_ELEMENT_ERROR: Format error');
@@ -124,9 +129,10 @@ const SOURCE: &str = r#"(function (DOMException, bridge) {
     // The current playback position: where the clock has it while it
     // runs, never past the end of the buffered range it runs in.
     function position(s) {
-        if (!s.running) return s.position;
-        const rate = s.playbackRate > 0 ? s.playbackRate : 0;
-        return Math.min(s.anchorPos + (now() - s.anchorAt) / 1000 * rate, s.limit);
+        if (!s.running || s.ms === null) return s.position;
+        // The player's clock (the sound the device has played, or the
+        // wall clock when there is none) is the position.
+        return Math.min(Math.max(bridge.time(s.ms), s.anchorPos), s.limit);
     }
     function addPlayed(s, from, to) {
         if (!(to > from)) return;
@@ -143,10 +149,12 @@ const SOURCE: &str = r#"(function (DOMException, bridge) {
         s.position = position(s);
         addPlayed(s, s.anchorPos, s.position);
         s.running = false;
+        if (s.ms !== null) bridge.pause(s.ms);
         if (s.tick !== 0) { clear(s.tick); s.tick = 0; }
     }
     function start(s, limit) {
         s.anchorPos = s.position; s.anchorAt = now(); s.limit = limit; s.running = true;
+        bridge.play(s.ms, s.position);
         const generation = s.generation;
         const tick = () => {
             s.tick = 0;
@@ -243,6 +251,7 @@ const SOURCE: &str = r#"(function (DOMException, bridge) {
         if (duration === duration) time = Math.min(time, duration);
         s.position = Math.max(time, 0);
         s.seeking = true; s.endedFired = false;
+        bridge.seek(s.ms, s.position);
         queue(s, 'seeking', s.generation);
         monitor(s);
     }
@@ -258,6 +267,7 @@ const SOURCE: &str = r#"(function (DOMException, bridge) {
                 if (!live() || s.readyState !== 0) return;
                 const size = bridge.size(s.ms);
                 s.width = size[0]; s.height = size[1];
+                bridge.sized(s.ms, s.width, s.height);
                 s.readyState = 1;
                 queue(s, 'loadedmetadata', generation);
                 if (s.width > 0) queue(s, 'resize', generation);
@@ -268,6 +278,7 @@ const SOURCE: &str = r#"(function (DOMException, bridge) {
                 const size = bridge.size(s.ms);
                 if (size[0] === s.width && size[1] === s.height) return;
                 s.width = size[0]; s.height = size[1];
+                bridge.sized(s.ms, s.width, s.height);
                 queue(s, 'resize', generation);
             },
             monitor() { if (live()) monitor(s); },
@@ -409,6 +420,7 @@ const SOURCE: &str = r#"(function (DOMException, bridge) {
                 // A running clock goes on from where it is at the new rate.
                 if (name === 'playbackRate' && s.running) { const t = position(s); addPlayed(s, s.anchorPos, t); s.position = t; s.anchorPos = t; s.anchorAt = now(); }
                 s[name] = value; queue(s, 'ratechange');
+                if (name === 'playbackRate' && s.ms !== null) bridge.rate(s.ms, value);
             }
         });
     }
@@ -453,12 +465,12 @@ const SOURCE: &str = r#"(function (DOMException, bridge) {
         value = +value;
         if (!isFinite(value)) throw new TE("Failed to set the 'volume' property on 'HTMLMediaElement': The provided double value is non-finite.");
         if (value < 0 || value > 1) throw new DOMException("Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided (" + value + ") is outside the range [0, 1].", 'IndexSizeError');
-        if (s.volume !== value) { s.volume = value; queue(s, 'volumechange'); }
+        if (s.volume !== value) { s.volume = value; queue(s, 'volumechange'); if (s.ms !== null) bridge.volume(s.ms, s.muted ? 0 : value); }
     });
     both(M, 'muted', function () { return media(this).muted; }, function (value) {
         const s = media(this);
         value = !!value;
-        if (s.muted !== value) { s.muted = value; queue(s, 'volumechange'); }
+        if (s.muted !== value) { s.muted = value; queue(s, 'volumechange'); if (s.ms !== null) bridge.volume(s.ms, value ? 0 : s.volume); }
     });
     // Text tracks: the list (empty until `addTextTrack`) and plain tracks.
     const lists = new WM(), tracks = new WM();

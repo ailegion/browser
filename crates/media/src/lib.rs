@@ -6,8 +6,12 @@
 //!   coded frame processing algorithm, the track buffers and their
 //!   buffered ranges (Media Source Extensions §3.5).
 //! - [`types`]: which MIME types with which codecs the engine takes.
+//! - [`player`]: decoding what the buffers hold and the playback clock.
+//! - [`audio`]: the sound device.
 #![forbid(unsafe_code)]
 
+pub mod audio;
 pub mod buffer;
 pub mod mp4;
+pub mod player;
 pub mod types;
