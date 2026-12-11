@@ -59,6 +59,8 @@ enum PendingKind {
         /// response.
         url: Url,
         depth: u8,
+        /// Which document asked (`SheetHold::shown` or `parsing` then).
+        doc: u64,
     },
     Image {
         url: Url,
@@ -175,6 +177,34 @@ impl Scripts {
         self.deferred.clear();
         self.asap.clear();
         self.ordered.clear();
+    }
+}
+
+/// The style sheets that hold scripts back (HTML: "a style sheet that is
+/// blocking scripts"): those of `<link>` and `<style>` elements the parser
+/// made, while they load. A script the parser stops at, and the scripts
+/// that run when parsing ends, wait for them, so a script never reads a
+/// page laid out without the sheets that come before it.
+#[derive(Default)]
+struct SheetHold {
+    next: u64,
+    /// The document `sheets` belongs to, and the one `parser_sheets` does.
+    shown: u64,
+    parsing: u64,
+    /// The sheet-owning elements of the document being loaded seen so far,
+    /// and those of them the parser made (the others a script inserted).
+    seen: HashSet<NodeId>,
+    by_parser: HashSet<NodeId>,
+    /// The sheet URLs of that document being fetched, and all it asked for
+    /// (each is fetched once).
+    in_flight: HashSet<Url>,
+    asked: HashSet<Url>,
+}
+
+impl SheetHold {
+    fn next(&mut self) -> u64 {
+        self.next += 1;
+        self.next
     }
 }
 
@@ -520,6 +550,8 @@ pub(crate) struct TabState {
     /// The sheets of the document being parsed, as its scripts see and
     /// change them (the CSSOM); they become `sheets` when it is set.
     parser_sheets: browser_style::SheetList,
+    /// Which sheets hold the loading document's scripts back.
+    sheet_hold: SheetHold,
     fetched_urls: std::collections::HashSet<Url>,
     /// Image URLs fetched or being fetched for the current document's
     /// `<img>` elements (one fetch per URL).
@@ -931,6 +963,7 @@ impl TabState {
             pending: HashMap::new(),
             sheets: Default::default(),
             parser_sheets: Default::default(),
+            sheet_hold: Default::default(),
             fetched_urls: Default::default(),
             fetched_images: Default::default(),
             wanted_images: Default::default(),
@@ -3528,6 +3561,11 @@ impl TabState {
                         self.web_fonts.failed.insert(Source::Url(url.clone()));
                         self.fetch_web_fonts();
                     }
+                    // The scripts a sheet held back go on without it.
+                    PendingKind::Stylesheet { url, doc, .. } => {
+                        let (url, doc) = (url.clone(), *doc);
+                        self.sheet_fetch_ended(&url, doc);
+                    }
                     _ => {}
                 }
                 if let PendingKind::Image { url, .. } = &p.kind {
@@ -3836,6 +3874,9 @@ impl TabState {
             self.parser = Some(parser);
             // A new document: its sheets start empty.
             self.parser_sheets = Default::default();
+            let shown = self.sheet_hold.shown;
+            self.sheet_hold = SheetHold { next: self.sheet_hold.next, shown, ..Default::default() };
+            self.sheet_hold.parsing = self.sheet_hold.next();
         }
         // Other types are wrapped when the body completes.
     }
@@ -3889,8 +3930,12 @@ impl TabState {
                 };
                 self.set_document(doc, false);
             }
-            PendingKind::Stylesheet { url, depth } => {
-                if p.status == 0 || (200..300).contains(&p.status) {
+            PendingKind::Stylesheet { url, depth, doc } => {
+                // The document that asked: the one being parsed, the one
+                // shown, or one that is gone (its sheet is dropped).
+                let for_parser = self.parser.is_some() && doc == self.sheet_hold.parsing;
+                let for_shown = !for_parser && doc == self.sheet_hold.shown;
+                if (for_parser || for_shown) && (p.status == 0 || (200..300).contains(&p.status)) {
                     let (_, charset) = Self::content_type_of(&p.headers);
                     let css = browser_dom::encoding::decode_stylesheet(&p.body, charset.as_deref());
                     tracing::debug!(tab = self.id.0, bytes = css.len(), url = url.as_str(), "external stylesheet loaded");
@@ -3906,21 +3951,31 @@ impl TabState {
                     // CSSOM's origin-clean flag): one from the document's
                     // origin, or one a `crossorigin` link asked for that
                     // the response allows the document to read.
-                    let cors_link = self.sheets.slots.iter().any(|s| {
-                        s.url.as_ref() == Some(&url)
-                            && s.sheet.is_none()
-                            && self.doc.as_ref().and_then(|d| d.element(s.source)).is_some_and(|e| e.attr("crossorigin").is_some())
-                    });
+                    let asks_cors = |list: &browser_style::SheetList, owner: &Document| {
+                        list.slots.iter().any(|s| s.url.as_ref() == Some(&url) && s.sheet.is_none() && owner.element(s.source).is_some_and(|e| e.attr("crossorigin").is_some()))
+                    };
+                    let cors_link = match (&self.parser, for_parser) {
+                        (Some(parser), true) => asks_cors(&self.parser_sheets, &parser.document()),
+                        _ => self.doc.as_ref().is_some_and(|d| asks_cors(&self.sheets, d)),
+                    };
                     let clean = self.cors_allows(&url, p.final_url.as_ref(), if cors_link { &p.headers } else { &[] });
                     // Every slot waiting for this URL takes it (a script
                     // may have added the same link twice), each with the
                     // slots of the sheet's imports before it.
                     let _ = depth;
-                    self.sheets.fill(&url, sheet, clean);
-                    self.sheets.changed = false;
-                    self.load_sheets();
-                    self.want_style("stylesheet arrived");
+                    if for_parser {
+                        // The parsing document's: its scripts see it from
+                        // here on, and what it imports is fetched.
+                        self.parser_sheets.fill(&url, sheet, clean);
+                        self.load_parser_sheets();
+                    } else {
+                        self.sheets.fill(&url, sheet, clean);
+                        self.sheets.changed = false;
+                        self.load_sheets();
+                        self.want_style("stylesheet arrived");
+                    }
                 }
+                self.sheet_fetch_ended(&url, doc);
             }
             PendingKind::Image { url, .. } => {
                 // The body is the image whatever the status (HTML: a 404
@@ -4098,7 +4153,17 @@ impl TabState {
         // document before is kept.
         self.sheets = if from_parser { std::mem::take(&mut self.parser_sheets) } else { Default::default() };
         self.parser_sheets = Default::default();
-        self.fetched_urls.clear();
+        // The sheets asked for while it parsed are not asked for again;
+        // those still loading go on holding its deferred scripts back.
+        if from_parser {
+            self.sheet_hold.shown = self.sheet_hold.parsing;
+            self.fetched_urls = std::mem::take(&mut self.sheet_hold.asked);
+        } else {
+            let next = self.sheet_hold.next();
+            self.sheet_hold = SheetHold { next, shown: next, ..Default::default() };
+            self.fetched_urls.clear();
+        }
+        self.sheet_hold.parsing = 0;
         if from_parser {
             let wanted = &self.wanted_images;
             self.images.retain(|u| wanted.contains(u));
@@ -4488,6 +4553,18 @@ impl TabState {
                 // Waiting for the network; `run_ready_scripts` resumes.
                 return;
             }
+            // The sheets of the elements parsed up to this script start
+            // loading, and an inline script waits for them (an external
+            // one is fetched meanwhile and waits in `run_ready_scripts`).
+            self.sync_parser_sheets(true);
+            let inline = self.parser.as_ref().is_some_and(|p| {
+                let doc = p.document();
+                doc.element(node).is_some_and(|e| script_kind(e) == Some(ScriptKind::Classic) && e.attr("src").is_none()) && !doc.text_content(node).trim().is_empty()
+            });
+            if inline && self.sheets_hold_scripts() {
+                // A sheet's arrival (or failure) comes back here.
+                return;
+            }
             match self.prepare_script(node) {
                 Prepared::Run(source, base, policy) => {
                     self.sync_document_info();
@@ -4508,6 +4585,8 @@ impl TabState {
                 parser.resume();
             }
         }
+        // The sheets of what was parsed since start loading.
+        self.sync_parser_sheets(true);
         // The `<img>` elements parsed so far update their image data
         // (HTML: on creation), so their fetches start while parsing goes on.
         self.drive_images();
@@ -4521,6 +4600,79 @@ impl TabState {
             self.set_document(doc, true);
             tracing::debug!(tab = self.id.0, finish_ms, set_ms = started.elapsed().as_millis() - finish_ms, "document parsed");
         }
+    }
+
+    /// While a document parses: make `parser_sheets` match the `<style>`
+    /// and `<link rel=stylesheet>` elements it has so far and fetch the
+    /// external ones (a browser fetches a sheet when its element is
+    /// inserted, not when parsing ends). `by_parser`: the elements new
+    /// since the last call are the parser's, so their sheets hold scripts
+    /// back; else a script inserted them, and they do not.
+    fn sync_parser_sheets(&mut self, by_parser: bool) {
+        let Some(parser) = &self.parser else { return };
+        self.parser_sheets.sync(&parser.document());
+        for slot in &self.parser_sheets.slots {
+            if self.sheet_hold.seen.insert(slot.source) && by_parser {
+                self.sheet_hold.by_parser.insert(slot.source);
+            }
+        }
+        self.load_parser_sheets();
+    }
+
+    /// Fetch every sheet a slot of the parsing document still waits for
+    /// (once per URL), as `load_sheets` does for the shown document's.
+    fn load_parser_sheets(&mut self) {
+        for (id, url, depth) in self.parser_sheets.unloaded() {
+            if !self.sheet_hold.asked.insert(url.clone()) {
+                continue;
+            }
+            let Some(slot) = self.parser_sheets.slot(id) else { continue };
+            let referrer = match slot.parent {
+                None => self.element_referrer(Some(slot.source)),
+                Some(parent) => {
+                    let sheet_referrer = self.parser_sheets.slot(parent).and_then(|p| p.sheet.as_ref()).and_then(|s| s.referrer.clone());
+                    self.css_referrer(sheet_referrer.as_deref())
+                }
+            };
+            self.sheet_hold.in_flight.insert(url.clone());
+            let request = self.subresource(url.clone(), referrer);
+            self.fetch(request, PendingKind::Stylesheet { url, depth, doc: self.sheet_hold.parsing });
+        }
+    }
+
+    /// Whether the loading document has a style sheet that is blocking
+    /// scripts: one of an element the parser made, in effect (not
+    /// disabled, its media and its importers' matching), still loading.
+    fn sheets_hold_scripts(&self) -> bool {
+        let hold = &self.sheet_hold;
+        if hold.in_flight.is_empty() {
+            return false;
+        }
+        let list = if self.parser.is_some() { &self.parser_sheets } else { &self.sheets };
+        let vp = self.style_viewport();
+        list.slots.iter().any(|s| {
+            let waiting = s.sheet.is_none() && !s.inline && s.url.as_ref().is_some_and(|u| hold.in_flight.contains(u));
+            if !waiting || !hold.by_parser.contains(&s.source) || list.is_disabled(s) {
+                return false;
+            }
+            let mut slot = Some(s);
+            while let Some(at) = slot {
+                if !at.media.evaluate(&vp) {
+                    return false;
+                }
+                slot = at.parent.and_then(|p| list.slot(p));
+            }
+            true
+        })
+    }
+
+    /// A sheet's fetch ended, with a sheet or without: the scripts it
+    /// held back may run.
+    fn sheet_fetch_ended(&mut self, url: &Url, doc: u64) {
+        if doc == self.sheet_hold.shown || doc == self.sheet_hold.parsing {
+            self.sheet_hold.in_flight.remove(url);
+        }
+        self.pump_scripts();
     }
 
     /// HTML "prepare the script element" for a script the parser stopped
@@ -4644,7 +4796,12 @@ impl TabState {
         loop {
             self.scripts.kick = false;
             let mut progressed = self.poll_modules();
-            if self.scripts.blocking.as_ref().is_some_and(ScriptLoad::is_ready)
+            // The parser's scripts wait for the style sheets before them
+            // (HTML: "a style sheet that is blocking scripts"); `async`
+            // and script-inserted ones do not.
+            let held = self.sheets_hold_scripts();
+            if !held
+                && self.scripts.blocking.as_ref().is_some_and(ScriptLoad::is_ready)
                 && let Some(load) = self.scripts.blocking.take()
             {
                 self.execute_script(load);
@@ -4668,6 +4825,7 @@ impl TabState {
             // navigation commits, the loads here are the shown document's.
             let parsed = self.parser.is_none() && self.doc.is_some();
             while parsed
+                && !self.sheets_hold_scripts()
                 && self.scripts.deferred.front().is_some_and(ScriptLoad::is_ready)
                 && let Some(load) = self.scripts.deferred.pop_front()
             {
@@ -4923,10 +5081,16 @@ impl TabState {
         let focus_change = host.take_focus_change();
         let text_selection = host.take_text_selection();
         let video_updates = host.take_video_updates();
+        // While the document parses, a sheet the script inserted starts
+        // loading; it is the script's, so it holds no script back.
+        let parsing = self.parser.is_some();
         if host.has_frame_callbacks() && self.frame_due.is_none() {
             self.frame_due = Some(std::time::Instant::now() + Self::FRAME);
         }
         self.apply_video_updates(video_updates);
+        if parsing {
+            self.sync_parser_sheets(false);
+        }
         for line in lines {
             self.console_line(line);
         }
@@ -5125,7 +5289,7 @@ impl TabState {
                 }
             };
             let request = self.subresource(url.clone(), referrer);
-            self.fetch(request, PendingKind::Stylesheet { url, depth });
+            self.fetch(request, PendingKind::Stylesheet { url, depth, doc: self.sheet_hold.shown });
         }
     }
 
@@ -11459,6 +11623,50 @@ mod tests {
         h.pump_until(|h| h.state.images.get_svg(&img).is_some());
         h.pump();
         assert!(h.state.layouts > before, "an <img> takes its size from the image");
+    }
+
+    /// A style sheet before a script holds it back (HTML: "a style sheet
+    /// that is blocking scripts"): the sheet is fetched while the document
+    /// parses, the parser's inline, external and deferred scripts wait for
+    /// it and see its rules, an `async` script does not wait, and a sheet
+    /// that fails holds nothing.
+    #[test]
+    fn scripts_wait_for_the_style_sheets_before_them() {
+        let page = "<!DOCTYPE html><title>t</title><script async src=/e.js></script>\
+                    <link rel=stylesheet href=/a.css><link rel=stylesheet href=/gone.css><link rel=stylesheet media=print href=/print.css><div id=d></div>\
+                    <script>window.log = [getComputedStyle(document.getElementById('d')).width];</script>\
+                    <script src=/b.js></script><script defer src=/c.js></script><script>log.push('inline2');</script>";
+        let server = Server::start(
+            &[
+                ("/page", "text/html; charset=utf-8", page),
+                ("/a.css", "text/css", "#d { width: 123px }"),
+                ("/print.css", "text/css", "#d { width: 5px }"),
+                ("/b.js", "text/javascript", "log.push('b:' + getComputedStyle(document.getElementById('d')).width);"),
+                ("/c.js", "text/javascript", "log.push('c');"),
+                ("/e.js", "text/javascript", "window.early = typeof log;"),
+            ],
+            &["/a.css", "/print.css"],
+        );
+        let mut h = Harness::load_url(server.url("/page"));
+        // The async script runs; the others are held by `/a.css` (the
+        // missing sheet and the print sheet hold nothing).
+        h.pump_until(|h| h.state.script.is_some());
+        let waited = std::time::Instant::now();
+        while js(&mut h, "typeof early") == "\"undefined\"" && waited.elapsed() < std::time::Duration::from_secs(10) {
+            h.pump();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        for _ in 0..40 {
+            h.pump();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(js(&mut h, "[early, typeof log].join()"), "\"undefined,undefined\"", "no parser script ran before the sheet");
+        assert!(h.state.parser.is_some(), "the parser waits at the inline script");
+        server.release("/a.css");
+        h.pump_until(|h| h.state.lifecycle == Lifecycle::ContentLoaded || h.state.lifecycle == Lifecycle::Complete);
+        assert_eq!(js(&mut h, "log.join()"), "\"123px,b:123px,inline2,c\"");
+        server.release("/print.css");
+        h.pump_until(|h| h.state.lifecycle == Lifecycle::Complete);
     }
 
     /// Block B3 of incremental layout: a web font and images arriving lay

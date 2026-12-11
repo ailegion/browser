@@ -2991,8 +2991,38 @@ remaining lists as they stand.
           makes the player measure again and the picture is in place.
           Also seen in that probe: no `load` event was caught on any
           `<link>`.
+          FIXED 2026-12-11 (owner: "dont forget about the fix",
+          "first do the fixes you mentioned"). What was wrong was
+          larger than first written: while a document parsed, its
+          style sheets were not fetched at all; they were fetched
+          when parsing ended, after every parser script had run.
+          Now (`crates/tab/src/document.rs`, `SheetHold`,
+          `sync_parser_sheets`, `sheets_hold_scripts`): the sheets of
+          the `<link>` and `<style>` elements parsed so far are
+          fetched each time the parser stops; a sheet of an element
+          the parser made, in effect (not disabled, media matching),
+          holds back the parser's inline scripts, its external
+          scripts (fetched meanwhile, run after) and the deferred
+          scripts; `async` scripts and sheets a script inserted hold
+          nothing; a sheet that fails holds nothing. A sheet's
+          response goes to the document that asked for it. Test
+          `scripts_wait_for_the_style_sheets_before_them`. Three
+          probes after: the video at `top: 0px` in all three.
+          SKIPPED there: later resources are not fetched ahead while
+          the parser waits (browsers scan ahead and fetch them) -
+          no such scanner is written.
+        - The release executable is a window program on Windows
+          again (owner: "release should not open as console app"):
+          `windows_subsystem = "windows"` for release builds in
+          `crates/shell/src/main.rs`. Release log lines are seen
+          only when the output is redirected.
+        - The decoders say a run of frames that do not decode once,
+          not once per frame.
         - The 403 answers of the video hosts came back in one probe
-          of seven (6 requests); playback went on.
+          of seven (6 requests) before the sheet fix and in all three
+          probes after it; playback went on each time.
+        - Timing after the sheet fix: watch page load 28.6, 24.5,
+          28.3 s (21.3 to 27.6 s before it); live network.
         - A 3 s wait in the probe took 4.2 to 7.7 s: the main loop is
           busy while the video plays. Sound is on its own thread.
         SKIPPED in blocks 2 and 3 (not browser-equal), with reasons:

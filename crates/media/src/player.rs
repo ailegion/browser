@@ -296,6 +296,8 @@ struct Cursor {
     /// After a decoder was lost: frames are passed over up to the next
     /// random access point.
     need_key: bool,
+    /// The last frame fed did not decode (said once per run of them).
+    failing: bool,
 }
 
 fn run(shared: &Arc<Shared>) {
@@ -449,11 +451,14 @@ fn step_video(shared: &Arc<Shared>, reader: &TrackReader, video: &mut Option<Vid
     if !matches!(result, Ok(true)) {
         // The decoder gave up on this stream: go on from the next
         // random access point.
-        tracing::warn!("video decoder: the frame at {:.3} s did not decode", frame.pts);
+        if !std::mem::replace(&mut cursor.failing, true) {
+            tracing::warn!("video decoder: frames from {:.3} s on do not decode", frame.pts);
+        }
         *video = None;
         cursor.need_key = true;
         return true;
     }
+    cursor.failing = false;
     push_pictures(shared, out, *target, epoch);
     true
 }
@@ -536,10 +541,13 @@ fn step_audio(shared: &Arc<Shared>, reader: &TrackReader, audio: &mut Option<Aud
         audio.as_mut()?.decoder.decode(&frame.data, None).ok()
     }));
     let Ok(Some(sound)) = decoded else {
-        tracing::warn!("audio decoder: the frame at {:.3} s did not decode", frame.pts);
+        if !std::mem::replace(&mut cursor.failing, true) {
+            tracing::warn!("audio decoder: frames from {:.3} s on do not decode", frame.pts);
+        }
         *audio = None;
         return true;
     };
+    cursor.failing = false;
     let Some(a) = audio.as_mut() else { return true };
     let channels = sound.channels.max(1) as usize;
     let mut stereo: Vec<[f32; 2]> = sound
