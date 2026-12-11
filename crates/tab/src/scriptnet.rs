@@ -199,6 +199,11 @@ pub(crate) struct Job {
 }
 
 impl Job {
+    /// The request is a media element's, for its resource.
+    pub(crate) fn is_media(&self) -> bool {
+        self.request.media
+    }
+
     /// Start `request` for a document at `document_url`.
     pub(crate) fn start(request: NetRequest, document_url: &Url, referrer: Option<browser_ipc_types::RequestReferrer>, preflights: &mut PreflightCache) -> (Self, Vec<Action>) {
         let mut job = Self {
@@ -347,6 +352,16 @@ impl Job {
             RequestCache::Default if conditional => RequestCache::NoStore,
             other => other,
         };
+        if self.request.media {
+            // A media resource: asked for as it is stored (a range is a
+            // range of the file's own bytes), never from or for the HTTP
+            // cache, however long.
+            request.headers.push(("accept-encoding".to_owned(), "identity;q=1, *;q=0".to_owned()));
+            request.cache = CacheMode::NoStore;
+            request.streaming = true;
+            request.credentials = if self.include_credentials() { Credentials::Include } else { Credentials::Omit };
+            return request;
+        }
         request.cache = match cache {
             RequestCache::Default => CacheMode::Default,
             RequestCache::NoStore => CacheMode::NoStore,
@@ -505,9 +520,21 @@ impl Job {
             if !self.request.integrity.trim().is_empty() {
                 return Self::fail("integrity cannot be checked on an opaque response");
             }
+            if self.request.media {
+                // The media element reads it; no script does.
+                self.streaming = true;
+                return vec![Action::Head(NetResponseHead { status, status_text, headers, url: self.url.clone(), redirected: self.redirects > 0, kind: ResponseKind::Opaque })];
+            }
             self.discard_body = true;
             self.streaming = true;
             return vec![Action::Head(self.opaque_head())];
+        }
+        if self.request.media {
+            // Every header: the engine needs `Content-Range` and the
+            // like, which a CORS response need not expose to scripts.
+            let kind = if self.tainting == Tainting::Cors { ResponseKind::Cors } else { ResponseKind::Basic };
+            self.streaming = true;
+            return vec![Action::Head(NetResponseHead { status, status_text, headers, url: self.url.clone(), redirected: self.redirects > 0, kind })];
         }
         let head = self.filtered_head(status, status_text, headers);
         self.deliver_head(head)

@@ -20,6 +20,9 @@ use browser_media::buffer::{Mode, SourceBuffer};
 use browser_media::mp4::TrackKind;
 use browser_media::player::Player;
 
+use crate::fetch::{CredentialsMode, NetResponseHead, RequestMode};
+use crate::mediafile::{self, MediaFile, Parts};
+
 /// The source buffers of the page, by the id the script side holds.
 #[derive(Debug, Default)]
 struct MseState {
@@ -30,6 +33,28 @@ struct MseState {
     players: HashMap<u32, (Option<NodeId>, Player)>,
     /// What changed for the tab since it last asked, in order.
     updates: Vec<VideoUpdate>,
+    /// The file sources of media elements (`mediafile`), and which of
+    /// them each network request under way is for.
+    files: HashMap<u32, MediaFile>,
+    requests: HashMap<u64, u32>,
+    /// How many media elements delay the document's load event now
+    /// (HTML's delaying-the-load-event flag).
+    delaying: i32,
+    /// The elements with `controls`, each with what the tab's drawing
+    /// of them reads and does (`mediael`'s panel). Kept while the
+    /// document lives.
+    controls: HashMap<NodeId, JsObject>,
+}
+
+/// True while a media element delays the document's load event.
+pub(crate) fn delaying(context: &Context) -> bool {
+    context.get_data::<SharedMse>().is_some_and(|s| s.borrow().delaying > 0)
+}
+
+impl MseState {
+    fn parts(&mut self) -> Parts<'_> {
+        Parts { files: &mut self.files, requests: &mut self.requests, players: &self.players }
+    }
 }
 
 /// What the tab draws of a media element changed.
@@ -42,6 +67,172 @@ pub enum VideoUpdate {
     Frame(NodeId, u32, u32, std::sync::Arc<Vec<u8>>),
     /// The element plays nothing any more: no picture, no size.
     Gone(NodeId),
+    /// The element's show poster flag (HTML §4.8.11.5) was set or
+    /// unset: with it set, a `<video>` shows its poster when it has one.
+    Poster(NodeId, bool),
+    /// A `<video>`'s poster: the resolved URL of its `poster` attribute,
+    /// none without one.
+    PosterUrl(NodeId, Option<url::Url>),
+    /// The element has `controls` now, or has them no more.
+    Controls(NodeId, bool),
+}
+
+/// What a media element's controls show (`ScriptHost::media_controls`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MediaControls {
+    pub paused: bool,
+    pub ended: bool,
+    /// The playback position and the duration (`NaN` when not known,
+    /// infinite for a stream), in seconds.
+    pub time: f64,
+    pub duration: f64,
+    pub volume: f64,
+    pub muted: bool,
+    /// A `<video>` (an `<audio>` otherwise).
+    pub video: bool,
+    pub ready_state: u8,
+    /// Playback waits for data (a seek under way, or nothing to play at
+    /// the position while not paused).
+    pub waiting: bool,
+    pub error: bool,
+    /// The buffered ranges, in seconds.
+    pub buffered: Vec<(f64, f64)>,
+}
+
+/// What the user did with a media element's controls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MediaAction {
+    /// Play when paused or ended, else pause.
+    TogglePlay,
+    /// Move to a position, in seconds.
+    Seek(f64),
+    /// Set the volume, 0 to 1 (and unmute, above 0).
+    Volume(f64),
+    ToggleMute,
+}
+
+/// What the controls of the elements that have them show now. No tree
+/// is read: the document need not be lent.
+pub(crate) fn media_controls(context: &mut Context) -> Vec<(NodeId, MediaControls)> {
+    let Some(shared) = context.get_data::<SharedMse>().cloned() else { return Vec::new() };
+    let panels: Vec<(NodeId, JsObject)> = shared.borrow().controls.iter().map(|(node, panel)| (*node, panel.clone())).collect();
+    let mut out = Vec::new();
+    for (node, panel) in panels {
+        let Ok(state) = panel.get(js_string!("state"), context) else { continue };
+        let Some(state) = state.as_object() else { continue };
+        let Ok(values) = state.call(&panel.clone().into(), &[], context) else { continue };
+        let Some(values) = values.as_object() else { continue };
+        let mut list = Vec::new();
+        let length = values.get(js_string!("length"), context).ok().and_then(|v| v.as_number()).unwrap_or(0.0) as u32;
+        for index in 0..length {
+            list.push(values.get(index, context).ok().and_then(|v| v.as_number()).unwrap_or(f64::NAN));
+        }
+        if list.len() < 10 {
+            continue;
+        }
+        out.push((
+            node,
+            MediaControls {
+                paused: list[0] != 0.0,
+                ended: list[1] != 0.0,
+                time: list[2],
+                duration: list[3],
+                volume: list[4],
+                muted: list[5] != 0.0,
+                video: list[6] != 0.0,
+                ready_state: list[7] as u8,
+                waiting: list[8] != 0.0,
+                error: list[9] != 0.0,
+                buffered: list[10..].chunks_exact(2).map(|r| (r[0], r[1])).collect(),
+            },
+        ));
+    }
+    out
+}
+
+/// Carry out what the user did with the controls of `node` (a task: the
+/// document must be lent). The errors of what ran come back.
+pub(crate) fn media_act(context: &mut Context, node: NodeId, action: MediaAction) -> Option<boa_engine::JsError> {
+    let panel = context.get_data::<SharedMse>()?.borrow().controls.get(&node).cloned()?;
+    let act = panel.get(js_string!("act"), context).ok()?.as_object()?;
+    let (kind, value) = match action {
+        MediaAction::TogglePlay => (0, 0.0),
+        MediaAction::Seek(time) => (1, time),
+        MediaAction::Volume(volume) => (2, volume),
+        MediaAction::ToggleMute => (3, 0.0),
+    };
+    act.call(&panel.clone().into(), &[kind.into(), value.into()], context).err()
+}
+
+/// True when the request `id` is a media element's for its resource.
+pub(crate) fn is_media_request(context: &Context, id: u64) -> bool {
+    context.get_data::<SharedMse>().is_some_and(|s| s.borrow().requests.contains_key(&id))
+}
+
+/// What the network answered to a media element's request.
+pub(crate) enum MediaEvent<'a> {
+    Response(&'a NetResponseHead),
+    Data(&'a [u8]),
+    Done,
+    Failed,
+}
+
+/// Hand a network event of a media element's request to its file
+/// source. No script runs. True when an element has something to hear
+/// (`settle`).
+pub(crate) fn media_event(context: &mut Context, id: u64, event: MediaEvent<'_>) -> bool {
+    let (Some(shared), Ok(net)) = (context.get_data::<SharedMse>().cloned(), crate::fetch::net(context)) else { return false };
+    let mut state = shared.borrow_mut();
+    let mut net = net.borrow_mut();
+    match event {
+        MediaEvent::Response(head) => mediafile::response(state.parts(), id, head, &mut net),
+        MediaEvent::Data(bytes) => {
+            mediafile::data(state.parts(), id, bytes, &mut net);
+        }
+        MediaEvent::Done => mediafile::done(state.parts(), id, &mut net),
+        MediaEvent::Failed => mediafile::failed(state.parts(), id, &mut net),
+    }
+    mediafile::has_news(&state.files)
+}
+
+/// True when a media element has something to hear of its file source.
+pub(crate) fn media_pending(context: &Context) -> bool {
+    context.get_data::<SharedMse>().is_some_and(|s| mediafile::has_news(&s.borrow().files))
+}
+
+/// Tell the media elements what they have to hear: the ones the tree
+/// noted are looked at (their algorithms run as if a script had), and
+/// each file source's news goes to its element's hook. The errors of
+/// what ran come back.
+pub(crate) fn settle(context: &mut Context) -> Vec<boa_engine::JsError> {
+    let mut errors = Vec::new();
+    let Some(bridge) = context.get_data::<Bridge>().cloned() else { return errors };
+    // Bounded: what the elements do can make more to hear.
+    for _ in 0..64 {
+        let noted = crate::dom::dom(context).map(|dom| dom.borrow_mut().doc.media_noted()).unwrap_or_default();
+        let news = context.get_data::<SharedMse>().cloned().map(|s| mediafile::take_news(&mut s.borrow_mut().files)).unwrap_or_default();
+        if noted.is_empty() && news.is_empty() {
+            break;
+        }
+        let touch = bridge.0.get(js_string!("touch"), context).ok().and_then(|v| v.as_object());
+        for node in noted {
+            if let (Some(touch), Ok(element)) = (&touch, crate::dom::wrap(node, context))
+                && let Err(e) = touch.call(&JsValue::undefined(), &[element], context)
+            {
+                errors.push(e);
+            }
+            // Heard, whatever the element made of it.
+            if let Ok(dom) = crate::dom::dom(context) {
+                dom.borrow_mut().doc.take_media_note(node);
+            }
+        }
+        for (hook, what, a, b) in news {
+            if let Err(e) = hook.call(&JsValue::undefined(), &[what.into(), a.into(), b.into()], context) {
+                errors.push(e);
+            }
+        }
+    }
+    errors
 }
 
 /// Whether a player has pictures coming (the tab keeps its frame loop
@@ -70,7 +261,7 @@ type SharedMse = Rc<RefCell<MseState>>;
 #[derive(Debug, Clone)]
 pub(crate) struct Bridge(pub(crate) JsObject);
 
-const SOURCE: &str = r#"(function (DOMException, nSupported, nCreate, nDrop, nEvict, nAppend, nBuffered, nRemove, nReset, nSet, nGet, nPlayer, nSources, nOp) {
+const SOURCE: &str = r#"(function (DOMException, nSupported, nCreate, nDrop, nEvict, nAppend, nBuffered, nRemove, nReset, nSet, nGet, nPlayer, nSources, nOp, nFile) {
     'use strict';
     const TE = TypeError, apply = Reflect.apply, WM = WeakMap, M = Map;
     const wmGet = WM.prototype.get, wmSet = WM.prototype.set, wmHas = WM.prototype.has;
@@ -241,8 +432,53 @@ const SOURCE: &str = r#"(function (DOMException, nSupported, nCreate, nDrop, nEv
         queue(m.obj, 'sourceopen');
         return true;
     };
-    bridge.detach = detach;
-    bridge.buffered = mediaBuffered;
+    // ----- a file source (a URL, or a blob's object URL) -----
+    //
+    // It stands where a MediaSource does for the element: the same
+    // fields (`player`, `host`, `duration`, `readyState`, `live`, the
+    // size), with `file` naming the reader the natives hold.
+    function news(f, what, a, b) {
+        const host = f.host;
+        if (host === null) return;
+        if (what === 0) { f.width = a; f.height = b; f.duration = nFile(4, f.file); host.metadata(); }
+        else if (what === 1) { f.duration = nFile(4, f.file); host.durationChanged(); }
+        else if (what === 2) host.fail(a);
+        else if (what === 3) host.monitor();
+        else { f.readyState = a === 1 ? 'ended' : 'open'; host.monitor(); }
+    }
+    function fileSource(host, opened) {
+        if (opened === null) return null;
+        const f = { file: opened[0], player: opened[1], host, duration: NaN, readyState: 'open', live: null, width: 0, height: 0 };
+        return f;
+    }
+    function hookOf(holder) { return (what, a, b) => { if (holder.f !== null) news(holder.f, what, a, b); }; }
+    bridge.open = (url, cors, host, element) => {
+        const holder = { f: null };
+        holder.f = fileSource(host, nFile(0, element, url, cors, hookOf(holder)));
+        return holder.f;
+    };
+    // The blob an object URL names, when it names one.
+    bridge.blob = url => { const o = apply(mapGet, urls, [url]); return o !== undefined && !has(sources, o) ? o : null; };
+    bridge.openBlob = (blob, host, element) => {
+        const holder = { f: null };
+        holder.f = fileSource(host, nFile(6, element, blob, hookOf(holder)));
+        return holder.f;
+    };
+    bridge.drive = (f, position, appetite, watch) => nFile(2, f.file, position, appetite, watch);
+    bridge.quiet = f => nFile(5, f.file);
+    bridge.poster = (element, show) => { nFile(7, element, show); };
+    bridge.note = element => nFile(8, element);
+    bridge.delaying = delta => { nFile(9, delta); };
+    bridge.posterUrl = (element, url) => { nFile(10, element, url); };
+    bridge.controls = (element, panel) => { nFile(11, element, panel); };
+    bridge.touch = null;
+    bridge.detach = m => {
+        if (m.file === undefined) { detach(m); return; }
+        if (m.readyState === 'closed') return;
+        m.readyState = 'closed'; m.host = null; m.duration = NaN; m.width = 0; m.height = 0; m.player = 0;
+        nFile(1, m.file);
+    };
+    bridge.buffered = m => m.file === undefined ? mediaBuffered(m) : pairs(nFile(3, m.file));
     bridge.duration = m => m.duration;
     bridge.ended = m => m.readyState === 'ended';
     bridge.live = m => m.live;
@@ -739,6 +975,129 @@ fn player_op(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
     })
 }
 
+/// `file(op, ...)`: a media element's file source (`mediafile`).
+/// 0 `(element, url, cors, hook)`: open the URL (`cors` 0 for no
+/// `crossorigin`, 1 anonymous, 2 with credentials), `[file, player]`;
+/// 1 `(file)`: close; 2 `(file, position, appetite, watch)`: drive,
+/// the fetch's flags; 3 `(file)`: the buffered ranges, flat;
+/// 4 `(file)`: the duration; 5 `(file)`: milliseconds since a byte came;
+/// 6 `(element, blob, hook)`: open a blob, `[file, player]`;
+/// 7 `(element, show)`: the element's show poster flag;
+/// 8 `(element)`: what the tree noted for the element, taken;
+/// 9 `(delta)`: one more (1) or one fewer (-1) element delays the
+/// document's load event.
+fn file_op(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let op = args.get_or_undefined(0).to_u32(context)?;
+    let shared = shared(context)?;
+    match op {
+        0 | 6 => {
+            let node = crate::dom::node_id_of(args.get_or_undefined(1), context)?;
+            let (remote, local, hook) = if op == 0 {
+                let text = args.get_or_undefined(2).to_string(context)?.to_std_string_escaped();
+                let Ok(url) = url::Url::parse(&text) else { return Ok(JsValue::null()) };
+                let (mode, credentials) = match args.get_or_undefined(3).to_u32(context)? {
+                    0 => (RequestMode::NoCors, CredentialsMode::Include),
+                    1 => (RequestMode::Cors, CredentialsMode::SameOrigin),
+                    _ => (RequestMode::Cors, CredentialsMode::Include),
+                };
+                (Some((url, mode, credentials)), None, args.get_or_undefined(4).as_object())
+            } else {
+                let Some((bytes, _)) = args.get_or_undefined(2).as_object().and_then(|o| crate::blob::blob_contents(&o)) else { return Ok(JsValue::null()) };
+                (None, Some(bytes), args.get_or_undefined(3).as_object())
+            };
+            let Some(hook) = hook else { return Ok(JsValue::null()) };
+            let mut state = shared.borrow_mut();
+            state.next += 2;
+            let (file, player) = (state.next - 1, state.next);
+            state.players.insert(player, (node, Player::new()));
+            state.files.insert(file, MediaFile::new(remote, local, player, hook));
+            Ok(JsArray::from_iter([JsValue::from(file), JsValue::from(player)], context).into())
+        }
+        1 => {
+            let id = args.get_or_undefined(1).to_u32(context)?;
+            let net = crate::fetch::net(context)?;
+            // The player is dropped outside the borrow: it joins its
+            // worker thread.
+            let gone = {
+                let mut state = shared.borrow_mut();
+                let state = &mut *state;
+                let player = mediafile::close(&mut state.files, &mut state.requests, id, &mut net.borrow_mut());
+                let gone = player.and_then(|p| state.players.remove(&p));
+                if let Some((Some(node), _)) = &gone {
+                    state.updates.push(VideoUpdate::Gone(*node));
+                }
+                gone
+            };
+            drop(gone);
+            Ok(JsValue::undefined())
+        }
+        2 => {
+            let id = args.get_or_undefined(1).to_u32(context)?;
+            let position = args.get_or_undefined(2).to_number(context)?;
+            let appetite = args.get_or_undefined(3).to_u32(context)?.min(u32::from(mediafile::APPETITE_ALL)) as u8;
+            let watch = args.get_or_undefined(4).to_boolean();
+            let net = crate::fetch::net(context)?;
+            let mut state = shared.borrow_mut();
+            mediafile::drive(state.parts(), id, if position.is_finite() { position.max(0.0) } else { 0.0 }, appetite, watch, &mut net.borrow_mut());
+            Ok(state.files.get_mut(&id).map_or(8, MediaFile::flags).into())
+        }
+        3 => {
+            let id = args.get_or_undefined(1).to_u32(context)?;
+            let ranges = shared.borrow_mut().files.get_mut(&id).map(MediaFile::buffered).unwrap_or_default();
+            let flat = ranges.into_iter().flat_map(|(start, end)| [JsValue::from(start), JsValue::from(end)]);
+            Ok(JsArray::from_iter(flat, context).into())
+        }
+        4 => {
+            let id = args.get_or_undefined(1).to_u32(context)?;
+            Ok(shared.borrow().files.get(&id).map_or(f64::NAN, MediaFile::duration).into())
+        }
+        5 => {
+            let id = args.get_or_undefined(1).to_u32(context)?;
+            Ok(shared.borrow().files.get(&id).map_or(0.0, MediaFile::quiet_ms).into())
+        }
+        7 => {
+            if let Some(node) = crate::dom::node_id_of(args.get_or_undefined(1), context)? {
+                shared.borrow_mut().updates.push(VideoUpdate::Poster(node, args.get_or_undefined(2).to_boolean()));
+            }
+            Ok(JsValue::undefined())
+        }
+        9 => {
+            let delta = args.get_or_undefined(1).to_i32(context)?;
+            let mut state = shared.borrow_mut();
+            state.delaying = (state.delaying + delta).max(0);
+            Ok(JsValue::undefined())
+        }
+        10 => {
+            if let Some(node) = crate::dom::node_id_of(args.get_or_undefined(1), context)? {
+                let url = match args.get_or_undefined(2) {
+                    v if v.is_null_or_undefined() => None,
+                    v => url::Url::parse(&v.to_string(context)?.to_std_string_escaped()).ok(),
+                };
+                shared.borrow_mut().updates.push(VideoUpdate::PosterUrl(node, url));
+            }
+            Ok(JsValue::undefined())
+        }
+        11 => {
+            if let Some(node) = crate::dom::node_id_of(args.get_or_undefined(1), context)? {
+                let panel = args.get_or_undefined(2).as_object();
+                let mut state = shared.borrow_mut();
+                state.updates.push(VideoUpdate::Controls(node, panel.is_some()));
+                match panel {
+                    Some(panel) => state.controls.insert(node, panel),
+                    None => state.controls.remove(&node),
+                };
+            }
+            Ok(JsValue::undefined())
+        }
+        _ => {
+            let Some(node) = crate::dom::node_id_of(args.get_or_undefined(1), context)? else { return Ok(0.into()) };
+            let dom = crate::dom::dom(context)?;
+            let bits = dom.borrow_mut().doc.take_media_note(node);
+            Ok(u32::from(bits).into())
+        }
+    }
+}
+
 /// Register the interfaces and members; after `EventTarget`, `Event`,
 /// `DOMException`, `URL`, `Blob` and `crypto`, and before `mediael`.
 pub(crate) fn register(context: &mut Context) -> JsResult<()> {
@@ -747,7 +1106,7 @@ pub(crate) fn register(context: &mut Context) -> JsResult<()> {
     }
     let global = context.global_object();
     let mut given = vec![global.get(js_string!("DOMException"), context)?];
-    let natives: [Native; 13] = [supported, create, drop_buffer, evict, append, buffered, remove, reset, set, get, player_create, player_sources, player_op];
+    let natives: [Native; 14] = [supported, create, drop_buffer, evict, append, buffered, remove, reset, set, get, player_create, player_sources, player_op, file_op];
     for native in natives {
         let function: JsObject = FunctionObjectBuilder::new(context.realm(), NativeFunction::from_fn_ptr(native)).build().into();
         given.push(function.into());

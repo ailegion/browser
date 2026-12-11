@@ -872,6 +872,7 @@ dependencies = [
  "browser-dom",
  "browser-ipc-types",
  "browser-layout",
+ "browser-media",
  "browser-net",
  "browser-paint",
  "browser-platform",

@@ -108,6 +108,11 @@ pub struct NetRequest {
     /// document's).
     pub referrer: ScriptReferrer,
     pub referrer_policy: browser_ipc_types::ReferrerPolicy,
+    /// The request is a media element's for its media resource (HTML's
+    /// resource fetch algorithm), not a script's: the engine reads the
+    /// response itself, whatever its tainting, and no script sees it.
+    /// It is not cached and has no size limit.
+    pub media: bool,
 }
 
 /// A script request's referrer (Fetch's request referrer): the
@@ -1789,6 +1794,7 @@ fn fetch(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsVal
             url => Url::parse(url).map_or(ScriptReferrer::Client, |u| ScriptReferrer::Url(Box::new(u))),
         },
         referrer_policy: browser_ipc_types::ReferrerPolicy::from_token(&request.referrer_policy).unwrap_or_default(),
+        media: false,
     }));
     state.consumers.insert(
         id,
@@ -1857,6 +1863,7 @@ fn send_beacon(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
         keepalive: true,
         referrer: ScriptReferrer::Client,
         referrer_policy: browser_ipc_types::ReferrerPolicy::Empty,
+        media: false,
     }));
     Ok(true.into())
 }

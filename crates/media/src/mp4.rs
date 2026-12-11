@@ -46,7 +46,11 @@ pub struct Track {
     default_size: u32,
     default_flags: u32,
     /// What the edit list adds to every presentation time, in seconds.
-    shift: f64,
+    pub(crate) shift: f64,
+    /// A track of a file that is not played (a codec with no decoder, a
+    /// second video track, a text or timecode track): its fragments are
+    /// read past, its samples are not kept.
+    pub(crate) ignored: bool,
 }
 
 /// An initialization segment: its tracks and the duration it declares.
@@ -92,19 +96,19 @@ type Result<T> = std::result::Result<T, Error>;
 
 /// A reader over one box's payload; every read is bounds-checked.
 #[derive(Clone, Copy)]
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     data: &'a [u8],
     at: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Self { data, at: 0 }
     }
-    fn left(&self) -> usize {
+    pub(crate) fn left(&self) -> usize {
         self.data.len() - self.at
     }
-    fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub(crate) fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         if self.left() < n {
             return Err(Error("box is shorter than its fields"));
         }
@@ -112,28 +116,28 @@ impl<'a> Reader<'a> {
         self.at += n;
         Ok(out)
     }
-    fn skip(&mut self, n: usize) -> Result<()> {
+    pub(crate) fn skip(&mut self, n: usize) -> Result<()> {
         self.bytes(n).map(|_| ())
     }
-    fn u8(&mut self) -> Result<u8> {
+    pub(crate) fn u8(&mut self) -> Result<u8> {
         Ok(self.bytes(1)?[0])
     }
-    fn u16(&mut self) -> Result<u16> {
+    pub(crate) fn u16(&mut self) -> Result<u16> {
         let b = self.bytes(2)?;
         Ok(u16::from_be_bytes([b[0], b[1]]))
     }
-    fn u32(&mut self) -> Result<u32> {
+    pub(crate) fn u32(&mut self) -> Result<u32> {
         let b = self.bytes(4)?;
         Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
-    fn u64(&mut self) -> Result<u64> {
+    pub(crate) fn u64(&mut self) -> Result<u64> {
         let b = self.bytes(8)?;
         let mut a = [0u8; 8];
         a.copy_from_slice(b);
         Ok(u64::from_be_bytes(a))
     }
     /// The next child box: its type and payload.
-    fn child(&mut self) -> Result<Option<([u8; 4], &'a [u8])>> {
+    pub(crate) fn child(&mut self) -> Result<Option<([u8; 4], &'a [u8])>> {
         if self.left() < 8 {
             return Ok(None);
         }
@@ -155,7 +159,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn find<'a>(payload: &'a [u8], kind: &[u8; 4]) -> Result<Option<&'a [u8]>> {
+pub(crate) fn find<'a>(payload: &'a [u8], kind: &[u8; 4]) -> Result<Option<&'a [u8]>> {
     let mut r = Reader::new(payload);
     while let Some((k, body)) = r.child()? {
         if &k == kind {
@@ -165,7 +169,7 @@ fn find<'a>(payload: &'a [u8], kind: &[u8; 4]) -> Result<Option<&'a [u8]>> {
     Ok(None)
 }
 
-fn need<'a>(payload: &'a [u8], kind: &[u8; 4], what: &'static str) -> Result<&'a [u8]> {
+pub(crate) fn need<'a>(payload: &'a [u8], kind: &[u8; 4], what: &'static str) -> Result<&'a [u8]> {
     find(payload, kind)?.ok_or(Error(what))
 }
 
@@ -286,6 +290,7 @@ fn parse_trak(trak: &[u8], movie_timescale: u32) -> Result<Track> {
         default_size: 0,
         default_flags: 0,
         shift: (if movie_timescale == 0 { 0.0 } else { empty_units as f64 / movie_timescale as f64 }) - media_start as f64 / timescale as f64,
+        ignored: false,
     };
     match &entry {
         b"avc1" | b"avc3" => {
@@ -327,6 +332,124 @@ fn parse_trak(trak: &[u8], movie_timescale: u32) -> Result<Track> {
         _ => return Err(Error("sample entry is not a codec the engine decodes")),
     }
     Ok(track)
+}
+
+/// The movie of a file, read for playing the file itself: the tracks
+/// that can be played (the first video and the first audio track the
+/// engine decodes), each with its sample table box, and the rest as
+/// ignored tracks.
+pub(crate) struct Movie<'a> {
+    /// Seconds, when the movie or its `mehd` gives one.
+    pub duration: Option<f64>,
+    /// The file is fragmented: the samples are in `moof` boxes.
+    pub fragmented: bool,
+    /// Every track; the played ones are not `ignored`.
+    pub tracks: Vec<Track>,
+    /// The `stbl` payload of each played track, by track id.
+    pub tables: Vec<(u32, &'a [u8])>,
+}
+
+/// The id of a `trak`, whatever it carries.
+fn trak_id(trak: &[u8]) -> Result<u32> {
+    let tkhd = need(trak, b"tkhd", "trak has no tkhd")?;
+    let mut r = Reader::new(tkhd);
+    let version = r.u8()?;
+    r.skip(3)?;
+    r.skip(if version == 1 { 16 } else { 8 })?;
+    r.u32()
+}
+
+/// Read a file's `moov` payload. Unlike an initialization segment of
+/// Media Source Extensions, a file may carry tracks nothing here plays;
+/// it is refused only when no track of it can be played.
+pub(crate) fn parse_movie(moov: &[u8]) -> Result<Movie<'_>> {
+    let mvhd = need(moov, b"mvhd", "moov has no mvhd")?;
+    let mut r = Reader::new(mvhd);
+    let version = r.u8()?;
+    r.skip(3)?;
+    let (timescale, movie_duration) = if version == 1 {
+        r.skip(16)?;
+        (r.u32()?, r.u64()?)
+    } else {
+        r.skip(8)?;
+        let t = r.u32()?;
+        let d = r.u32()?;
+        (t, if d == u32::MAX { u64::MAX } else { d as u64 })
+    };
+    let mut tracks: Vec<Track> = Vec::new();
+    let mut tables = Vec::new();
+    let mut fragmented = false;
+    let mut fragment_duration = None;
+    let mut defaults: HashMap<u32, (u32, u32, u32)> = HashMap::new();
+    let mut r = Reader::new(moov);
+    while let Some((kind, body)) = r.child()? {
+        match &kind {
+            b"trak" => {
+                let Ok(id) = trak_id(body) else { continue };
+                let played = parse_trak(body, timescale).ok().filter(|t| !tracks.iter().any(|o| !o.ignored && o.kind == t.kind));
+                match played {
+                    Some(track) => {
+                        let stbl = find(body, b"mdia")?.map(|m| find(m, b"minf")).transpose()?.flatten().map(|m| find(m, b"stbl")).transpose()?.flatten();
+                        if let Some(stbl) = stbl {
+                            tables.push((track.id, stbl));
+                        }
+                        tracks.push(track);
+                    }
+                    None => tracks.push(Track {
+                        id,
+                        kind: TrackKind::Video,
+                        codec: Codec::H264,
+                        timescale: 1,
+                        width: 0,
+                        height: 0,
+                        channels: 0,
+                        sample_rate: 0,
+                        config: Vec::new(),
+                        default_duration: 0,
+                        default_size: 0,
+                        default_flags: 0,
+                        shift: 0.0,
+                        ignored: true,
+                    }),
+                }
+            }
+            b"mvex" => {
+                fragmented = true;
+                let mut m = Reader::new(body);
+                while let Some((k, b)) = m.child()? {
+                    let mut f = Reader::new(b);
+                    match &k {
+                        b"mehd" => {
+                            let version = f.u8()?;
+                            f.skip(3)?;
+                            fragment_duration = Some(if version == 1 { f.u64()? } else { f.u32()? as u64 });
+                        }
+                        b"trex" => {
+                            f.skip(4)?;
+                            let id = f.u32()?;
+                            f.skip(4)?;
+                            defaults.insert(id, (f.u32()?, f.u32()?, f.u32()?));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if tracks.iter().all(|t| t.ignored) {
+        return Err(Error("the file has no track the engine plays"));
+    }
+    for track in &mut tracks {
+        if let Some(&(duration, size, flags)) = defaults.get(&track.id) {
+            track.default_duration = duration;
+            track.default_size = size;
+            track.default_flags = flags;
+        }
+    }
+    let units = fragment_duration.unwrap_or(movie_duration);
+    let duration = (timescale != 0 && units != 0 && units != u64::MAX).then(|| units as f64 / timescale as f64);
+    Ok(Movie { duration, fragmented, tracks, tables })
 }
 
 fn parse_moov(moov: &[u8]) -> Result<InitSegment> {
@@ -390,14 +513,14 @@ fn parse_moov(moov: &[u8]) -> Result<InitSegment> {
 
 /// A sample of a `moof`, its data still to come: where its bytes are,
 /// counted from the first byte of the `moof` box.
-struct Pending {
-    track: u32,
-    pts: f64,
-    dts: f64,
-    duration: f64,
-    keyframe: bool,
-    offset: u64,
-    size: u32,
+pub(crate) struct Pending {
+    pub(crate) track: u32,
+    pub(crate) pts: f64,
+    pub(crate) dts: f64,
+    pub(crate) duration: f64,
+    pub(crate) keyframe: bool,
+    pub(crate) offset: u64,
+    pub(crate) size: u32,
 }
 
 /// The byte stream parser of one `SourceBuffer`.
@@ -411,7 +534,7 @@ pub struct Parser {
 
 /// The size and type of the box at the start of `data`, when its header
 /// is all there: (header size, box size, type).
-fn box_header(data: &[u8]) -> Result<Option<(usize, u64, [u8; 4])>> {
+pub(crate) fn box_header(data: &[u8]) -> Result<Option<(usize, u64, [u8; 4])>> {
     if data.len() < 8 {
         return Ok(None);
     }
@@ -478,7 +601,7 @@ impl Parser {
                     }
                     let total = moof_len + mdat_size as usize;
                     let segment = &self.buffer[at..at + total];
-                    let pending = parse_moof(&segment[head..moof_len], &self.tracks, &mut self.next_dts)?;
+                    let pending = parse_moof(&segment[head..moof_len], &self.tracks, &mut self.next_dts, None)?;
                     let mut samples = Vec::with_capacity(pending.len());
                     for p in pending {
                         let end = p.offset.checked_add(p.size as u64).ok_or(Error("sample offset overflows"))?;
@@ -528,7 +651,10 @@ impl Parser {
     }
 }
 
-fn parse_moof(moof: &[u8], tracks: &[Track], next_dts: &mut HashMap<u32, u64>) -> Result<Vec<Pending>> {
+/// The samples a `moof` payload describes. `moof_at`: where the `moof`
+/// box is in the file being read, when a file is (a track fragment may
+/// then place its data by file offset).
+pub(crate) fn parse_moof(moof: &[u8], tracks: &[Track], next_dts: &mut HashMap<u32, u64>, moof_at: Option<u64>) -> Result<Vec<Pending>> {
     if tracks.is_empty() {
         return Err(Error("media segment before an initialization segment"));
     }
@@ -546,7 +672,17 @@ fn parse_moof(moof: &[u8], tracks: &[Track], next_dts: &mut HashMap<u32, u64>) -
         let flags = f.u32()? & 0x00FF_FFFF;
         let id = f.u32()?;
         let track = tracks.iter().find(|t| t.id == id).ok_or(Error("traf names a track the initialization segment does not have"))?;
-        let mut base = if flags & 0x1 != 0 { Some(f.u64()?) } else { None };
+        // A base data offset counts from the start of the file: taken
+        // from where the `moof` is, when that is known.
+        let mut base = if flags & 0x1 != 0 {
+            let given = f.u64()?;
+            Some(match moof_at {
+                Some(moof_at) => given.checked_sub(moof_at).ok_or(Error("track fragment data is before its moof"))?,
+                None => given,
+            })
+        } else {
+            None
+        };
         if flags & 0x2 != 0 {
             f.skip(4)?;
         }
@@ -602,16 +738,18 @@ fn parse_moof(moof: &[u8], tracks: &[Track], next_dts: &mut HashMap<u32, u64>) -
                 } else {
                     0
                 };
-                out.push(Pending {
-                    track: id,
-                    pts: (dts as i64 + offset) as f64 / scale + track.shift,
-                    dts: dts as f64 / scale,
-                    duration: duration as f64 / scale,
-                    // `sample_is_non_sync_sample` is bit 16.
-                    keyframe: sample_flags & 0x0001_0000 == 0,
-                    offset: data_at,
-                    size,
-                });
+                if !track.ignored {
+                    out.push(Pending {
+                        track: id,
+                        pts: (dts as i64 + offset) as f64 / scale + track.shift,
+                        dts: dts as f64 / scale,
+                        duration: duration as f64 / scale,
+                        // `sample_is_non_sync_sample` is bit 16.
+                        keyframe: sample_flags & 0x0001_0000 == 0,
+                        offset: data_at,
+                        size,
+                    });
+                }
                 data_at += size as u64;
                 dts += duration as u64;
             }
@@ -638,7 +776,8 @@ pub mod testing {
         boxed(kind, &b)
     }
 
-    fn trak(id: u32, video: bool, timescale: u32, edit: Option<u32>) -> Vec<u8> {
+    /// `tables`: the sample table boxes that follow `stsd` in `stbl`.
+    fn trak(id: u32, video: bool, timescale: u32, edit: Option<u32>, tables: &[u8]) -> Vec<u8> {
         let mut tkhd = vec![0u8; 8];
         tkhd.extend_from_slice(&id.to_be_bytes());
         tkhd.extend_from_slice(&[0u8; 68]);
@@ -667,7 +806,9 @@ pub mod testing {
         };
         let mut stsd = vec![0u8, 0, 0, 1];
         stsd.extend_from_slice(&entry);
-        let stbl = boxed(b"stbl", &full(b"stsd", 0, 0, &stsd));
+        let mut stbl = full(b"stsd", 0, 0, &stsd);
+        stbl.extend_from_slice(tables);
+        let stbl = boxed(b"stbl", &stbl);
         let minf = boxed(b"minf", &stbl);
         let mut mdia = full(b"mdhd", 0, 0, &mdhd);
         mdia.extend_from_slice(&full(b"hdlr", 0, 0, &hdlr));
@@ -701,7 +842,7 @@ pub mod testing {
         let mut moov = full(b"mvhd", 0, 0, &mvhd);
         let mut mvex = Vec::new();
         for &(id, video, timescale) in tracks {
-            moov.extend_from_slice(&trak(id, video, timescale, media_time));
+            moov.extend_from_slice(&trak(id, video, timescale, media_time, &[]));
             let mut trex = id.to_be_bytes().to_vec();
             trex.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
             mvex.extend_from_slice(&full(b"trex", 0, 0, &trex));
@@ -712,12 +853,142 @@ pub mod testing {
         out
     }
 
+    /// One track of a [`plain_file`].
+    #[derive(Debug, Clone)]
+    pub struct PlainTrack {
+        pub id: u32,
+        pub video: bool,
+        pub timescale: u32,
+        /// (duration, composition offset, keyframe?, size in bytes) of
+        /// each frame, in decode order.
+        pub frames: Vec<(u32, i32, bool, u32)>,
+    }
+
+    /// The data [`plain_file`] gives frame `n` of track `id`.
+    pub fn plain_frame(id: u32, n: usize, size: u32) -> Vec<u8> {
+        let mut data = vec![n as u8; size as usize];
+        if let Some(first) = data.first_mut() {
+            *first = id as u8;
+        }
+        data
+    }
+
+    /// An ordinary (not fragmented) MP4 file: `ftyp`, a `moov` whose
+    /// tracks carry sample tables, and one `mdat`; the `moov` before
+    /// the `mdat` or after it. Each track's frames are in chunks of
+    /// `per_chunk`, the tracks' chunks taking turns.
+    pub fn plain_file(tracks: &[PlainTrack], per_chunk: usize, moov_first: bool) -> Vec<u8> {
+        let per_chunk = per_chunk.max(1);
+        let ftyp = boxed(b"ftyp", b"isom\0\0\x02\0isomiso2mp41");
+        // The chunks in file order: (track index, first frame, count).
+        let rounds = tracks.iter().map(|t| t.frames.len().div_ceil(per_chunk)).max().unwrap_or(0);
+        let mut chunks = Vec::new();
+        for round in 0..rounds {
+            for (index, track) in tracks.iter().enumerate() {
+                let first = round * per_chunk;
+                if first < track.frames.len() {
+                    chunks.push((index, first, per_chunk.min(track.frames.len() - first)));
+                }
+            }
+        }
+        let build = |base: u64| -> (Vec<u8>, Vec<u8>) {
+            let mut data = Vec::new();
+            let mut offsets: Vec<Vec<u64>> = vec![Vec::new(); tracks.len()];
+            for &(index, first, count) in &chunks {
+                offsets[index].push(base + data.len() as u64);
+                for n in first..first + count {
+                    data.extend_from_slice(&plain_frame(tracks[index].id, n, tracks[index].frames[n].3));
+                }
+            }
+            let longest = tracks.iter().map(|t| t.frames.iter().map(|f| f.0 as u64).sum::<u64>() * 1000 / t.timescale.max(1) as u64).max().unwrap_or(0);
+            let mut mvhd = vec![0u8; 8];
+            mvhd.extend_from_slice(&1000u32.to_be_bytes());
+            mvhd.extend_from_slice(&(longest as u32).to_be_bytes());
+            mvhd.extend_from_slice(&[0u8; 80]);
+            let mut moov = full(b"mvhd", 0, 0, &mvhd);
+            for (index, track) in tracks.iter().enumerate() {
+                let count = track.frames.len() as u32;
+                let mut stts = count.to_be_bytes().to_vec();
+                let mut ctts = count.to_be_bytes().to_vec();
+                let mut stsz = 0u32.to_be_bytes().to_vec();
+                stsz.extend_from_slice(&count.to_be_bytes());
+                let mut sync = Vec::new();
+                for (n, &(duration, offset, key, size)) in track.frames.iter().enumerate() {
+                    stts.extend_from_slice(&1u32.to_be_bytes());
+                    stts.extend_from_slice(&duration.to_be_bytes());
+                    ctts.extend_from_slice(&1u32.to_be_bytes());
+                    ctts.extend_from_slice(&offset.to_be_bytes());
+                    stsz.extend_from_slice(&size.to_be_bytes());
+                    if key {
+                        sync.extend_from_slice(&(n as u32 + 1).to_be_bytes());
+                    }
+                }
+                let chunk_count = offsets[index].len() as u32;
+                let last = track.frames.len() - (chunk_count as usize).saturating_sub(1) * per_chunk;
+                let mut stsc = Vec::new();
+                let mut runs = 0u32;
+                if chunk_count > 1 || last == per_chunk {
+                    stsc.extend_from_slice(&1u32.to_be_bytes());
+                    stsc.extend_from_slice(&(per_chunk as u32).to_be_bytes());
+                    stsc.extend_from_slice(&1u32.to_be_bytes());
+                    runs += 1;
+                }
+                if chunk_count > 0 && last != per_chunk {
+                    stsc.extend_from_slice(&chunk_count.to_be_bytes());
+                    stsc.extend_from_slice(&(last as u32).to_be_bytes());
+                    stsc.extend_from_slice(&1u32.to_be_bytes());
+                    runs += 1;
+                }
+                let mut stsc_body = runs.to_be_bytes().to_vec();
+                stsc_body.extend_from_slice(&stsc);
+                let mut co64 = chunk_count.to_be_bytes().to_vec();
+                for offset in &offsets[index] {
+                    co64.extend_from_slice(&offset.to_be_bytes());
+                }
+                let mut tables = full(b"stts", 0, 0, &stts);
+                tables.extend_from_slice(&full(b"ctts", 1, 0, &ctts));
+                tables.extend_from_slice(&full(b"stsc", 0, 0, &stsc_body));
+                tables.extend_from_slice(&full(b"stsz", 0, 0, &stsz));
+                tables.extend_from_slice(&full(b"co64", 0, 0, &co64));
+                if sync.len() / 4 != track.frames.len() {
+                    let mut stss = ((sync.len() / 4) as u32).to_be_bytes().to_vec();
+                    stss.extend_from_slice(&sync);
+                    tables.extend_from_slice(&full(b"stss", 0, 0, &stss));
+                }
+                moov.extend_from_slice(&trak(track.id, track.video, track.timescale, None, &tables));
+            }
+            (boxed(b"moov", &moov), boxed(b"mdat", &data))
+        };
+        let moov_len = build(0).0.len() as u64;
+        let base = ftyp.len() as u64 + 8 + if moov_first { moov_len } else { 0 };
+        let (moov, mdat) = build(base);
+        let mut out = ftyp;
+        if moov_first {
+            out.extend_from_slice(&moov);
+            out.extend_from_slice(&mdat);
+        } else {
+            out.extend_from_slice(&mdat);
+            out.extend_from_slice(&moov);
+        }
+        out
+    }
+
     /// A media segment of one track: frames of (duration, composition
     /// offset, keyframe?) starting at `start`, in the track's units;
     /// frame `n`'s data is `[n as u8; 4]`.
     pub fn media_segment(track: u32, start: u64, frames: &[(u32, i32, bool)]) -> Vec<u8> {
+        segment(track, Some(start), frames)
+    }
+
+    /// [`media_segment`] with no `tfdt`: its frames follow the ones of
+    /// the fragment before.
+    pub fn media_segment_untimed(track: u32, frames: &[(u32, i32, bool)]) -> Vec<u8> {
+        segment(track, None, frames)
+    }
+
+    fn segment(track: u32, start: Option<u64>, frames: &[(u32, i32, bool)]) -> Vec<u8> {
         let tfhd = full(b"tfhd", 0, 0x20000, &track.to_be_bytes());
-        let tfdt = full(b"tfdt", 1, 0, &start.to_be_bytes());
+        let tfdt = start.map(|start| full(b"tfdt", 1, 0, &start.to_be_bytes())).unwrap_or_default();
         let trun_len = 8 + 4 + 4 + 4 + frames.len() * 16;
         let moof_len = 8 + 16 + tfhd.len() + tfdt.len() + 8 + trun_len;
         let mut trun = (frames.len() as u32).to_be_bytes().to_vec();

@@ -28,6 +28,8 @@ html5ever.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# The media element tests build small MP4 files.
+browser-media.workspace = true
 # The timing probe (`probe_page_timings`) shows the tab's debug logs.
 tracing-subscriber.workspace = true
 # The web font test serves an installed font file.

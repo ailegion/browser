@@ -711,6 +711,7 @@ pub(crate) fn write_attribute(dom: &mut Dom, element: NodeId, namespace: &str, p
     if namespace.is_empty() {
         let name = local.to_ascii_lowercase();
         dom.doc.note_image_attribute(element, &name);
+        dom.doc.note_media_attribute(element, &name);
         dom.doc.note_form_attribute(element, &name, old.as_deref());
         if matches!(name.as_str(), "name" | "content") {
             dom.doc.meta_referrer(element);
@@ -3111,6 +3112,7 @@ fn mutate(
         && !attr_namespaced
     {
         dom.doc.note_image_attribute(id, name);
+        dom.doc.note_media_attribute(id, name);
         // And the form controls to theirs ("Working sites first" line 8).
         let old = attr_change.as_ref().and_then(|(_, o)| o.clone());
         dom.doc.note_form_attribute(id, name, old.as_deref());

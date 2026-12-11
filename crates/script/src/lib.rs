@@ -52,6 +52,7 @@ mod history;
 mod media;
 mod animations;
 mod mediael;
+mod mediafile;
 mod mse;
 mod members;
 mod messaging;
@@ -74,7 +75,7 @@ mod xhr;
 pub use events::{EventTargetRef, MOUSE_POINTER_ID, UiClass, UiEventInit, forwarded_to_window};
 pub use focus::FocusChange;
 pub use members::TextSelection;
-pub use mse::VideoUpdate;
+pub use mse::{MediaAction, MediaControls, VideoUpdate};
 pub use fetch::{
     CredentialsMode, NetFailure, NetOp, NetRequest, NetResponseHead, RedirectMode, RequestCache, RequestMode, ResponseKind,
     ScriptReferrer, SyncNet, is_cors_safelisted_request_header,
@@ -1556,9 +1557,10 @@ fn register_window(context: &mut Context) -> JsResult<()> {
     platform::register(context)?;
     range::register(context)?;
     mse::register(context)?;
-    mediael::register(context)?;
     sheets::register(context)?;
     observers::register(context)?;
+    // After `MutationObserver`: a media element watches its children.
+    mediael::register(context)?;
     animations::register(context)?;
     Ok(())
 }
@@ -2560,11 +2562,79 @@ impl ScriptHost {
             || mse::wants_frames(&self.context)
     }
 
+    /// True when the request `id` is a media element's for its media
+    /// resource: its response goes to `media_response` and the three
+    /// after it, not to a script.
+    pub fn is_media_request(&self, id: u64) -> bool {
+        mse::is_media_request(&self.context, id)
+    }
+
+    /// The head of the response to a media element's request. No script
+    /// runs; `media_settle` tells the element what came of it.
+    pub fn media_response(&mut self, id: u64, head: &NetResponseHead) {
+        mse::media_event(&mut self.context, id, mse::MediaEvent::Response(head));
+    }
+
+    /// More of the body of the response to a media element's request.
+    /// True when the element has something to hear (`media_settle`).
+    pub fn media_data(&mut self, id: u64, bytes: &[u8]) -> bool {
+        mse::media_event(&mut self.context, id, mse::MediaEvent::Data(bytes))
+    }
+
+    /// The body of the response to a media element's request ended.
+    pub fn media_done(&mut self, id: u64) {
+        mse::media_event(&mut self.context, id, mse::MediaEvent::Done);
+    }
+
+    /// A media element's request failed.
+    pub fn media_failed(&mut self, id: u64) {
+        mse::media_event(&mut self.context, id, mse::MediaEvent::Failed);
+    }
+
+    /// True when a media element's file source has something to tell
+    /// its element (`media_settle`).
+    pub fn media_pending(&self) -> bool {
+        mse::media_pending(&self.context)
+    }
+
+    /// Tell the media elements what they have to hear (a task; the
+    /// document must be lent): the elements the tree noted (made with a
+    /// `src`, a `src` set, a `<source>` inserted) run their algorithms
+    /// as if a script had looked at them, and what the file sources
+    /// learned from the network reaches their elements.
+    pub fn media_settle(&mut self) {
+        for err in mse::settle(&mut self.context) {
+            self.report_uncaught(&err);
+        }
+        self.microtask_checkpoint();
+    }
+
+    /// True while a media element delays the document's load event.
+    pub fn media_delays_load(&self) -> bool {
+        mse::delaying(&self.context)
+    }
+
     /// What changed in what media elements show (natural sizes, the
     /// pictures of playing videos, elements that stopped playing) since
     /// this was last asked.
     pub fn take_video_updates(&mut self) -> Vec<VideoUpdate> {
         mse::take_updates(&self.context)
+    }
+
+    /// What the controls of the media elements that have `controls`
+    /// show now (the tab draws them). Reads no tree: the document need
+    /// not be lent.
+    pub fn media_controls(&mut self) -> Vec<(NodeId, MediaControls)> {
+        mse::media_controls(&mut self.context)
+    }
+
+    /// The user did something with the controls of the media element
+    /// `node` (a task; the document must be lent).
+    pub fn media_act(&mut self, node: NodeId, action: MediaAction) {
+        if let Some(err) = mse::media_act(&mut self.context, node, action) {
+            self.report_uncaught(&err);
+        }
+        self.microtask_checkpoint();
     }
 
     /// One of the animations' frame steps (`update`, `send`, `end`).
@@ -5820,7 +5890,8 @@ mod tests {
         );
         // The tab is told the element shows nothing any more.
         let updates = h.take_video_updates();
-        assert!(matches!(updates.last(), Some(VideoUpdate::Gone(_))), "{updates:?}");
+        // (The load also puts the poster flag back up, told after it.)
+        assert!(matches!(updates.iter().rfind(|u| !matches!(u, VideoUpdate::Poster(..))), Some(VideoUpdate::Gone(_))), "{updates:?}");
         assert!(!h.has_frame_callbacks());
         assert!(lines(&mut h).is_empty());
     }

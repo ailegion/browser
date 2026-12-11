@@ -1406,6 +1406,12 @@ impl BoxBuilder<'_> {
             .is_some_and(|e| e.name.ns == ns!(html) && e.name.local == local_name!("video"))
     }
 
+    fn is_audio_with_controls(&self, id: NodeId) -> bool {
+        self.doc
+            .element(id)
+            .is_some_and(|e| e.name.ns == ns!(html) && e.name.local == local_name!("audio") && e.attr("controls").is_some())
+    }
+
     /// An `<svg>` element in the SVG namespace: a replaced box, drawn by
     /// the painter from its subtree.
     fn is_inline_svg(&self, id: NodeId) -> bool {
@@ -1755,6 +1761,14 @@ impl BoxBuilder<'_> {
             let url = crate::video_frame_url(id);
             let intrinsic = url.as_ref().and_then(|u| self.images.intrinsic_size(u)).filter(|&(w, h)| w > 0.0 && h > 0.0).unwrap_or((300.0, 150.0));
             return BoxNode::new(BoxKind::Image { source: url.map(ImageSource::Url), intrinsic: Some(intrinsic) }, Some(id), style);
+        }
+        if self.is_audio_with_controls(id) {
+            // An `<audio controls>` is a replaced box too, the size of
+            // its controls, which are all it shows (without `controls`
+            // the user-agent sheet gives it no box). It is named as a
+            // video's picture is, a picture that never comes.
+            let url = crate::video_frame_url(id);
+            return BoxNode::new(BoxKind::Image { source: url.map(ImageSource::Url), intrinsic: Some(crate::media::AUDIO_CONTROLS_SIZE) }, Some(id), style);
         }
 
         if style.display.is_table() {

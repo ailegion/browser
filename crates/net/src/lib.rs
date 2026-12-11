@@ -74,6 +74,25 @@ pub struct FetchRequest {
     /// determines it again from what the last one determined, under the
     /// policy a redirect may change (`Referrer-Policy` on the redirect).
     pub referrer: Option<browser_ipc_types::RequestReferrer>,
+    /// A media resource: its body is handed on as it comes however long
+    /// it is (no size limit) and is not kept for the cache; whoever asked
+    /// cancels it when it has enough (`FetchControl::cancel`).
+    pub streaming: bool,
+}
+
+/// A request under way, for whoever started it: it can be cancelled.
+/// Dropping this does not cancel the request.
+#[derive(Debug, Clone, Default)]
+pub struct FetchControl(Option<tokio::task::AbortHandle>);
+
+impl FetchControl {
+    /// Stop the request: its connection (or stream) is given up and
+    /// nothing more is reported for it.
+    pub fn cancel(&self) {
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
+    }
 }
 
 /// What a redirect response does: followed (up to the limit), or
@@ -119,6 +138,7 @@ impl FetchRequest {
             credentials: Credentials::Include,
             redirect: Redirect::Follow,
             referrer: None,
+            streaming: false,
         }
     }
 }
@@ -233,16 +253,16 @@ impl NetService {
 
     /// Start a request. Events arrive on `sink` from a runtime thread until
     /// `ResponseEnd` or `Failed`.
-    pub fn fetch(&self, id: RequestId, request: FetchRequest, sink: Sink) {
+    pub fn fetch(&self, id: RequestId, request: FetchRequest, sink: Sink) -> FetchControl {
         if request.url.scheme() == "data" {
             let mut referrer = request.referrer.clone();
             let referrer = determine_referrer(&mut referrer, &request.url);
             fetch_data_url(id, &request.url, referrer, &sink);
-            return;
+            return FetchControl(None);
         }
         let client = self.client.clone();
         let shared = self.shared.clone();
-        self.runtime.spawn(async move {
+        let task = self.runtime.spawn(async move {
             if let Err(e) = run(client, shared, id, request, &sink).await {
                 sink(NetToTab::Failed {
                     id,
@@ -250,6 +270,7 @@ impl NetService {
                 });
             }
         });
+        FetchControl(Some(task.abort_handle()))
     }
 }
 
@@ -458,7 +479,7 @@ async fn run(
         // for it would be served as the final response to a request that
         // follows redirects here.
         let handed_back = request.redirect == Redirect::Manual && status.is_redirection();
-        let policy = if method == Method::GET && mode != CacheMode::NoStore && !handed_back {
+        let policy = if method == Method::GET && mode != CacheMode::NoStore && !handed_back && !request.streaming {
             shared.cache().policy(status.as_u16(), &headers, &request_headers, timing)
         } else {
             None
@@ -494,7 +515,7 @@ async fn run(
             let frame = frame?;
             let Ok(data) = frame.into_data() else { continue };
             total += data.len();
-            if total > MAX_BODY {
+            if total > MAX_BODY && !request.streaming {
                 return Err(FetchError::TooLarge);
             }
             let out = decoder.push(&data).map_err(FetchError::Decode)?;

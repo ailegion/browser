@@ -345,6 +345,11 @@ impl Document {
                 if self.is_html_img(n) {
                     self.image_mutations.push(n);
                 }
+                // A media element that came into the page's document
+                // selects its resource there.
+                if doc == self.root && self.is_html_media(n) {
+                    self.media_notes.push((n, crate::MEDIA_NOTE_ADOPTED));
+                }
             }
             if let Some(contents) = self.nodes[n].as_element().and_then(|e| e.template_contents) {
                 stack.push(contents);

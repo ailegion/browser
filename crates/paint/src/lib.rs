@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod inline_svg;
+mod media;
 mod offscreen;
 pub mod scrollbar;
 
@@ -43,6 +44,7 @@ use vello::peniko::{
 use vello::{Glyph, Scene};
 
 pub use inline_svg::{InlineSvgs, inline_svg_markup, inline_svg_url, refresh_inline_svgs};
+pub use media::media_text_color;
 pub use offscreen::render_offscreen;
 pub use vello::peniko;
 
@@ -303,6 +305,37 @@ pub struct PaintOptions {
     /// opacity (the tab's: shown while scrolled or under the pointer,
     /// then fading); an overlay bar of any other element is not drawn.
     pub scrollbars_shown: Vec<(NodeId, f32)>,
+    /// The media elements whose controls are drawn, each with what its
+    /// controls show now.
+    pub media: Vec<MediaPaint>,
+}
+
+/// The controls of a media element with `controls`, as they are now:
+/// drawn over its box where `browser_layout::media::MediaPanel` puts
+/// each part.
+#[derive(Debug, Clone)]
+pub struct MediaPaint {
+    pub node: NodeId,
+    /// A `<video>`: a strip over the bottom of the picture, light on
+    /// dark. Else an `<audio>`: the whole box, dark on light.
+    pub video: bool,
+    /// The play button shows "play" (paused or ended), else "pause".
+    pub paused: bool,
+    /// No sound comes out (muted, or the volume is zero).
+    pub silent: bool,
+    /// The volume slider's place, 0 to 1.
+    pub volume: f32,
+    /// How far along the seek bar the position is, 0 to 1; `None`
+    /// when there is no duration to be along (nothing loaded, a
+    /// stream): the bar is drawn empty.
+    pub played: Option<f32>,
+    /// The buffered ranges along the seek bar, each 0 to 1.
+    pub buffered: Vec<(f32, f32)>,
+    /// The time: position and duration.
+    pub label: browser_layout::media::ShapedLabel,
+    /// How visible the controls are, 0 to 1 (a playing video's fade
+    /// away while the pointer is still or elsewhere).
+    pub opacity: f32,
 }
 
 /// Controls: the border, the fill of a checked box, and the marks.
@@ -393,6 +426,7 @@ pub fn paint(tree: &LayoutTree, images: &ImageStore, options: &PaintOptions, sce
         scrollbar_hover: options.scrollbar_hover,
         scrollbar_pressed: options.scrollbar_pressed,
         scrollbars_shown: &options.scrollbars_shown,
+        media: &options.media,
         clips: &list.clips,
         clip_stack: Vec::new(),
     };
@@ -454,6 +488,8 @@ struct Painter<'a> {
     scrollbar_hover: Option<(NodeId, bool, ScrollbarPart)>,
     scrollbar_pressed: Option<(NodeId, bool, ScrollbarPart)>,
     scrollbars_shown: &'a [(NodeId, f32)],
+    /// The media elements' controls (`media.rs`).
+    media: &'a [MediaPaint],
     /// The overflow clips of the paint list and the ones open in the
     /// scene, outermost first, each with how many clip layers it took.
     clips: &'a [ClipNode<'a>],
@@ -528,7 +564,14 @@ impl<'a> Painter<'a> {
                     match &f.content {
                         FragmentContent::Text(t) => self.text(&f.rect, t, f.node),
                         FragmentContent::Control(c) => self.control(&f.rect, *c),
-                        FragmentContent::Image(url) => self.image(&f.rect, &f.style, url),
+                        FragmentContent::Image(url) => {
+                            self.image(&f.rect, &f.style, url);
+                            // A media element's controls, over its picture.
+                            let media = self.media;
+                            if let Some(m) = f.node.and_then(|n| media.iter().find(|m| m.node == n)) {
+                                self.media_controls(&f.rect, &f.style, m);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1701,6 +1744,14 @@ impl<'a> Painter<'a> {
         };
         if let Some(svg) = self.images.get_svg(url).cloned() {
             let content = content_box(rect, style);
+            if url.scheme() == browser_layout::VIDEO_FRAME_SCHEME && svg.width > 0.0 && svg.height > 0.0 {
+                // A video's poster that is an SVG image: it keeps its
+                // shape in the box, as the picture does.
+                let s = (content.width / svg.width).min(content.height / svg.height);
+                let (w, h) = (svg.width * s, svg.height * s);
+                self.draw_svg(&svg, (content.x + (content.width - w) / 2.0) as f64, (content.y + (content.height - h) / 2.0) as f64, w as f64, h as f64);
+                return;
+            }
             self.draw_svg(&svg, content.x as f64, content.y as f64, content.width as f64, content.height as f64);
             return;
         }

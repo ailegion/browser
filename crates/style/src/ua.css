@@ -139,6 +139,10 @@ input:disabled, button:disabled, select:disabled, textarea:disabled {
 }
 
 img { color: transparent; }
+/* Media elements (HTML rendering §15.4.1): an audio element with no
+   controls shows nothing. (A video's picture keeps its shape, `object-fit:
+   contain` there: the painter's, the engine has no `object-fit`.) */
+audio:not([controls]) { display: none !important; }
 iframe { border: 2px inset; }
 
 ruby { display: inline; }

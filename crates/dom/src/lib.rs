@@ -21,6 +21,18 @@ use html5ever::{Attribute, LocalName, Namespace, Prefix, QualName, local_name, n
 use slotmap::SlotMap;
 use url::Url;
 
+/// A media element's `src` attribute was set (or it was made with one).
+pub const MEDIA_NOTE_SRC: u8 = 1;
+/// A `<source>` was inserted into a media element.
+pub const MEDIA_NOTE_SOURCE: u8 = 2;
+/// A media element came into the page's document from another one.
+pub const MEDIA_NOTE_ADOPTED: u8 = 4;
+/// A media element's `preload` or `autoplay` attribute changed.
+pub const MEDIA_NOTE_HINT: u8 = 8;
+/// A media element's `poster` or `controls` attribute is there or
+/// changed: what the element shows.
+pub const MEDIA_NOTE_LOOK: u8 = 16;
+
 pub use html5ever::interface::QuirksMode;
 pub use sink::{HtmlParser, parse_html, parse_html_str};
 
@@ -343,6 +355,10 @@ pub struct Document {
     /// (`picture_child_moved`, `detach`) or of an attribute
     /// (`note_image_attribute`), for the image algorithms' drivers.
     image_mutations: Vec<NodeId>,
+    /// Media elements (`<video>`, `<audio>`) with something their
+    /// algorithms have to hear of (`MEDIA_NOTE_SRC`,
+    /// `MEDIA_NOTE_SOURCE`), in order.
+    media_notes: Vec<(NodeId, u8)>,
     /// What changed, while a `MutationObserver` watches (`None`
     /// otherwise): each mutation with its target's inclusive ancestors at
     /// the time, target first.
@@ -451,6 +467,7 @@ impl Document {
             image_fetches: Vec::new(),
             images_changed: Vec::new(),
             image_mutations: Vec::new(),
+            media_notes: Vec::new(),
             mutation_log: None,
             mutations_suppressed: 0,
             controls: Default::default(),
@@ -1094,6 +1111,19 @@ impl Document {
         if img {
             self.created_images.push(id);
         }
+        // A media element made with a `src` (the parser, a fragment, a
+        // clone) selects its resource (HTML §4.8.11.5).
+        if self.is_html_media(id) {
+            let (src, look) = self.nodes[id].as_element().map_or((false, false), |e| (e.attr("src").is_some(), e.attr("poster").is_some() || e.attr("controls").is_some()));
+            if src {
+                self.media_notes.push((id, MEDIA_NOTE_SRC));
+            }
+            // Made with a poster or controls: what it shows is the tab's
+            // to draw.
+            if look {
+                self.media_notes.push((id, MEDIA_NOTE_LOOK));
+            }
+        }
         // Made with a `style` attribute (the parser, a fragment, a clone):
         // parsed with the base URL now.
         if has_style && let Some(base) = self.base_url.clone() {
@@ -1262,6 +1292,7 @@ impl Document {
         self.adopt_on_insert(child, parent);
         self.ranges_inserted(parent, child);
         self.picture_child_moved(child, parent);
+        self.media_child_inserted(child, parent);
         self.forms_inserted(child, parent);
         self.meta_inserted(child, parent);
         self.log_custom_inserted(child, parent);
@@ -1332,6 +1363,74 @@ impl Document {
         self.image_mutations.extend(imgs);
     }
 
+    /// Whether `id` is an HTML `<video>` or `<audio>` element.
+    pub fn is_html_media(&self, id: NodeId) -> bool {
+        self.nodes
+            .get(id)
+            .and_then(Node::as_element)
+            .is_some_and(|e| e.name.ns == ns!(html) && matches!(&*e.name.local, "video" | "audio"))
+    }
+
+    /// The attribute `name` of `element` was set, changed or removed: a
+    /// media element whose `src` is there now runs its load algorithm
+    /// (HTML §4.8.11.2: "when the src attribute is set or changed").
+    pub fn note_media_attribute(&mut self, element: NodeId, name: &str) {
+        if !matches!(name, "src" | "preload" | "autoplay" | "poster" | "controls") || !self.is_html_media(element) {
+            return;
+        }
+        if matches!(name, "poster" | "controls") {
+            self.media_notes.push((element, MEDIA_NOTE_LOOK));
+        } else if name != "src" {
+            // How much the element wants loaded may have changed.
+            self.media_notes.push((element, MEDIA_NOTE_HINT));
+        } else if self.nodes[element].as_element().is_some_and(|e| e.attr("src").is_some()) {
+            self.media_notes.push((element, MEDIA_NOTE_SRC));
+        }
+    }
+
+    /// `child` was inserted under `parent`: a `<source>` put into a
+    /// media element (HTML §4.8.9, the insertion steps).
+    fn media_child_inserted(&mut self, child: NodeId, parent: NodeId) {
+        if self.is_html_media(parent) && self.nodes[child].as_element().is_some_and(|e| e.name.ns == ns!(html) && e.name.local == local_name!("source")) {
+            self.media_notes.push((parent, MEDIA_NOTE_SOURCE));
+        }
+    }
+
+    /// True when a media element may have something to hear of.
+    pub fn has_media_notes(&self) -> bool {
+        !self.media_notes.is_empty()
+    }
+
+    /// What the media element `id` has to hear of, taken: the
+    /// `MEDIA_NOTE_*` bits.
+    pub fn take_media_note(&mut self, id: NodeId) -> u8 {
+        let mut bits = 0;
+        self.media_notes.retain(|(node, note)| {
+            if *node == id {
+                bits |= *note;
+            }
+            *node != id
+        });
+        bits
+    }
+
+    /// The media elements of the page's document with something to hear
+    /// of, each once, in order. Those of other documents are forgotten:
+    /// a media element loads nothing there.
+    pub fn media_noted(&mut self) -> Vec<NodeId> {
+        let notes = std::mem::take(&mut self.media_notes);
+        let mut out: Vec<NodeId> = Vec::new();
+        for (id, note) in notes {
+            if self.nodes.contains_key(id) && self.in_page_document(id) {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+                self.media_notes.push((id, note));
+            }
+        }
+        out
+    }
+
     /// The `<img>` elements that saw relevant mutations since the last
     /// call, each once, in order.
     pub fn take_image_mutations(&mut self) -> Vec<NodeId> {
@@ -1366,6 +1465,7 @@ impl Document {
         self.adopt_on_insert(new, parent);
         self.ranges_inserted(parent, new);
         self.picture_child_moved(new, parent);
+        self.media_child_inserted(new, parent);
         self.forms_inserted(new, parent);
         self.meta_inserted(new, parent);
         self.log_custom_inserted(new, parent);

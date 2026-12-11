@@ -8,6 +8,7 @@ use browser_dom::{Document, HtmlParser, NodeId};
 use browser_ipc_types::{
     Cursor, Key, MouseButton, NetToTab, ReferrerPolicy, RequestId, RequestReferrer, ShellToTab, TabId, TabToShell, Viewport,
 };
+use browser_layout::media::{MediaPanel, MediaPart};
 use browser_layout::selection::{self, TextPos};
 use browser_layout::{LayoutEngine, LayoutTree, Rect, ScrollbarPart, SelectionRanges};
 use browser_net::{CacheMode, FetchRequest, NetService, Sink};
@@ -479,12 +480,55 @@ struct HistoryEntry {
     referrer_policy: ReferrerPolicy,
 }
 
+/// What a `<video>` element shows (HTML §4.8.9): its poster while the
+/// show poster flag is set and the poster is there, else its picture.
+#[derive(Default)]
+struct VideoShow {
+    /// The resolved `poster`, when it has one.
+    poster: Option<Url>,
+    /// The show poster flag is unset (it starts set).
+    poster_off: bool,
+    /// The picture of the moment, and the video's natural size.
+    picture: Option<vello::peniko::ImageData>,
+    size: Option<(f32, f32)>,
+}
+
+/// Two looks at a media element's controls show the same (a time that
+/// is not known equals itself). The position of a playing element moves
+/// by itself: its controls are painted on their own clock, so it is not
+/// compared.
+fn media_shows_same(x: &browser_script::MediaControls, y: &browser_script::MediaControls) -> bool {
+    let same = |a: f64, b: f64| a.to_bits() == b.to_bits();
+    let playing = !x.paused && !x.ended;
+    x.paused == y.paused
+        && x.ended == y.ended
+        && (playing || same(x.time, y.time))
+        && same(x.duration, y.duration)
+        && same(x.volume, y.volume)
+        && x.muted == y.muted
+        && x.video == y.video
+        && x.ready_state == y.ready_state
+        && x.waiting == y.waiting
+        && x.error == y.error
+        && x.buffered.len() == y.buffered.len()
+        && x.buffered.iter().zip(&y.buffered).all(|(a, b)| same(a.0, b.0) && same(a.1, b.1))
+}
+
+/// How long a playing video's controls stay after the pointer last moved
+/// over them, and how long they take to fade.
+const MEDIA_CONTROLS_STAY: std::time::Duration = std::time::Duration::from_millis(2500);
+const MEDIA_CONTROLS_FADE: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// A request a script made (`fetch`, `XMLHttpRequest`) on its way through
 /// the fetch algorithm.
 struct ScriptFetch {
     job: Job,
     /// The network request of the hop under way.
     hop: Option<RequestId>,
+    /// The handle of that hop, for a media element's request: such a
+    /// request is given up while its response arrives (a seek, enough
+    /// loaded), and the connection must stop with it.
+    control: Option<browser_net::FetchControl>,
     started: std::time::Instant,
     /// `XMLHttpRequest.timeout`.
     timeout: Option<std::time::Duration>,
@@ -769,6 +813,32 @@ pub(crate) struct TabState {
     /// The requests scripts have under way, by the script's id for each,
     /// and the network request each one's current hop is.
     script_fetches: HashMap<u64, ScriptFetch>,
+    /// The media elements are being told their news (`settle_media`).
+    media_settling: bool,
+    /// A media element delayed the load event when last looked at.
+    media_delaying: bool,
+    /// What each `<video>` shows: its picture or its poster.
+    video_shows: HashMap<NodeId, VideoShow>,
+    /// The media elements with `controls`, and what their controls
+    /// showed when last painted (`media_paints`).
+    media_controls: std::collections::HashSet<NodeId>,
+    media_state: Vec<(NodeId, browser_script::MediaControls)>,
+    /// The width of the time's text in each element's controls, as
+    /// painted: where the parts are depends on it.
+    media_label_widths: HashMap<NodeId, f32>,
+    /// The time's text, shaped: by the text and whether for a video.
+    media_labels: HashMap<(String, bool), browser_layout::media::ShapedLabel>,
+    /// The part of an element's controls the left button went down on.
+    media_press: Option<(NodeId, browser_layout::media::MediaPart)>,
+    /// Where the pointer went while a slider of the controls is held:
+    /// the slider follows once per batch of moves (`flush`).
+    media_drag: Option<(f32, f32)>,
+    /// Until when the controls of each playing video stay shown: the
+    /// pointer moved over it or pressed it; they fade from then.
+    media_active: HashMap<NodeId, std::time::Instant>,
+    /// When the controls are to be painted again (the time moves, a
+    /// fade goes on).
+    media_due: Option<std::time::Instant>,
     net_to_script: HashMap<RequestId, u64>,
     /// The key the next request that outlives its document is kept
     /// under: from the top of the range down, clear of the scripts' ids.
@@ -942,6 +1012,17 @@ impl TabState {
             pending_scroll_restore: None,
             restore_applied: None,
             script_fetches: HashMap::new(),
+            media_settling: false,
+            media_delaying: false,
+            video_shows: HashMap::new(),
+            media_controls: Default::default(),
+            media_state: Vec::new(),
+            media_label_widths: HashMap::new(),
+            media_labels: HashMap::new(),
+            media_press: None,
+            media_drag: None,
+            media_active: HashMap::new(),
+            media_due: None,
             net_to_script: HashMap::new(),
             next_detached: u64::MAX,
             preflights: SharedPreflights::default(),
@@ -1168,6 +1249,10 @@ impl TabState {
                 if self.control_drag {
                     self.control_drag_to(x, y);
                 }
+                // A held slider of a media element's controls follows.
+                if matches!(self.media_press, Some((_, MediaPart::Seek | MediaPart::Volume))) {
+                    self.media_drag = Some((x, y));
+                }
                 if self.select_anchor.is_some() {
                     self.extend_selection_to(x, y);
                     // Outside a scroller's port (or the viewport) the
@@ -1186,6 +1271,7 @@ impl TabState {
                 self.last_move = None;
                 self.hover_dirty = true;
                 self.autoscroll = None;
+                self.media_pointer_left();
             }
             ShellToTab::MouseDown { x, y, button } => {
                 self.mouse = Some((x, y));
@@ -1249,7 +1335,12 @@ impl TabState {
                 if matches!(button, MouseButton::Left | MouseButton::Middle) {
                     self.press = hit.and_then(|h| self.ancestor_or_self(h, is_link)).map(|l| (l, button));
                 }
-                if button == MouseButton::Left && proceed && !in_control {
+                // A press on a media element's controls is theirs: a
+                // slider is taken, a button waits for the release.
+                let on_media = button == MouseButton::Left
+                    && proceed
+                    && hit.filter(|h| self.media_controls.contains(h)).is_some_and(|node| self.media_pressed(node, x, y));
+                if button == MouseButton::Left && proceed && !in_control && !on_media {
                     let on_link = self.press.is_some();
                     self.begin_selection(x, y, clicks, on_link);
                 }
@@ -1323,6 +1414,7 @@ impl TabState {
                 if button == MouseButton::Left {
                     self.set_active(None);
                     self.press_control = None;
+                    self.media_released(x, y, proceed);
                 }
                 let released_on = self.hover.and_then(|h| self.ancestor_or_self(h, is_link));
                 if let (Some((pressed, pressed_button)), Some(released)) = (self.press.take(), released_on)
@@ -2833,6 +2925,7 @@ impl TabState {
             self.scroll_animation_wake(),
             self.script.as_ref().and_then(ScriptHost::next_wake),
             self.frame_due,
+            self.media_due,
             self.web_fonts.next_wake().map(|t| self.font_clock.to_real(t)),
             self.script_fetch_wake(),
             // A `document.fonts` task is due.
@@ -2869,6 +2962,11 @@ impl TabState {
         // never from inside rendering or a network handler.
         self.report_fonts();
         self.script_fetch_tick(now);
+        // The controls of a playing media element show its time moving.
+        if self.media_due.is_some_and(|due| now >= due) {
+            self.media_due = None;
+            self.needs_paint = true;
+        }
         // Script timers, then an animation frame if one is due: each
         // callback is a task with its own microtask checkpoint.
         if self
@@ -3616,6 +3714,7 @@ impl TabState {
                         ScriptFetch {
                             job,
                             hop: None,
+                            control: None,
                             started: std::time::Instant::now(),
                             timeout,
                             keepalive,
@@ -3635,10 +3734,101 @@ impl TabState {
     }
 
     fn finish_script_fetch(&mut self, id: u64) {
-        if let Some(fetch) = self.script_fetches.remove(&id)
-            && let Some(hop) = fetch.hop
-        {
-            self.net_to_script.remove(&hop);
+        if let Some(fetch) = self.script_fetches.remove(&id) {
+            // A media element's request stops on the wire too.
+            if let Some(control) = &fetch.control {
+                control.cancel();
+            }
+            if let Some(hop) = fetch.hop {
+                self.net_to_script.remove(&hop);
+            }
+        }
+    }
+
+    /// Do what the job of a media element's request asks. The response
+    /// is read by the element's file source with no script running; the
+    /// element is told what came of it after (`settle_media`).
+    fn apply_media_actions(&mut self, id: u64, actions: Vec<Action>) {
+        for action in actions {
+            match action {
+                Action::Send(request) => {
+                    let Some(fetch) = self.script_fetches.get_mut(&id) else { return };
+                    let hop = RequestId(self.next_request);
+                    self.next_request += 1;
+                    if let Some(old) = fetch.hop.replace(hop) {
+                        self.net_to_script.remove(&old);
+                    }
+                    self.net_to_script.insert(hop, id);
+                    fetch.control = Some(self.net.fetch(hop, request, self.net_sink.clone()));
+                }
+                Action::Head(head) => {
+                    // 416 answers a range at the end of the file: no failure.
+                    if head.status >= 400 && head.status != 416 {
+                        let url = head.url.clone();
+                        self.resource_failed(Some(&url), format!("the server responded with a status of {} ({})", head.status, head.status_text));
+                    }
+                    if let Some(host) = &mut self.script {
+                        host.media_response(id, &head);
+                    }
+                }
+                Action::Data(bytes) => {
+                    if let Some(host) = &mut self.script {
+                        host.media_data(id, &bytes);
+                    }
+                }
+                Action::Done => {
+                    self.finish_script_fetch(id);
+                    if let Some(host) = &mut self.script {
+                        host.media_done(id);
+                    }
+                }
+                Action::Fail(failure) => {
+                    self.finish_script_fetch(id);
+                    if let NetFailure::Network(why) = &failure {
+                        tracing::warn!(tab = self.id.0, "media request failed: {why}");
+                    }
+                    if let Some(host) = &mut self.script {
+                        host.media_failed(id);
+                    }
+                }
+            }
+        }
+        // What the file source asked of the network meanwhile: the
+        // request dropped, the next range.
+        if let Some(host) = &mut self.script {
+            let ops = host.take_net_ops();
+            self.apply_net_ops(ops);
+        }
+        self.settle_media();
+    }
+
+    /// Tell the media elements what they have to hear, as tasks: the
+    /// elements the tree noted (parsed or made with a `src`, a `<source>`
+    /// inserted) run their algorithms, and what the file sources learned
+    /// from the network reaches their elements.
+    fn settle_media(&mut self) {
+        if self.media_settling || self.script.is_none() {
+            return;
+        }
+        self.media_settling = true;
+        // Each round takes what is there; what a round's scripts add is
+        // the next round's. Bounded, should a page feed it forever.
+        for _ in 0..32 {
+            let noted = match (&self.parser, &self.doc) {
+                (Some(parser), _) => parser.document().has_media_notes(),
+                (None, Some(doc)) => doc.has_media_notes(),
+                (None, None) => false,
+            };
+            if !noted && !self.script.as_ref().is_some_and(|h| h.media_pending()) {
+                break;
+            }
+            self.script_task(|host| host.media_settle());
+        }
+        self.media_settling = false;
+        // An element that held the load event back lets it go.
+        let delaying = self.script.as_ref().is_some_and(|h| h.media_delays_load());
+        if std::mem::replace(&mut self.media_delaying, delaying) && !delaying {
+            self.update_readiness();
         }
     }
 
@@ -3665,6 +3855,9 @@ impl TabState {
 
     /// Do what a job asks: send its next request, or tell the script.
     fn apply_fetch_actions(&mut self, id: u64, actions: Vec<Action>) {
+        if self.script_fetches.get(&id).is_some_and(|f| f.job.is_media()) {
+            return self.apply_media_actions(id, actions);
+        }
         // A request that outlived its document has nobody to tell.
         let detached = self.script_fetches.get(&id).is_some_and(|f| f.detached);
         for action in actions {
@@ -3811,8 +4004,11 @@ impl TabState {
         loop {
             let parsed = self.parser.is_none() && self.doc.is_some() && self.script.is_some();
             let deferred_done = self.scripts.deferred.is_empty() && !self.scripts.running_deferred;
+            // A media element holds the load event back until it has its
+            // first frame or gives up (HTML's delaying-the-load-event flag).
             let fetched = self.nav.is_none()
-                && self.pending.values().all(|p| matches!(p.kind, PendingKind::Image { delays_load: false, .. }));
+                && self.pending.values().all(|p| matches!(p.kind, PendingKind::Image { delays_load: false, .. }))
+                && !self.script.as_ref().is_some_and(|h| h.media_delays_load());
             // `document.fonts.ready` waits for the document to be parsed:
             // a step of the lifecycle is news for it.
             if parsed && self.lifecycle != Lifecycle::Complete {
@@ -4166,7 +4362,8 @@ impl TabState {
         self.sheet_hold.parsing = 0;
         if from_parser {
             let wanted = &self.wanted_images;
-            self.images.retain(|u| wanted.contains(u));
+            // What the videos show is kept with the images asked for.
+            self.images.retain(|u| wanted.contains(u) || u.scheme() == browser_layout::VIDEO_FRAME_SCHEME);
             self.inline_svgs.clear();
             self.inline_svgs_stale = true;
             self.image_sizes = ImageSizeMap(Arc::new(self.images.sizes()));
@@ -4211,6 +4408,7 @@ impl TabState {
         if self.script.is_none() {
             self.new_script_host();
         }
+        self.settle_media();
         // Parsed: `interactive`, before any deferred script runs.
         self.update_readiness();
         self.want_style("parsing finished");
@@ -4238,6 +4436,23 @@ impl TabState {
         // The old document's requests are no longer anyone's; the ones it
         // asked to be kept alive (a beacon sent while leaving) go on to
         // their end under keys no new request takes.
+        // A media element's request stops with its document.
+        for fetch in self.script_fetches.values() {
+            if let Some(control) = &fetch.control {
+                control.cancel();
+            }
+        }
+        self.media_settling = false;
+        self.media_delaying = false;
+        // What the old document's media elements showed is gone with it.
+        self.video_shows.clear();
+        self.media_controls.clear();
+        self.media_state.clear();
+        self.media_label_widths.clear();
+        self.media_press = None;
+        self.media_drag = None;
+        self.media_active.clear();
+        self.media_due = None;
         let kept: Vec<ScriptFetch> = self.script_fetches.drain().map(|(_, f)| f).filter(|f| f.keepalive).collect();
         self.net_to_script.clear();
         for mut fetch in kept {
@@ -4523,6 +4738,8 @@ impl TabState {
         self.drive_parser();
         self.deliver_parser_mutations();
         self.run_ready_scripts();
+        // The media elements parsed so far start loading.
+        self.settle_media();
         self.update_readiness();
     }
 
@@ -5124,6 +5341,9 @@ impl TabState {
         if answered {
             self.settle_imports();
         }
+        // The media elements the script made or changed, and what their
+        // file sources have to tell them.
+        self.settle_media();
     }
 
     /// What `<video>` elements show changed: a natural size (the box is
@@ -5134,31 +5354,319 @@ impl TabState {
         for update in updates {
             match update {
                 VideoUpdate::Size(node, width, height) => {
-                    let Some(url) = browser_layout::video_frame_url(node) else { continue };
-                    let size = (width > 0 && height > 0).then_some((width as f32, height as f32));
-                    if self.images.set_size(&url, size) {
-                        self.image_sizes = ImageSizeMap(Arc::new(self.images.sizes()));
-                        self.image_arrived(&url);
-                    }
+                    self.video_shows.entry(node).or_default().size = (width > 0 && height > 0).then_some((width as f32, height as f32));
+                    self.refresh_video(node);
                 }
                 VideoUpdate::Frame(node, width, height, rgba) => {
-                    let Some(url) = browser_layout::video_frame_url(node) else { continue };
                     if let Some(image) = browser_paint::frame_image(rgba, width, height) {
-                        self.images.insert(url, image);
-                        self.needs_paint = true;
+                        self.video_shows.entry(node).or_default().picture = Some(image);
+                        self.refresh_video(node);
                     }
                 }
-                VideoUpdate::Gone(node) => {
-                    let Some(url) = browser_layout::video_frame_url(node) else { continue };
-                    if self.images.contains(&url) || self.images.set_size(&url, None) {
-                        self.images.remove(&url);
-                        self.image_sizes = ImageSizeMap(Arc::new(self.images.sizes()));
-                        self.image_arrived(&url);
-                        self.needs_paint = true;
+                VideoUpdate::Poster(node, shown) => {
+                    self.video_shows.entry(node).or_default().poster_off = !shown;
+                    self.refresh_video(node);
+                }
+                VideoUpdate::PosterUrl(node, poster) => {
+                    self.video_shows.entry(node).or_default().poster = poster.clone();
+                    // Fetched as the element's image is (HTML §4.8.9: it
+                    // delays the load event), once per URL.
+                    if let Some(poster) = poster {
+                        let referrer = self.client_referrer(ReferrerPolicy::Empty);
+                        self.fetch_image(poster, true, referrer);
                     }
+                    self.refresh_video(node);
+                }
+                VideoUpdate::Controls(node, on) => {
+                    if on {
+                        self.media_controls.insert(node);
+                    } else {
+                        self.media_controls.remove(&node);
+                        self.media_label_widths.remove(&node);
+                        self.media_active.remove(&node);
+                        if self.media_press.is_some_and(|(n, _)| n == node) {
+                            self.media_press = None;
+                            self.media_drag = None;
+                        }
+                    }
+                    self.needs_paint = true;
+                }
+                VideoUpdate::Gone(node) => {
+                    if let Some(show) = self.video_shows.get_mut(&node) {
+                        show.picture = None;
+                        show.size = None;
+                    }
+                    self.refresh_video(node);
                 }
             }
         }
+        // The controls show what the script just changed.
+        if !self.media_controls.is_empty()
+            && !self.needs_paint
+            && let Some(host) = &mut self.script
+        {
+            let now = host.media_controls();
+            let same = now.len() == self.media_state.len() && now.iter().zip(&self.media_state).all(|((a, x), (b, y))| a == b && media_shows_same(x, y));
+            if !same {
+                self.needs_paint = true;
+            }
+        }
+    }
+
+    /// Put what `<video>` `node` represents now (HTML §4.8.9) where its
+    /// box draws from: its poster while it has no picture, or while the
+    /// show poster flag is set, when the poster is there; else its
+    /// picture. The natural size is the poster's while the poster is
+    /// represented, else the video's, else none. The box is laid out
+    /// again when its natural size changed.
+    fn refresh_video(&mut self, node: NodeId) {
+        use browser_layout::ImageSizes as _;
+        let Some(url) = browser_layout::video_frame_url(node) else { return };
+        let before = self.images.intrinsic_size(&url);
+        let had = self.images.contains(&url);
+        self.images.remove(&url);
+        if let Some(show) = self.video_shows.get(&node) {
+            let poster = show.poster.as_ref().filter(|_| !show.poster_off || show.picture.is_none());
+            let raster = poster.and_then(|p| self.images.get(p).cloned());
+            let vector = poster.and_then(|p| self.images.get_svg(p).cloned());
+            if let Some(image) = raster {
+                self.images.insert(url.clone(), image);
+            } else if let Some(image) = vector {
+                self.images.insert_svg(url.clone(), image);
+            } else {
+                if let Some(picture) = &show.picture {
+                    self.images.insert(url.clone(), picture.clone());
+                }
+                self.images.set_size(&url, show.size);
+            }
+        }
+        if self.images.intrinsic_size(&url) != before {
+            self.image_sizes = ImageSizeMap(Arc::new(self.images.sizes()));
+            self.image_arrived(&url);
+        }
+        if had || self.images.contains(&url) {
+            self.needs_paint = true;
+        }
+    }
+
+    /// The content box of media element `node`'s box: how far in from
+    /// its border box's corner it starts, and its size.
+    fn media_box(&self, node: NodeId) -> Option<(f32, f32, f32, f32)> {
+        let tree = self.layout.as_ref()?;
+        let mut found = None;
+        tree.root.walk(&mut |f| {
+            if found.is_none() && f.node == Some(node) && matches!(f.content, browser_layout::FragmentContent::Image(_)) {
+                let b = &f.style.border_width;
+                found = Some((
+                    b.left + f.padding.left,
+                    b.top + f.padding.top,
+                    f.rect.width - f.padding.left - f.padding.right - b.left - b.right,
+                    f.rect.height - f.padding.top - f.padding.bottom - b.top - b.bottom,
+                ));
+            }
+        });
+        found
+    }
+
+    /// Where the parts of `node`'s controls are, and viewport point
+    /// `(x, y)` in its content box.
+    fn media_panel(&self, node: NodeId, x: f32, y: f32) -> Option<(MediaPanel, f32, f32, f32, f32)> {
+        let (left, top, width, height) = self.media_box(node)?;
+        let video = self.doc.as_ref()?.element(node).is_some_and(|e| &*e.name.local == "video");
+        let label = self.media_label_widths.get(&node).copied().unwrap_or(0.0);
+        let (ox, oy) = self.click_offset(node, x, y);
+        Some((MediaPanel::new(width, height, video, label), ox - left, oy - top, width, height))
+    }
+
+    /// The user did something with `node`'s controls.
+    fn media_act(&mut self, node: NodeId, action: browser_script::MediaAction) {
+        self.script_task(|host| host.media_act(node, action));
+        self.needs_paint = true;
+    }
+
+    /// A slider of `node`'s controls is held at `x` of its content box.
+    fn media_slide(&mut self, node: NodeId, part: MediaPart, panel: &MediaPanel, x: f32) {
+        match part {
+            MediaPart::Seek => {
+                // Along a duration: there is nowhere to seek without one.
+                let duration = self.script.as_mut().and_then(|h| h.media_controls().into_iter().find(|(n, _)| *n == node)).map(|(_, c)| c.duration);
+                if let Some(duration) = duration.filter(|d| d.is_finite() && *d > 0.0) {
+                    self.media_act(node, browser_script::MediaAction::Seek(duration * f64::from(panel.seek_fraction(x))));
+                }
+            }
+            MediaPart::Volume => self.media_act(node, browser_script::MediaAction::Volume(f64::from(panel.volume_fraction(x)))),
+            _ => {}
+        }
+    }
+
+    /// The left button went down on `node`, which has controls. True
+    /// when the press is the controls' (the page selects nothing).
+    fn media_pressed(&mut self, node: NodeId, x: f32, y: f32) -> bool {
+        let Some((panel, px, py, width, height)) = self.media_panel(node, x, y) else { return false };
+        let Some(part) = panel.part_at(px, py, width, height) else { return false };
+        self.media_press = Some((node, part));
+        self.media_drag = None;
+        self.media_active.insert(node, std::time::Instant::now() + MEDIA_CONTROLS_STAY);
+        self.needs_paint = true;
+        self.media_slide(node, part, &panel, px);
+        true
+    }
+
+    /// The pointer moved with a slider held.
+    fn media_dragged(&mut self, x: f32, y: f32) {
+        let Some((node, part)) = self.media_press else { return };
+        if let Some((panel, px, ..)) = self.media_panel(node, x, y) {
+            self.media_slide(node, part, &panel, px);
+        }
+    }
+
+    /// The left button came up: a button of the controls pressed and
+    /// released acts, and so does the picture (it plays or pauses),
+    /// unless the page cancelled the `click`.
+    fn media_released(&mut self, x: f32, y: f32, proceed: bool) {
+        let Some((node, part)) = self.media_press.take() else { return };
+        if let Some((x, y)) = self.media_drag.take() {
+            self.media_dragged_for(node, part, x, y);
+        }
+        if !self.media_controls.contains(&node) || !self.live(node) {
+            return;
+        }
+        self.needs_paint = true;
+        let Some((panel, px, py, width, height)) = self.media_panel(node, x, y) else { return };
+        if !proceed || self.hover != Some(node) || panel.part_at(px, py, width, height) != Some(part) {
+            return;
+        }
+        match part {
+            MediaPart::Play | MediaPart::Picture => self.media_act(node, browser_script::MediaAction::TogglePlay),
+            MediaPart::Mute => self.media_act(node, browser_script::MediaAction::ToggleMute),
+            MediaPart::Seek | MediaPart::Volume | MediaPart::Strip => {}
+        }
+    }
+
+    /// A slider's last place, the press already taken.
+    fn media_dragged_for(&mut self, node: NodeId, part: MediaPart, x: f32, y: f32) {
+        if let Some((panel, px, ..)) = self.media_panel(node, x, y) {
+            self.media_slide(node, part, &panel, px);
+        }
+    }
+
+    /// The pointer moved: the controls of the video under it show, and
+    /// stay for a while; those of a video it left go.
+    fn media_pointer_moved(&mut self) {
+        if self.media_controls.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let over = self.hover.filter(|h| self.media_controls.contains(h));
+        let mut changed = false;
+        for (node, until) in &mut self.media_active {
+            if Some(*node) != over && *until > now {
+                *until = now;
+                changed = true;
+            }
+        }
+        if let Some(node) = over {
+            let before = self.media_active.insert(node, now + MEDIA_CONTROLS_STAY);
+            changed |= before.is_none_or(|until| until <= now);
+        }
+        if changed {
+            self.needs_paint = true;
+        }
+    }
+
+    /// The pointer left the page: no video is under it.
+    fn media_pointer_left(&mut self) {
+        let now = std::time::Instant::now();
+        for until in self.media_active.values_mut() {
+            if *until > now {
+                *until = now;
+                self.needs_paint = true;
+            }
+        }
+    }
+
+    /// What the controls of the media elements that have them show now,
+    /// for the painter; and when they are to be painted again.
+    fn media_paints(&mut self) -> Vec<browser_paint::MediaPaint> {
+        self.media_due = None;
+        if self.media_controls.is_empty() {
+            self.media_state.clear();
+            return Vec::new();
+        }
+        let state = self.script.as_mut().map(|h| h.media_controls()).unwrap_or_default();
+        let now = std::time::Instant::now();
+        let mut due: Option<std::time::Instant> = None;
+        let mut sooner = |at: std::time::Instant| due = Some(due.map_or(at, |d: std::time::Instant| d.min(at)));
+        let mut out = Vec::new();
+        if self.media_labels.len() > 64 {
+            self.media_labels.clear();
+        }
+        for (node, c) in &state {
+            if !self.media_controls.contains(node) {
+                continue;
+            }
+            let playing = !c.paused && !c.ended;
+            // A playing video's controls show while the pointer moves
+            // over it and a little after, or while a part is held.
+            let opacity = if !c.video || !playing || self.media_press.is_some_and(|(n, _)| n == *node) {
+                1.0
+            } else {
+                match self.media_active.get(node) {
+                    None => 0.0,
+                    Some(&until) if now < until => {
+                        sooner(until);
+                        1.0
+                    }
+                    Some(&until) => {
+                        let gone = now.duration_since(until).as_secs_f32() / MEDIA_CONTROLS_FADE.as_secs_f32();
+                        if gone < 1.0 {
+                            sooner(now + std::time::Duration::from_millis(16));
+                        }
+                        (1.0 - gone).max(0.0)
+                    }
+                }
+            };
+            // The position moves while it plays.
+            if playing && opacity > 0.0 {
+                sooner(now + std::time::Duration::from_millis(250));
+            }
+            let text = if c.duration.is_infinite() {
+                browser_layout::media::media_time_text(c.time, c.time)
+            } else {
+                format!(
+                    "{} / {}",
+                    browser_layout::media::media_time_text(c.time, c.duration),
+                    browser_layout::media::media_time_text(c.duration, c.duration)
+                )
+            };
+            let label = match self.media_labels.get(&(text.clone(), c.video)) {
+                Some(label) => label.clone(),
+                None => {
+                    let [r, g, b, _] = browser_paint::media_text_color(c.video);
+                    let color = browser_style::Rgba::rgb8(r, g, b);
+                    let label = self.engine.as_mut().map(|e| e.shape_label(&text, 13.0, color)).unwrap_or_default();
+                    self.media_labels.insert((text, c.video), label.clone());
+                    label
+                }
+            };
+            self.media_label_widths.insert(*node, label.width);
+            let along = |seconds: f64| (seconds / c.duration).clamp(0.0, 1.0) as f32;
+            let timed = c.duration.is_finite() && c.duration > 0.0;
+            out.push(browser_paint::MediaPaint {
+                node: *node,
+                video: c.video,
+                paused: !playing,
+                silent: c.muted || c.volume <= 0.0,
+                volume: c.volume as f32,
+                played: timed.then(|| along(c.time)),
+                buffered: if timed { c.buffered.iter().map(|&(from, to)| (along(from), along(to))).collect() } else { Vec::new() },
+                label,
+                opacity,
+            });
+        }
+        self.media_due = due;
+        self.media_state = state;
+        out
     }
 
     /// A script changed the tree: restyle what the changes reach (the
@@ -5438,6 +5946,11 @@ impl TabState {
         }
         self.with_image_doc(|doc, _| browser_style::responsive::image_fetch_done(doc, url, ok));
         self.image_outputs();
+        // The videos whose poster it is show it.
+        let videos: Vec<NodeId> = self.video_shows.iter().filter(|(_, s)| s.poster.as_ref() == Some(url)).map(|(n, _)| *n).collect();
+        for video in videos {
+            self.refresh_video(video);
+        }
     }
 
     /// The `<img>` elements whose current image or dimension attribute
@@ -6066,6 +6579,14 @@ impl TabState {
         // hover change is found, so the boundary events follow it.
         self.process_pointer_capture();
         self.settle();
+        // A held slider of a media element's controls goes where the
+        // batch's moves ended; a video's controls show under the pointer.
+        if let Some((x, y)) = self.media_drag.take() {
+            self.media_dragged(x, y);
+        }
+        if self.pointer_moved {
+            self.media_pointer_moved();
+        }
         // The batch's move events, then `resize` and `scroll`: all run
         // after layout and may change the tree.
         let mut again = self.fire_pointer_move();
@@ -6247,6 +6768,7 @@ impl TabState {
                 browser_paint::refresh_inline_svgs(doc, &self.styles, tree, &mut self.images, &mut self.inline_svgs);
             }
         }
+        let media = self.media_paints();
         let Some(tree) = &self.layout else { return };
         let options = PaintOptions {
             scroll_x: self.scroll_x,
@@ -6282,6 +6804,7 @@ impl TabState {
                     })
                     .collect()
             },
+            media,
         };
         let started = std::time::Instant::now();
         paint(tree, &self.images, &options, &mut self.scene);
@@ -9315,20 +9838,52 @@ mod tests {
                         // A route answers its path with any query (a GET
                         // form's).
                         let route = routes.get(&path).or_else(|| routes.get(path.split('?').next().unwrap_or("/")));
-                        let response = match route {
-                            Some((headers, body)) => {
+                        // A route with a `:ranges` pseudo-header takes
+                        // byte ranges (RFC 9110 §14): `bytes=first-` and
+                        // `bytes=first-last`, answered 206, or 416 past
+                        // the end.
+                        let range = route.filter(|(headers, _)| headers.iter().any(|(k, _)| k == ":ranges")).and_then(|_| {
+                            let value = head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("range")))?.1.trim().to_owned();
+                            let (first, last) = value.strip_prefix("bytes=")?.split_once('-')?;
+                            Some((first.trim().parse::<usize>().ok()?, last.trim().parse::<usize>().ok()))
+                        });
+                        let pseudo = |k: &str| k == ":status" || k == ":ranges" || k == ":cut";
+                        // A `:cut` pseudo-header: the connection breaks
+                        // at that offset of the body, whatever was asked.
+                        let cut = route.and_then(|(headers, _)| headers.iter().find(|(k, _)| k == ":cut")).and_then(|(_, v)| v.parse::<usize>().ok());
+                        let response = match (route, range) {
+                            (Some((headers, body)), Some((first, last))) => {
+                                let mut r = Vec::new();
+                                let part = if first >= body.len() {
+                                    r.extend_from_slice(format!("HTTP/1.1 416 Range Not Satisfiable\r\nConnection: close\r\nContent-Range: bytes */{}\r\n", body.len()).as_bytes());
+                                    &body[..0]
+                                } else {
+                                    let last = last.unwrap_or(usize::MAX).min(body.len() - 1);
+                                    r.extend_from_slice(
+                                        format!("HTTP/1.1 206 Partial Content\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {first}-{last}/{}\r\n", body.len()).as_bytes(),
+                                    );
+                                    &body[first..=last]
+                                };
+                                for (k, v) in headers.iter().filter(|(k, _)| !pseudo(k)) {
+                                    r.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+                                }
+                                r.extend_from_slice(format!("Content-Length: {}\r\n\r\n", part.len()).as_bytes());
+                                r.extend_from_slice(&part[..part.len().min(cut.map_or(usize::MAX, |cut| cut.saturating_sub(first)))]);
+                                r
+                            }
+                            (Some((headers, body)), None) => {
                                 // A `:status` pseudo-header gives a route
                                 // another status line than `200 OK`.
                                 let status = headers.iter().find(|(k, _)| k == ":status").map_or("200 OK", |(_, v)| v.as_str());
                                 let mut r = format!("HTTP/1.1 {status}\r\nConnection: close\r\n").into_bytes();
-                                for (k, v) in headers.iter().filter(|(k, _)| k != ":status") {
+                                for (k, v) in headers.iter().filter(|(k, _)| !pseudo(k)) {
                                     r.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
                                 }
                                 r.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
                                 r.extend_from_slice(body);
                                 r
                             }
-                            None => b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                            (None, _) => b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec(),
                         };
                         let _ = stream.write_all(&response);
                         let _ = stream.flush();
@@ -9376,6 +9931,610 @@ mod tests {
             self.held.0.lock().expect("lock").remove(path);
             self.held.1.notify_all();
         }
+    }
+
+    /// A small ordinary MP4 file: a video track of `seconds` at 25 frames
+    /// a second with a keyframe each second, each frame `frame` bytes,
+    /// and a sound track beside it; the `moov` first or last.
+    fn media_file(seconds: usize, frame: u32, moov_first: bool) -> Vec<u8> {
+        use browser_media::mp4::testing::{PlainTrack, plain_file};
+        plain_file(
+            &[
+                PlainTrack { id: 1, video: true, timescale: 1000, frames: (0..seconds * 25).map(|n| (40, 0, n % 25 == 0, frame)).collect() },
+                PlainTrack { id: 2, video: false, timescale: 1000, frames: (0..seconds * 25).map(|_| (40, 0, true, 16)).collect() },
+            ],
+            5,
+            moov_first,
+        )
+    }
+
+    /// A route of bytes of type `mime`, taking range requests or not.
+    fn media_route(path: &str, mime: &str, bytes: Vec<u8>, ranges: bool) -> (String, Vec<(String, String)>, Vec<u8>) {
+        let mut headers = vec![("Content-Type".to_owned(), mime.to_owned())];
+        if ranges {
+            headers.push((":ranges".to_owned(), String::new()));
+        }
+        (path.to_owned(), headers, bytes)
+    }
+
+    fn html_route(path: &str, body: &str) -> (String, Vec<(String, String)>, Vec<u8>) {
+        (path.to_owned(), vec![("Content-Type".to_owned(), "text/html; charset=utf-8".to_owned())], body.as_bytes().to_vec())
+    }
+
+    /// Script for a page with a media element `#v`: `log` takes the name
+    /// of every media event fired at it (and at its `<source>` children,
+    /// marked), `progress` counted apart.
+    const MEDIA_LOG: &str = "<script>var v = document.getElementById('v'), log = [], progress = 0; \
+        ['loadstart', 'suspend', 'abort', 'error', 'emptied', 'stalled', 'loadedmetadata', 'loadeddata', 'canplay', 'canplaythrough', 'playing', 'waiting', 'seeking', 'seeked', \
+         'ended', 'durationchange', 'play', 'pause', 'resize', 'volumechange', 'ratechange'].forEach(function (n) { v.addEventListener(n, function () { log.push(n); }); }); \
+        v.addEventListener('progress', function () { progress++; }); \
+        Array.prototype.forEach.call(v.querySelectorAll('source'), function (s, i) { s.addEventListener('error', function () { log.push('source-error:' + i); }); }); \
+        window.addEventListener('load', function () { log.push('window-load'); });</script>";
+
+    /// The ranges the requests for `path` asked for, in arrival order.
+    fn ranges_asked(server: &Server, path: &str) -> Vec<String> {
+        server
+            .requests(path)
+            .iter()
+            .map(|head| head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("range")).map(|(_, v)| v.trim().to_owned())).unwrap_or_default())
+            .collect()
+    }
+
+    #[test]
+    fn a_video_loads_its_file_from_src() {
+        let file = media_file(4, 100, true);
+        let page = format!("<title>V</title><video id=v preload=auto src=/m.mp4></video>{MEDIA_LOG}");
+        let server = Server::start_with(vec![html_route("/page", &page), media_route("/m.mp4", "video/mp4", file, true)], &[]);
+        let mut h = Harness::load_url(server.url("/page"));
+        h.pump_polling(|h| h.state.lifecycle == Lifecycle::Complete);
+        h.pump_for(std::time::Duration::from_millis(400));
+        assert_eq!(
+            run_js(&mut h, "[v.networkState, v.readyState, v.duration, v.videoWidth, v.videoHeight, v.currentSrc.slice(-6), v.buffered.length, v.buffered.start(0), v.buffered.end(0), \
+                            v.seekable.length, v.seekable.start(0), v.seekable.end(0), v.paused, v.error, progress > 0, \
+                            log.filter(function (n) { return n !== 'window-load' && n !== 'suspend'; }).join(','), log.indexOf('window-load') > log.indexOf('loadeddata'), log.indexOf('suspend') > 0].join(' ')"),
+            "\"1 4 4 640 360 /m.mp4 1 0 4 1 0 4 true  true loadstart,durationchange,resize,loadedmetadata,loadeddata,canplay,canplaythrough true true\""
+        );
+        assert_eq!(ranges_asked(&server, "/m.mp4"), ["bytes=0-"]);
+    }
+
+    /// The events of the log so far, without the window's `load` and
+    /// `suspend` (when the fetch rests is the network's timing).
+    const MEDIA_EVENTS: &str = "log.filter(function (n) { return n !== 'window-load' && n !== 'suspend'; }).join(',')";
+
+    fn media_settled(h: &mut Harness, done: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        h.pump_until(|h| h.state.lifecycle != Lifecycle::Loading);
+        loop {
+            h.pump_for(std::time::Duration::from_millis(10));
+            if run_js(h, done) == "true" {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {done}: {}", run_js(h, "[v.networkState, v.readyState, v.currentTime, log.join(',')].join(' ')"));
+        }
+    }
+
+    #[test]
+    fn source_children_are_tried_in_turn() {
+        // A WebM file's first bytes (EBML): not a format the engine plays.
+        let webm = vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01, 0x42, 0xF7, 0x81, 0x01, 0x42, 0x82, 0x84, b'w', b'e', b'b', b'm'];
+        let page = format!(
+            "<title>S</title><video id=v preload=auto>\
+             <source src=/typed.webm type='video/webm; codecs=\"vp9, opus\"'>\
+             <source src=/plain.webm>\
+             <source>\
+             <source src=/missing.mp4 type=video/mp4>\
+             <source src=/m.mp4 type='video/mp4; codecs=\"avc1.64001E, mp4a.40.2\"'>\
+             <source src=/never.mp4>\
+             </video>{MEDIA_LOG}"
+        );
+        let server = Server::start_with(
+            vec![
+                html_route("/page", &page),
+                media_route("/typed.webm", "video/webm", webm.clone(), true),
+                media_route("/plain.webm", "video/webm", webm, true),
+                media_route("/m.mp4", "video/mp4", media_file(2, 100, true), true),
+                media_route("/never.mp4", "video/mp4", media_file(2, 100, true), true),
+            ],
+            &[],
+        );
+        let mut h = Harness::load_url(server.url("/page"));
+        media_settled(&mut h, "v.readyState === 4 && log.indexOf('suspend') > 0");
+        assert_eq!(
+            run_js(&mut h, &format!("[v.networkState, v.readyState, v.duration, v.currentSrc.slice(-6), v.error, {MEDIA_EVENTS}].join(' ')")),
+            "\"1 4 2 /m.mp4  loadstart,source-error:0,source-error:1,source-error:2,source-error:3,durationchange,resize,loadedmetadata,loadeddata,canplay,canplaythrough\""
+        );
+        // A type the engine cannot play is passed without a request; a
+        // file that turns out to be none it plays is asked for once.
+        assert!(server.requests("/typed.webm").is_empty());
+        assert_eq!(server.requests("/plain.webm").len(), 1);
+        assert_eq!(server.requests("/missing.mp4").len(), 1);
+        assert!(server.requests("/never.mp4").is_empty());
+    }
+
+    #[test]
+    fn media_that_cannot_play_says_so() {
+        let webm = vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01, 0x42, 0xF7, 0x81, 0x01, 0x42, 0x82, 0x84, b'w', b'e', b'b', b'm'];
+        // Every `<source>` fails: no error on the element, which waits
+        // for another child; one that plays is then taken.
+        let page = format!("<title>N</title><video id=v><source src=/a.webm><source src=/gone.mp4></video>{MEDIA_LOG}");
+        let server = Server::start_with(
+            vec![
+                html_route("/page", &page),
+                html_route("/src", &format!("<title>N</title><video id=v src=/a.webm></video>{MEDIA_LOG}")),
+                html_route("/gone", &format!("<title>N</title><audio id=v src=/gone.mp4></audio>{MEDIA_LOG}")),
+                html_route("/empty", &format!("<title>N</title><video id=v src></video>{MEDIA_LOG}")),
+                media_route("/a.webm", "video/webm", webm, true),
+                media_route("/m.mp4", "video/mp4", media_file(2, 100, true), true),
+            ],
+            &[],
+        );
+        let mut h = Harness::load_url(server.url("/page"));
+        media_settled(&mut h, "v.networkState === 3 && log.indexOf('source-error:1') > 0");
+        h.pump_until(|h| h.state.lifecycle == Lifecycle::Complete);
+        assert_eq!(run_js(&mut h, &format!("[v.networkState, v.readyState, v.error, v.currentSrc.slice(-9), {MEDIA_EVENTS}].join(' ')")), "\"3 0  /gone.mp4 loadstart,source-error:0,source-error:1\"");
+        run_js(&mut h, "var p = 'none'; v.play().catch(function (e) { p = e.name; }); var s = document.createElement('source'); s.src = '/m.mp4'; v.appendChild(s);");
+        media_settled(&mut h, "v.readyState === 4");
+        assert_eq!(run_js(&mut h, "[v.networkState > 0, v.currentSrc.slice(-6), v.error, v.paused, p].join(' ')"), "\"true /m.mp4  false none\"");
+        // `src`: MEDIA_ERR_SRC_NOT_SUPPORTED, for a file of a format not
+        // played, a file that is not there, and an empty attribute.
+        for path in ["/src", "/gone", "/empty"] {
+            let mut h = Harness::load_url(server.url(path));
+            media_settled(&mut h, "v.error !== null && log.indexOf('error') > 0");
+            h.pump_until(|h| h.state.lifecycle == Lifecycle::Complete);
+            assert_eq!(
+                run_js(&mut h, &format!("var p = 'none'; v.play().catch(function (e) {{ p = e.name; }}); [v.networkState, v.readyState, v.error.code, v.error instanceof MediaError, isNaN(v.duration), {MEDIA_EVENTS}].join(' ')")),
+                "\"3 0 4 true true loadstart,error\"",
+                "{path}"
+            );
+            h.pump_for(std::time::Duration::from_millis(20));
+            assert_eq!(run_js(&mut h, "p"), "\"NotSupportedError\"", "{path}");
+        }
+    }
+
+    #[test]
+    fn preload_says_how_much_is_fetched() {
+        // Twenty seconds, two megabytes: more than is read ahead.
+        let file = media_file(20, 4000, true);
+        let size = file.len();
+        let page = |preload: &str| format!("<title>P</title><video id=v {preload} src=/m.mp4></video>{MEDIA_LOG}");
+        let server = Server::start_with(
+            vec![
+                html_route("/none", &page("preload=none")),
+                html_route("/metadata", &page("preload=metadata")),
+                html_route("/missing", &page("")),
+                html_route("/auto", &page("preload=auto")),
+                html_route("/empty", &page("preload")),
+                media_route("/m.mp4", "video/mp4", file, true),
+            ],
+            &[],
+        );
+        // `none`: nothing is asked for; the load event is not held back.
+        let mut h = Harness::load_url(server.url("/none"));
+        h.pump_until(|h| h.state.lifecycle == Lifecycle::Complete);
+        h.pump_for(std::time::Duration::from_millis(100));
+        assert_eq!(run_js(&mut h, "[v.networkState, v.readyState, v.preload, v.buffered.length, log.join(',')].join(' ')"), "\"1 0 none 0 loadstart,suspend,window-load\"");
+        assert!(server.requests("/m.mp4").is_empty());
+        // Playing asks for it.
+        run_js(&mut h, "log = []; v.play();");
+        media_settled(&mut h, "v.readyState >= 3 && !v.paused && v.currentTime > 0");
+        // (`waiting`: it was asked to play with nothing to play yet.)
+        assert_eq!(run_js(&mut h, &format!("[v.duration, {MEDIA_EVENTS}.split(',').slice(0, 8).join(',')].join(' ')")), "\"20 play,waiting,durationchange,resize,loadedmetadata,loadeddata,canplay,playing\"");
+        assert_eq!(ranges_asked(&server, "/m.mp4"), ["bytes=0-"]);
+        // `metadata` (and no attribute): the metadata and the frame at
+        // the position, then the fetch rests.
+        for path in ["/metadata", "/missing"] {
+            let before = server.requests("/m.mp4").len();
+            let mut h = Harness::load_url(server.url(path));
+            media_settled(&mut h, "log.indexOf('suspend') > 0");
+            h.pump_until(|h| h.state.lifecycle == Lifecycle::Complete);
+            assert_eq!(
+                run_js(&mut h, &format!("[v.networkState, v.readyState >= 2, v.duration, v.preload, v.buffered.length, v.buffered.start(0), v.buffered.end(0) < 20, v.seekable.end(0), {MEDIA_EVENTS}.indexOf('loadstart,durationchange,resize,loadedmetadata,loadeddata')].join(' ')")),
+                "\"1 true 20 metadata 1 0 true 20 0\"",
+                "{path}"
+            );
+            assert_eq!(server.requests("/m.mp4").len(), before + 1, "{path}");
+        }
+        // `auto` (and the empty value): read ahead until the buffer is
+        // full, then the fetch rests until playback makes room.
+        for path in ["/auto", "/empty"] {
+            let mut h = Harness::load_url(server.url(path));
+            media_settled(&mut h, "v.readyState === 4 && log.indexOf('suspend') > 0");
+            assert_eq!(run_js(&mut h, "[v.networkState, v.preload, v.buffered.start(0), v.buffered.end(0) > 5].join(' ')"), "\"1 auto 0 true\"", "{path}");
+        }
+        assert!(size > 2_000_000);
+    }
+
+    #[test]
+    fn a_seek_fetches_the_range_it_needs() {
+        // Sixty seconds, twelve megabytes; the movie box first or last.
+        for moov_first in [true, false] {
+            let file = media_file(60, 8000, moov_first);
+            let size = file.len();
+            let page = format!("<title>K</title><video id=v preload=metadata src=/m.mp4></video>{MEDIA_LOG}");
+            let server = Server::start_with(vec![html_route("/page", &page), media_route("/m.mp4", "video/mp4", file, true)], &[]);
+            let mut h = Harness::load_url(server.url("/page"));
+            media_settled(&mut h, "v.readyState >= 2 && log.indexOf('suspend') > 0");
+            assert_eq!(run_js(&mut h, "[v.duration, v.seekable.start(0), v.seekable.end(0), v.buffered.end(0) < 30].join(' ')"), "\"60 0 60 true\"", "{moov_first}");
+            let before = ranges_asked(&server, "/m.mp4");
+            assert_eq!(before.first().map(String::as_str), Some("bytes=0-"));
+            if !moov_first {
+                // The movie box was fetched from the end of the file.
+                assert!(before.len() >= 2, "{before:?}");
+            }
+            run_js(&mut h, "log = []; v.currentTime = 45.5;");
+            assert_eq!(run_js(&mut h, "[v.seeking, v.currentTime].join(' ')"), "\"true 45.5\"");
+            media_settled(&mut h, "!v.seeking && log.indexOf('seeked') > 0");
+            assert_eq!(
+                run_js(&mut h, "var b = v.buffered, at = -1; for (var i = 0; i < b.length; i++) if (b.start(i) <= 45.5 && b.end(i) > 45.5) at = i; \
+                                [v.currentTime, v.readyState >= 2, at >= 0, b.start(at) > 30, log[0], log.indexOf('seeked') > 0].join(' ')"),
+                "\"45.5 true true true seeking true\"",
+                "{moov_first}"
+            );
+            // The seek asked for the bytes of the keyframe before: about
+            // three quarters into the file.
+            let asked = ranges_asked(&server, "/m.mp4");
+            let last: usize = asked.last().and_then(|r| r.strip_prefix("bytes=")?.strip_suffix('-')?.parse().ok()).expect("a range");
+            assert!(asked.len() > before.len() && last > size / 2 && last < size, "{asked:?} of {size}");
+        }
+    }
+
+    #[test]
+    fn media_errors_after_the_metadata() {
+        // The connection breaks a megabyte in, every time: what is
+        // before plays; a seek past it fails after a few tries with
+        // MEDIA_ERR_NETWORK, the element keeping what it has.
+        let mut cut = media_route("/cut.mp4", "video/mp4", media_file(20, 4000, true), true);
+        cut.1.push((":cut".to_owned(), "1000000".to_owned()));
+        // A fragmented file with bytes that are no box after its last
+        // fragment: the file ends before them. The same file with its
+        // second fragment's table of frames corrupt: MEDIA_ERR_DECODE.
+        let second = |start: u64| browser_media::mp4::testing::media_segment(1, start, &(0..25).map(|n| (40, 0, n == 0)).collect::<Vec<_>>());
+        let init = browser_media::mp4::testing::init_segment(&[(1, true, 1000)], 0);
+        let mut trailed = [init.clone(), second(0), second(1000)].concat();
+        trailed.extend_from_slice(&[0, 0, 0, 4, 1, 2, 3, 4]);
+        // (The frame count of the `trun`: after the headers of `moof`,
+        // `mfhd`, `traf`, `tfhd`, `tfdt` and its own.)
+        let mut bad = second(1000);
+        bad[80..84].copy_from_slice(&0x00FF_FFFFu32.to_be_bytes());
+        let broken = [init, second(0), bad].concat();
+        let page = |src: &str| format!("<title>E</title><video id=v preload=metadata src={src}></video>{MEDIA_LOG}");
+        let server = Server::start_with(
+            vec![
+                html_route("/cut", &page("/cut.mp4")),
+                html_route("/broken", &page("/broken.mp4")),
+                html_route("/trailed", &page("/trailed.mp4")),
+                cut,
+                media_route("/broken.mp4", "video/mp4", broken, true),
+                media_route("/trailed.mp4", "video/mp4", trailed, true),
+            ],
+            &[],
+        );
+        let mut h = Harness::load_url(server.url("/trailed"));
+        h.pump_until(|h| h.state.lifecycle != Lifecycle::Loading);
+        run_js(&mut h, "v.preload = 'auto';");
+        media_settled(&mut h, "v.readyState === 4 && v.duration === 2");
+        assert_eq!(run_js(&mut h, "[v.error, v.buffered.end(0), log.indexOf('error')].join(' ')"), "\" 2 -1\"");
+        let mut h = Harness::load_url(server.url("/cut"));
+        media_settled(&mut h, "v.readyState >= 2 && log.indexOf('suspend') > 0");
+        run_js(&mut h, "log = []; v.currentTime = 15;");
+        media_settled(&mut h, "v.error !== null && log.indexOf('error') > 0");
+        assert_eq!(
+            run_js(&mut h, "[v.error.code, v.networkState, v.readyState, v.duration, v.currentTime, v.seeking, v.buffered.length > 0, log.indexOf('seeked'), log.indexOf('emptied')].join(' ')"),
+            "\"2 1 1 20 15 true true -1 -1\""
+        );
+        assert!(ranges_asked(&server, "/cut.mp4").len() >= 4, "{:?}", ranges_asked(&server, "/cut.mp4"));
+        let mut h = Harness::load_url(server.url("/broken"));
+        h.pump_until(|h| h.state.lifecycle != Lifecycle::Loading);
+        run_js(&mut h, "v.preload = 'auto';");
+        media_settled(&mut h, "v.error !== null && log.indexOf('error') > 0");
+        assert_eq!(run_js(&mut h, "[v.error.code, v.networkState, v.readyState > 0, log.indexOf('loadedmetadata') > 0, log.indexOf('error') > log.indexOf('loadedmetadata')].join(' ')"), "\"3 1 true true true\"");
+    }
+
+    #[test]
+    fn a_silent_fetch_stalls_and_cross_origin_media() {
+        let file = media_file(2, 100, true);
+        let far = Server::start_with(
+            vec![media_route("/m.mp4", "video/mp4", file.clone(), true), {
+                let mut open = media_route("/open.mp4", "video/mp4", file.clone(), true);
+                open.1.push(("Access-Control-Allow-Origin".to_owned(), "*".to_owned()));
+                open
+            }],
+            &[],
+        );
+        let page = |attrs: &str, src: &str| format!("<title>C</title><video id=v preload=auto {attrs} src={src}></video>{MEDIA_LOG}");
+        let server = Server::start_with(
+            vec![
+                html_route("/plain", &page("", far.url("/m.mp4").as_str())),
+                html_route("/cors-refused", &page("crossorigin", far.url("/m.mp4").as_str())),
+                html_route("/cors", &page("crossorigin=anonymous", far.url("/open.mp4").as_str())),
+                html_route("/slow", &page("", "/slow.mp4")),
+                media_route("/slow.mp4", "video/mp4", file, true),
+            ],
+            &["/slow.mp4"],
+        );
+        // No `crossorigin`: fetched without CORS, and it plays.
+        let mut h = Harness::load_url(server.url("/plain"));
+        media_settled(&mut h, "v.readyState === 4");
+        assert_eq!(run_js(&mut h, "[v.duration, v.error, v.crossOrigin].join(' ')"), "\"2  \"");
+        assert!(!far.requests("/m.mp4")[0].to_ascii_lowercase().contains("\norigin:"), "{:?}", far.requests("/m.mp4"));
+        // `crossorigin`: a CORS request; a response that does not allow
+        // the page is no source.
+        let mut h = Harness::load_url(server.url("/cors-refused"));
+        media_settled(&mut h, "v.error !== null && log.indexOf('error') > 0");
+        assert_eq!(run_js(&mut h, "[v.error.code, v.networkState, v.readyState, v.crossOrigin].join(' ')"), "\"4 3 0 anonymous\"");
+        let mut h = Harness::load_url(server.url("/cors"));
+        media_settled(&mut h, "v.readyState === 4");
+        assert!(far.requests("/open.mp4")[0].to_ascii_lowercase().contains("\norigin: http://127.0.0.1"), "{:?}", far.requests("/open.mp4"));
+        // Three seconds with no byte: `stalled`, still loading, and the
+        // window's `load` waits; then the bytes come.
+        let mut h = Harness::load_url(server.url("/slow"));
+        media_settled(&mut h, "log.indexOf('stalled') > 0");
+        assert_eq!(run_js(&mut h, "[v.networkState, v.readyState, log.join(',')].join(' ')"), "\"2 0 loadstart,stalled\"");
+        assert!(h.state.lifecycle != Lifecycle::Complete);
+        server.release("/slow.mp4");
+        media_settled(&mut h, "v.readyState === 4 && log.indexOf('window-load') > 0");
+        assert_eq!(run_js(&mut h, "log.filter(function (n) { return n === 'stalled'; }).length"), "1");
+    }
+
+    #[test]
+    fn a_server_without_ranges_still_plays() {
+        let page = format!("<title>R</title><audio id=v preload=auto src=/m.mp4></audio>{MEDIA_LOG}");
+        let server = Server::start_with(vec![html_route("/page", &page), media_route("/m.mp4", "audio/mp4", media_file(4, 100, true), false)], &[]);
+        let mut h = Harness::load_url(server.url("/page"));
+        media_settled(&mut h, "v.readyState === 4 && log.indexOf('suspend') > 0");
+        assert_eq!(ranges_asked(&server, "/m.mp4"), ["bytes=0-"]);
+        run_js(&mut h, "log = []; v.currentTime = 3;");
+        media_settled(&mut h, "!v.seeking && log.indexOf('seeked') > 0");
+        assert_eq!(run_js(&mut h, "[v.currentTime, v.duration, v.readyState, v.buffered.end(0), v instanceof HTMLAudioElement].join(' ')"), "\"3 4 4 4 true\"");
+        assert_eq!(server.requests("/m.mp4").len(), 1, "{:?}", server.requests("/m.mp4"));
+    }
+
+    #[test]
+    fn autoplay_loop_and_the_end() {
+        let page = |attrs: &str| format!("<title>A</title><video id=v {attrs} src=/m.mp4></video>{MEDIA_LOG}");
+        let server = Server::start_with(
+            vec![
+                html_route("/autoplay", &page("autoplay muted")),
+                html_route("/loop", &page("autoplay muted loop")),
+                media_route("/m.mp4", "video/mp4", media_file(1, 100, true), true),
+            ],
+            &[],
+        );
+        let mut h = Harness::load_url(server.url("/autoplay"));
+        media_settled(&mut h, "v.ended && log.indexOf('ended') > 0");
+        assert_eq!(
+            run_js(&mut h, &format!("[v.paused, v.currentTime, v.muted, v.autoplay, v.played.length, v.played.end(0), {MEDIA_EVENTS}].join(' ')")),
+            "\"true 1 true true 1 1 loadstart,durationchange,resize,loadedmetadata,loadeddata,canplay,canplaythrough,play,playing,pause,ended\""
+        );
+        // Playing again from the end starts over.
+        run_js(&mut h, "log = []; v.play();");
+        media_settled(&mut h, "log.indexOf('playing') > 0 && v.currentTime > 0 && v.currentTime < 1");
+        assert_eq!(
+            run_js(&mut h, "[v.paused, v.ended, log[0], ['play', 'seeked', 'playing'].map(function (n) { return log.indexOf(n) > 0; }).join(), log.indexOf('waiting'), log.indexOf('ended')].join(' ')"),
+            "\"false false seeking true,true,true -1 -1\""
+        );
+        // `loop`: the end is a seek to the start, and nothing ends.
+        let mut h = Harness::load_url(server.url("/loop"));
+        media_settled(&mut h, "log.indexOf('seeked') > 0 && v.currentTime > 0.1 && v.currentTime < 1");
+        assert_eq!(run_js(&mut h, "[v.paused, v.ended, v.loop, log.indexOf('ended'), log.indexOf('pause')].join(' ')"), "\"false false true -1 -1\"");
+    }
+
+    #[test]
+    fn a_blob_url_plays_and_a_new_load_drops_the_old() {
+        let page = format!("<title>B</title><video id=v preload=auto></video>{MEDIA_LOG}");
+        let server = Server::start_with(vec![html_route("/page", &page), media_route("/m.mp4", "video/mp4", media_file(4, 100, true), true), media_route("/big.mp4", "video/mp4", media_file(60, 8000, true), true)], &[]);
+        let mut h = Harness::load_url(server.url("/page"));
+        h.pump_until(|h| h.state.lifecycle == Lifecycle::Complete);
+        assert_eq!(run_js(&mut h, "[v.networkState, v.readyState, v.currentSrc, log.join()].join(' ')"), "\"0 0  window-load\"");
+        run_js(&mut h, "var url = ''; fetch('/m.mp4').then(function (r) { return r.blob(); }).then(function (b) { url = URL.createObjectURL(b); v.src = url; });");
+        media_settled(&mut h, "v.readyState === 4");
+        assert_eq!(
+            run_js(&mut h, &format!("[v.networkState, v.duration, v.videoWidth, v.currentSrc === url, v.buffered.end(0), v.seekable.end(0), {MEDIA_EVENTS}.indexOf('loadstart,durationchange,resize,loadedmetadata,loadeddata,canplay,canplaythrough')].join(' ')")),
+            "\"1 4 640 true 4 4 0\""
+        );
+        // A new `src` while the old plays: `abort` and `emptied`, then
+        // the new resource from the start.
+        assert_eq!(
+            run_js(&mut h, "v.currentTime = 2; log = []; v.src = '/big.mp4'; [v.networkState, v.readyState, v.currentTime, isNaN(v.duration), v.buffered.length].join(' ')"),
+            "\"3 0 0 true 0\""
+        );
+        assert_eq!(run_js(&mut h, "v.networkState"), "2");
+        media_settled(&mut h, "v.readyState === 4");
+        assert_eq!(run_js(&mut h, "[v.duration, v.currentSrc.slice(-8), log.slice(0, 6).join(',')].join(' ')"), "\"60 /big.mp4 abort,emptied,loadstart,durationchange,resize,loadedmetadata\"");
+        // No `src` any more: `load()` empties the element and the request
+        // under way is given up.
+        run_js(&mut h, "log = []; v.removeAttribute('src'); v.load();");
+        h.pump_for(std::time::Duration::from_millis(50));
+        assert_eq!(run_js(&mut h, "[v.networkState, v.readyState, v.currentSrc.slice(-8), log.join(',')].join(' ')"), "\"0 0 /big.mp4 abort,emptied\"");
+        assert!(h.state.script_fetches.is_empty(), "no request is left");
+    }
+
+    /// A 2 by 2 picture for `<video>` `node`, as its player would give.
+    fn video_picture(h: &mut Harness, node: NodeId) {
+        h.state.apply_video_updates(vec![browser_script::VideoUpdate::Frame(node, 2, 2, Arc::new(vec![255; 16]))]);
+        h.pump();
+    }
+
+    #[test]
+    fn a_video_shows_its_poster_until_it_plays() {
+        let poster = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100'><rect width='200' height='100' fill='red'/></svg>";
+        let page = format!("<title>P</title><body style='margin:0'><video id=v preload=metadata poster=/p.svg src=/m.mp4></video>{MEDIA_LOG}");
+        let server = Server::start_with(
+            vec![
+                html_route("/page", &page),
+                ("/p.svg".to_owned(), vec![("Content-Type".to_owned(), "image/svg+xml".to_owned())], poster.as_bytes().to_vec()),
+                media_route("/m.mp4", "video/mp4", media_file(4, 100, true), true),
+            ],
+            &["/p.svg"],
+        );
+        let mut h = Harness::load_url(server.url("/page"));
+        let size = "v.clientWidth + 'x' + v.clientHeight";
+        // The poster is still on its way: the box is the video's size,
+        // and the window's `load` waits for the poster.
+        media_settled(&mut h, "v.readyState >= 1");
+        h.pump_for(std::time::Duration::from_millis(100));
+        assert_eq!(run_js(&mut h, &format!("[{size}, log.indexOf('window-load'), v.poster.slice(-6)].join(' ')")), "\"640x360 -1 /p.svg\"");
+        assert_ne!(h.state.lifecycle, Lifecycle::Complete);
+        server.release("/p.svg");
+        h.pump_polling(|h| h.state.lifecycle == Lifecycle::Complete);
+        let v = h.find("video");
+        let shown = browser_layout::video_frame_url(v).expect("url");
+        // The poster is what the element represents, and gives its size.
+        assert_eq!(run_js(&mut h, &format!("[{size}, log.indexOf('window-load') > 0].join(' ')")), "\"200x100 true\"");
+        assert!(h.state.images.get_svg(&shown).is_some());
+        assert_eq!(server.requests("/p.svg").len(), 1);
+        // A first picture changes nothing while the element is paused at
+        // the start with the show poster flag set.
+        video_picture(&mut h, v);
+        assert_eq!(run_js(&mut h, size), "\"200x100\"");
+        assert!(h.state.images.get_svg(&shown).is_some() && h.state.images.get(&shown).is_none());
+        // Playing unsets the flag: the picture, at the video's size.
+        run_js(&mut h, "v.play()");
+        h.pump();
+        assert_eq!(run_js(&mut h, size), "\"640x360\"");
+        assert!(h.state.images.get_svg(&shown).is_none() && h.state.images.get(&shown).is_some());
+        // A new load shows the poster again; a seek takes it away once
+        // there is a picture.
+        run_js(&mut h, "v.pause(); v.load()");
+        media_settled(&mut h, "v.readyState >= 1");
+        assert_eq!(run_js(&mut h, size), "\"200x100\"");
+        assert!(h.state.images.get_svg(&shown).is_some());
+        run_js(&mut h, "v.currentTime = 1");
+        media_settled(&mut h, "!v.seeking");
+        assert_eq!(run_js(&mut h, size), "\"200x100\"", "no video data to show yet: still the poster");
+        video_picture(&mut h, v);
+        assert_eq!(run_js(&mut h, size), "\"640x360\"");
+        assert!(h.state.images.get(&shown).is_some());
+        // The attribute changed: no poster, a poster that is no image,
+        // the poster again (paused at the start of a new load).
+        run_js(&mut h, "v.load()");
+        media_settled(&mut h, "v.readyState >= 1");
+        assert_eq!(run_js(&mut h, size), "\"200x100\"");
+        run_js(&mut h, "v.removeAttribute('poster')");
+        h.pump();
+        assert_eq!(run_js(&mut h, &format!("[{size}, v.poster === ''].join(' ')")), "\"640x360 true\"");
+        assert!(!h.state.images.contains(&shown));
+        run_js(&mut h, "v.poster = '/page'");
+        h.pump_polling(|h| h.state.failed_images.iter().any(|u| u.path() == "/page"));
+        assert_eq!(run_js(&mut h, size), "\"640x360\"");
+        run_js(&mut h, "v.poster = '/p.svg'");
+        h.pump();
+        assert_eq!(run_js(&mut h, size), "\"200x100\"");
+        assert_eq!(server.requests("/p.svg").len(), 1, "fetched once");
+    }
+
+    #[test]
+    fn media_controls_are_drawn_and_work() {
+        let page = format!(
+            "<title>C</title><body style='margin:0'><video id=v controls preload=auto src=/m.mp4 style='display:block;width:640px;height:360px'></video>\
+             <audio id=a controls preload=metadata src=/m.mp4></audio><audio id=n preload=none src=/m.mp4></audio><p id=t>Some text after</p>{MEDIA_LOG}"
+        );
+        let server = Server::start_with(vec![html_route("/page", &page), media_route("/m.mp4", "video/mp4", media_file(4, 100, true), true)], &[]);
+        let mut h = Harness::load_url(server.url("/page"));
+        media_settled(&mut h, "v.readyState === 4 && document.getElementById('a').readyState >= 1");
+        h.pump_polling(|h| h.state.lifecycle == Lifecycle::Complete);
+        let v = h.find("video");
+        // An `<audio controls>` has a box of its own; one without shows
+        // nothing.
+        assert_eq!(
+            run_js(&mut h, "var a = document.getElementById('a'), n = document.getElementById('n'), r = a.getBoundingClientRect(); \
+                            [r.width, r.height, getComputedStyle(a).display, getComputedStyle(n).display, n.getBoundingClientRect().width].join(' ')"),
+            "\"300 54 inline-block none 0\""
+        );
+        // What the painter is given: both elements with controls.
+        let paints = h.state.media_paints();
+        assert_eq!(paints.len(), 2, "{paints:?}");
+        let of = |paints: &[browser_paint::MediaPaint], video: bool| paints.iter().find(|p| p.video == video).cloned().expect("controls");
+        let p = of(&paints, true);
+        assert_eq!((p.node, p.paused, p.silent, p.volume, p.played, p.opacity), (v, true, false, 1.0, Some(0.0), 1.0));
+        assert_eq!(p.buffered, [(0.0, 1.0)]);
+        assert!(p.label.width > 20.0 && !p.label.runs.is_empty(), "{:?}", p.label.width);
+        assert_eq!(p.label.runs[0].2.text.as_ref(), "0:00 / 0:04");
+        let panel = MediaPanel::new(640.0, 360.0, true, p.label.width);
+        let middle = panel.strip.y + panel.strip.height / 2.0;
+        let press = |h: &mut Harness, x: f32, y: f32| h.send(ShellToTab::MouseDown { x, y, button: MouseButton::Left });
+        let release = |h: &mut Harness, x: f32, y: f32| h.send(ShellToTab::MouseUp { x, y, button: MouseButton::Left });
+        let click = |h: &mut Harness, x: f32, y: f32| {
+            press(h, x, y);
+            release(h, x, y);
+        };
+        // The play button plays and pauses.
+        let play = panel.play.x + panel.play.width / 2.0;
+        click(&mut h, play, middle);
+        assert_eq!(run_js(&mut h, "[v.paused, log.indexOf('play') > 0].join(' ')"), "\"false true\"");
+        assert!(!of(&h.state.media_paints(), true).paused);
+        click(&mut h, play, middle);
+        assert_eq!(run_js(&mut h, "[v.paused, log.indexOf('pause') > 0].join(' ')"), "\"true true\"");
+        // Pressed on the button and released elsewhere: nothing.
+        press(&mut h, play, middle);
+        release(&mut h, 300.0, 100.0);
+        assert_eq!(run_js(&mut h, "v.paused"), "true");
+        // A click on the picture plays and pauses, unless the page
+        // cancels the click.
+        click(&mut h, 300.0, 100.0);
+        assert_eq!(run_js(&mut h, "v.paused"), "false");
+        click(&mut h, 300.0, 100.0);
+        assert_eq!(run_js(&mut h, "v.paused"), "true");
+        run_js(&mut h, "v.addEventListener('click', function (e) { e.preventDefault(); }, { once: true })");
+        click(&mut h, 300.0, 100.0);
+        assert_eq!(run_js(&mut h, "v.paused"), "true");
+        // The seek bar: a press seeks there, and the handle follows the
+        // pointer while it is held; nothing of the page is selected.
+        run_js(&mut h, "log = []");
+        let along = |f: f32| panel.seek.x + panel.seek.width * f;
+        press(&mut h, along(0.5), middle);
+        assert_eq!(run_js(&mut h, "[Math.abs(v.currentTime - 2) < 0.05, log.indexOf('seeking') >= 0].join(' ')"), "\"true true\"");
+        h.send(ShellToTab::MouseMove { x: along(0.75), y: middle + 80.0 });
+        assert_eq!(run_js(&mut h, "Math.abs(v.currentTime - 3) < 0.05"), "true");
+        h.send(ShellToTab::MouseMove { x: 5000.0, y: 300.0 });
+        assert_eq!(run_js(&mut h, "v.currentTime"), "4");
+        h.send(ShellToTab::MouseMove { x: along(0.25), y: 500.0 });
+        release(&mut h, along(0.25), 500.0);
+        assert_eq!(run_js(&mut h, "[Math.abs(v.currentTime - 1) < 0.05, v.paused, String(getSelection())].join('|')"), "\"true|true|\"");
+        let p = of(&h.state.media_paints(), true);
+        assert!(p.played.is_some_and(|f| (f - 0.25).abs() < 0.02), "{:?}", p.played);
+        // The volume slider and the mute button.
+        run_js(&mut h, "log = []");
+        press(&mut h, panel.volume.x + panel.volume.width * 0.25, middle);
+        release(&mut h, panel.volume.x + panel.volume.width * 0.25, middle);
+        assert_eq!(run_js(&mut h, "[Math.abs(v.volume - 0.25) < 0.02, v.muted, log.join()].join(' ')"), "\"true false volumechange\"");
+        let mute = panel.mute.x + panel.mute.width / 2.0;
+        click(&mut h, mute, middle);
+        assert_eq!(run_js(&mut h, "[v.muted, log.join()].join(' ')"), "\"true volumechange,volumechange\"");
+        assert!(of(&h.state.media_paints(), true).silent);
+        click(&mut h, mute, middle);
+        assert_eq!(run_js(&mut h, "v.muted"), "false");
+        // The audio element's controls are its whole box.
+        let a = h.rect_of(h.state.doc.as_ref().and_then(|d| d.descendants(d.root()).find(|&n| d.element(n).is_some_and(|e| &*e.name.local == "audio"))).expect("audio"));
+        let audio = MediaPanel::new(300.0, 54.0, false, of(&h.state.media_paints(), false).label.width);
+        click(&mut h, a.x + audio.play.x + audio.play.width / 2.0, a.y + 27.0);
+        assert_eq!(run_js(&mut h, "a.paused"), "false");
+        click(&mut h, a.x + audio.play.x + audio.play.width / 2.0, a.y + 27.0);
+        assert_eq!(run_js(&mut h, "a.paused"), "true");
+        // A playing video's controls go while the pointer is still or
+        // away, and come back when it moves over the picture.
+        run_js(&mut h, "v.currentTime = 0; v.play()");
+        h.pump();
+        h.state.media_active.clear();
+        assert_eq!(of(&h.state.media_paints(), true).opacity, 0.0);
+        h.send(ShellToTab::MouseMove { x: 200.0, y: 100.0 });
+        assert_eq!(of(&h.state.media_paints(), true).opacity, 1.0);
+        h.send(ShellToTab::MouseMove { x: 200.0, y: 500.0 });
+        h.pump_for(MEDIA_CONTROLS_FADE + std::time::Duration::from_millis(50));
+        assert_eq!(of(&h.state.media_paints(), true).opacity, 0.0);
+        run_js(&mut h, "v.pause()");
+        h.pump();
+        assert_eq!(of(&h.state.media_paints(), true).opacity, 1.0);
+        // Without `controls` there are none, and a click on the picture
+        // is the page's alone.
+        run_js(&mut h, "v.controls = false");
+        h.pump();
+        assert_eq!(h.state.media_paints().len(), 1);
+        click(&mut h, 300.0, 100.0);
+        assert_eq!(run_js(&mut h, "v.paused"), "true");
+        run_js(&mut h, "v.setAttribute('controls', '')");
+        h.pump();
+        assert_eq!(h.state.media_paints().len(), 2);
     }
 
     #[test]
@@ -11765,7 +12924,22 @@ mod tests {
             .with_max_level(tracing::Level::INFO)
             .with_test_writer()
             .try_init();
-        let server = Server::start(&[("/page", "text/html; charset=utf-8", &html)], &[]);
+        // `BROWSER_PROBE_FILES` names files the page's server also has,
+        // with range requests: `name=path;name=path` (a media file, its
+        // poster), each at `/name`.
+        let mut routes = vec![html_route("/page", &html)];
+        for (name, path) in std::env::var("BROWSER_PROBE_FILES").unwrap_or_default().split(';').filter_map(|f| f.split_once('=')) {
+            let mime = match name.rsplit('.').next() {
+                Some("mp4") => "video/mp4",
+                Some("webm") => "video/webm",
+                Some("png") => "image/png",
+                Some("svg") => "image/svg+xml",
+                Some("aac") => "audio/aac",
+                _ => "application/octet-stream",
+            };
+            routes.push(media_route(&format!("/{name}"), mime, std::fs::read(path).unwrap_or_else(|e| panic!("probe file {path}: {e}")), true));
+        }
+        let server = Server::start_with(routes, &[]);
         // `BROWSER_PROBE_URL` loads a real URL through the real network
         // instead, to see where a load that never finishes is stuck.
         let url = match std::env::var("BROWSER_PROBE_URL") {
@@ -11834,6 +13008,29 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             eprintln!("settled: nodes {}, layouts {}", h.state.doc.as_ref().map_or(0, |d| d.node_count()), h.state.layouts);
+        }
+        // `BROWSER_PROBE_CLICKS`: left clicks at viewport points, then
+        // what `BROWSER_PROBE_AFTER_CLICK_MS` gives the page to act on
+        // each (`x,y;x,y`); `x,y>x2,y2` presses, moves and releases.
+        if let Ok(clicks) = std::env::var("BROWSER_PROBE_CLICKS") {
+            let wait = std::env::var("BROWSER_PROBE_AFTER_CLICK_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1500);
+            let point = |p: &str| p.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?)));
+            for click in clicks.split(';') {
+                let (from, to) = click.split_once('>').map_or((click, click), |(a, b)| (a, b));
+                let (Some((x, y)), Some((tx, ty))) = (point(from), point(to)) else { continue };
+                h.send(ShellToTab::MouseMove { x, y });
+                h.send(ShellToTab::MouseDown { x, y, button: MouseButton::Left });
+                if (tx, ty) != (x, y) {
+                    h.send(ShellToTab::MouseMove { x: tx, y: ty });
+                }
+                h.send(ShellToTab::MouseUp { x: tx, y: ty, button: MouseButton::Left });
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(wait);
+                while std::time::Instant::now() < until {
+                    h.pump();
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                eprintln!("clicked {click}");
+            }
         }
         // `BROWSER_PROBE_JS` names a file of script to evaluate in the
         // page then; its result is printed.

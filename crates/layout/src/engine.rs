@@ -545,6 +545,64 @@ impl LayoutEngine {
         self.fonts.collection.family_by_name(name).is_some_and(|f| !f.fonts().is_empty())
     }
 
+    /// A line of text shaped on its own, in the sans-serif font at
+    /// `font_size`: what is drawn over the page with no box of its own
+    /// (the time in a media element's controls). Nothing of a layout is
+    /// read or changed.
+    pub fn shape_label(&mut self, text: &str, font_size: f32, color: browser_style::Rgba) -> crate::media::ShapedLabel {
+        let mut style = ComputedStyle::initial();
+        style.font_family = Arc::from("sans-serif");
+        style.font_size = font_size;
+        style.color = color;
+        let mut builder = self.lcx.ranged_builder(&mut self.fonts, text, 1.0, true);
+        push_style(&mut builder, &style, None);
+        let mut layout = builder.build(text);
+        layout.break_all_lines(None);
+        layout.align(Alignment::Start, AlignmentOptions::default());
+        let shared: Arc<str> = Arc::from(text);
+        let mut label = crate::media::ShapedLabel { runs: Vec::new(), width: layout.width(), height: layout.height() };
+        let Some(line) = layout.lines().next() else { return label };
+        let baseline = line.metrics().baseline;
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(run) = item else { continue };
+            let r = run.run();
+            let synthesis = r.synthesis();
+            let mut gx = run.offset();
+            let mut glyphs = Vec::new();
+            let mut clusters = Vec::new();
+            for cluster in r.visual_clusters() {
+                let range = cluster.text_range();
+                let cluster_x = gx - run.offset();
+                let mut advance = 0.0;
+                for g in cluster.glyphs() {
+                    glyphs.push(PositionedGlyph { id: g.id, x: gx + g.x - run.offset(), y: g.y + baseline });
+                    gx += g.advance;
+                    advance += g.advance;
+                }
+                clusters.push(Cluster { start: range.start, end: range.end, x: cluster_x, advance, rtl: r.is_rtl() });
+            }
+            let fragment = TextFragment {
+                font: r.font().clone(),
+                font_size: r.font_size(),
+                coords: r.normalized_coords().to_vec(),
+                glyphs: Arc::new(glyphs),
+                text: shared.clone(),
+                range: 0..shared.len(),
+                clusters: Arc::new(clusters),
+                color,
+                embolden: synthesis.embolden(),
+                skew: synthesis.skew(),
+                invisible: false,
+                decorations: Vec::new(),
+                baseline,
+                selectable: false,
+                marker: false,
+            };
+            label.runs.push((run.offset(), run.advance(), fragment));
+        }
+        label
+    }
+
     /// After a restyle that changed no layout-affecting value: every
     /// fragment takes its element's current style (a text fragment its
     /// parent element's, generated text such as a list or `text-overflow`

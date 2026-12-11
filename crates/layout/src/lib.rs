@@ -23,6 +23,7 @@ mod formatting;
 mod generated;
 mod incremental;
 mod lines;
+pub mod media;
 mod positioned;
 pub mod selection;
 pub mod stacking;

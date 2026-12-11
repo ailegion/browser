@@ -900,6 +900,7 @@ fn xhr_send(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
             keepalive: false,
             referrer: crate::fetch::ScriptReferrer::Client,
             referrer_policy: browser_ipc_types::ReferrerPolicy::Empty,
+            media: false,
         }
     })?;
     let synchronous = with(&xhr, |x| x.state.synchronous)?;

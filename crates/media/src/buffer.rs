@@ -44,9 +44,28 @@ fn locked(frames: &SharedFrames) -> MutexGuard<'_, Vec<Frame>> {
 pub struct TrackReader {
     pub kind: TrackKind,
     frames: SharedFrames,
+    /// The presentation time of the first random access point of a
+    /// file's track (the bits of an `f64`; zero when not known or not a
+    /// file): before it, that frame stands in.
+    lead: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl TrackReader {
+    /// The reader, its lead shared with who knows the track's start.
+    pub(crate) fn with_lead(mut self, lead: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        self.lead = lead;
+        self
+    }
+
+    /// Where the track starts when that is after zero: a file's track
+    /// whose first frame is presented a little late (its frames are
+    /// reordered, or its sound was cut to start there) still plays from
+    /// zero, the first picture standing in and the sound silent until
+    /// then.
+    pub fn lead(&self) -> f64 {
+        f64::from_bits(self.lead.load(std::sync::atomic::Ordering::Relaxed)).max(0.0)
+    }
+
     /// The frame to decode after the one with decode time `after`.
     pub fn next(&self, after: f64) -> Option<Frame> {
         let frames = locked(&self.frames);
@@ -202,6 +221,8 @@ pub struct SourceBuffer {
     group_start: Option<f64>,
     group_end: f64,
     got_init: bool,
+    /// The most bytes a video and an audio track buffer hold.
+    limits: (usize, usize),
 }
 
 impl Default for SourceBuffer {
@@ -222,7 +243,74 @@ impl SourceBuffer {
             group_start: None,
             group_end: 0.0,
             got_init: false,
+            limits: (VIDEO_LIMIT, AUDIO_LIMIT),
         }
+    }
+
+    /// Other size limits than Chrome's (video, audio), for tests of what
+    /// happens at them.
+    pub fn set_limits(&mut self, video: usize, audio: usize) {
+        self.limits = (video, audio);
+    }
+
+    /// Playing a file: the tracks of its movie that are played, in
+    /// place of an initialization segment appended.
+    pub(crate) fn init_tracks(&mut self, tracks: &[Track]) {
+        self.tracks = tracks.iter().filter(|t| !t.ignored).cloned().map(TrackBuffer::new).collect();
+        self.got_init = true;
+    }
+
+    /// Playing a file: the frames that come next do not follow the last
+    /// ones given (the file is read from another place).
+    pub(crate) fn new_run(&mut self) {
+        for track in &mut self.tracks {
+            track.last_decode = None;
+            track.last_duration = None;
+            track.highest_end = None;
+            track.need_random_access = true;
+        }
+    }
+
+    /// Playing a file: one frame of it through coded frame processing.
+    /// A frame the track buffer already holds is left as it is, so a
+    /// stretch of the file read twice changes nothing a decoder is
+    /// reading. True when the buffer holds the frame afterwards.
+    pub(crate) fn add_sample(&mut self, sample: Sample) -> Result<bool, AppendError> {
+        let Some(track) = self.tracks.iter_mut().find(|t| t.info.id == sample.track) else {
+            return Err(AppendError("frame of a track the buffer does not have"));
+        };
+        let held = {
+            let frames = locked(&track.frames);
+            let at = frames.partition_point(|f| f.dts < sample.dts);
+            frames.get(at).is_some_and(|f| f.dts == sample.dts && f.pts == sample.pts)
+        };
+        if held {
+            // A frame held has everything it decodes from held too.
+            let end = sample.pts + sample.duration;
+            track.need_random_access = false;
+            track.last_decode = Some(sample.dts);
+            track.last_duration = Some(sample.duration);
+            track.highest_end = Some(track.highest_end.map_or(end, |h| h.max(end)));
+            return Ok(true);
+        }
+        self.process(sample)
+    }
+
+    /// True when the track `id` can take `incoming` more bytes.
+    pub(crate) fn fits(&self, id: u32, incoming: usize) -> bool {
+        self.tracks.iter().find(|t| t.info.id == id).is_none_or(|t| t.bytes + incoming <= self.limit(t.info.kind))
+    }
+
+    fn limit(&self, kind: TrackKind) -> usize {
+        match kind {
+            TrackKind::Video => self.limits.0,
+            TrackKind::Audio => self.limits.1,
+        }
+    }
+
+    /// The buffered ranges of the track of `kind` alone.
+    pub fn track_ranges(&mut self, kind: TrackKind) -> Vec<(f64, f64)> {
+        self.tracks.iter_mut().find(|t| t.info.kind == kind).map(|t| t.ranges().to_vec()).unwrap_or_default()
     }
 
     /// True while the parser is inside a segment (`mode` and
@@ -321,7 +409,8 @@ impl SourceBuffer {
     }
 
     /// The coded frame processing algorithm (§3.5.8), for one frame.
-    fn process(&mut self, sample: Sample) -> Result<(), AppendError> {
+    /// True when the frame went into its track buffer.
+    fn process(&mut self, sample: Sample) -> Result<bool, AppendError> {
         let Some(index) = self.tracks.iter().position(|t| t.info.id == sample.track) else {
             return Err(AppendError("frame of a track the buffer does not have"));
         };
@@ -365,11 +454,11 @@ impl SourceBuffer {
         let track = &mut self.tracks[index];
         if pts < window_start || end > window_end {
             track.need_random_access = true;
-            return Ok(());
+            return Ok(false);
         }
         if track.need_random_access {
             if !sample.keyframe {
-                return Ok(());
+                return Ok(false);
             }
             track.need_random_access = false;
         }
@@ -392,7 +481,7 @@ impl SourceBuffer {
         track.last_duration = Some(duration);
         track.highest_end = Some(track.highest_end.map_or(end, |h| h.max(end)));
         self.group_end = self.group_end.max(end);
-        Ok(())
+        Ok(true)
     }
 
     /// The coded frame removal algorithm (§3.5.9) over `[start, end)`.
@@ -413,10 +502,11 @@ impl SourceBuffer {
     /// `QuotaExceededError`).
     pub fn evict(&mut self, current_time: f64, incoming: usize) -> bool {
         let mut full = false;
+        let limits = self.limits;
         for track in &mut self.tracks {
             let limit = match track.info.kind {
-                TrackKind::Video => VIDEO_LIMIT,
-                TrackKind::Audio => AUDIO_LIMIT,
+                TrackKind::Video => limits.0,
+                TrackKind::Audio => limits.1,
             };
             while track.bytes + incoming > limit {
                 // The start of the group being played: nothing at or
@@ -471,7 +561,7 @@ impl SourceBuffer {
     /// A decoder's view of each track buffer. The views stay valid as
     /// frames are appended and removed.
     pub fn readers(&self) -> Vec<TrackReader> {
-        self.tracks.iter().map(|t| TrackReader { kind: t.info.kind, frames: t.frames.clone() }).collect()
+        self.tracks.iter().map(|t| TrackReader { kind: t.info.kind, frames: t.frames.clone(), lead: Arc::default() }).collect()
     }
 
     /// The bytes the track buffers hold.

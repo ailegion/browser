@@ -3071,6 +3071,142 @@ remaining lists as they stand.
         Timing: watch page load 21.3 to 27.6 s in seven release
         probes against 20.0 s and 26.7 s for block 1; live network.
 
+        PIECE 1, BUILT (2026-12-11): a plain `<video>` and `<audio>`
+        (file playback, poster, controls). NOT ACCEPTED YET: it has
+        SKIPPED parts, listed below; the owner rules.
+        a. PLAYBACK FROM A FILE.
+        - `crates/media/src/file.rs` (`FileReader`): an MP4 file read
+          as its bytes come, from any offset: `moov` first or last,
+          the sample tables (`stts`, `ctts`, `stsc`, `stsz`, `stco`/
+          `co64`, `stss`), fragmented files (`moof`/`mdat`, with or
+          without `tfdt`), tables first and fragments after. It says
+          which byte it wants next (`want`), so a seek to a place not
+          loaded becomes a range request. The duration is rounded to
+          the microsecond (a sum of float seconds gave
+          10.000000000000002).
+        - `crates/net`: a streaming request can be cancelled
+          (`FetchControl`).
+        - `crates/script/src/mediafile.rs`, `mediael.rs`, `mse.rs`:
+          the resource selection algorithm (`src`, `<source>` children
+          with `type`/`codecs` checks, the next one on failure, a
+          `<source>` inserted later), `networkState`, `readyState`,
+          `duration`, `buffered`, `seekable`, `progress`/`suspend`/
+          `stalled`/`loadedmetadata`/`loadeddata`/`canplay`/
+          `canplaythrough`/`error`/`abort`/`emptied`, `preload`
+          (none, metadata, auto), `autoplay`, `loop`, `muted`,
+          `MEDIA_ERR_SRC_NOT_SUPPORTED`, `MEDIA_ERR_NETWORK`,
+          `MEDIA_ERR_DECODE`, blob URLs, the load event held back as
+          HTML says. `<audio>` goes the same way.
+        - `crates/tab`: media requests go through the tab's network
+          with `Range`; the response is read with no script running
+          and the element is told after (`apply_media_actions`,
+          `settle_media`). A server without ranges is read from 0.
+        - A WebM source fails cleanly and the next `<source>` is
+          tried.
+        - CHANGED ON THE MSE PATH TOO (HTML's order): `canplaythrough`
+          is queued before autoplay's `play`; no `waiting` at the end
+          of the media.
+        b. POSTER. `VideoUpdate::PosterUrl`/`Poster`; the tab fetches
+          it as an image (once per URL, delays the load event) and
+          `refresh_video` puts under the element's `video-frame:` URL
+          what HTML §4.8.9 says it represents: the poster while there
+          is no picture or the show poster flag is set, else the
+          picture. Natural size: the poster's while it is shown, else
+          the video's, else 300 by 150. Raster and SVG posters.
+        c. CONTROLS. Looked at first: form controls are drawn by the
+          painter over their box and hit-tested in the tab by
+          geometry, with no tree behind them. The media controls are
+          built the same way: `crates/layout/src/media.rs`
+          (`MediaPanel`: where each part is, shared by painter and
+          tab), `crates/paint/src/media.rs` (drawing),
+          `PaintOptions.media`, the tab's `media_paints`,
+          `media_pressed`/`media_dragged`/`media_released`. Play/
+          pause, time "position / duration", seek bar (played,
+          buffered, draggable), mute, volume slider; a click on the
+          picture plays or pauses; a playing video's controls fade
+          2.5 s after the pointer last moved over it. `<audio
+          controls>` is a replaced box of 300 by 54; `<audio>` without
+          `controls` is `display: none` (UA sheet). ADDED TO
+          `LayoutEngine`: one method, `shape_label` (shapes one line
+          of text on its own; no field, no flow change).
+        - Probe tool (test builds only): `BROWSER_PROBE_FILES` (files
+          the probe's server also has, with ranges),
+          `BROWSER_PROBE_CLICKS` (clicks and drags at points).
+        RESULT (release probe, a local page with `<video controls
+        poster src=...mp4 preload=metadata>` and `<audio controls>`,
+        Big Buck Bunny 1080p H.264 + AAC, 5.2 MB): poster shown with
+        the controls; the play button clicked: picture, `0:01 / 0:10`,
+        all 10 s buffered; a drag on the seek bar, pause and mute by
+        clicks: position 8.94 s, paused, muted. NOBODY LISTENED. The
+        probes played sound on the owner's speakers.
+        SKIPPED in piece 1 (not browser-equal), with reasons:
+        - Fullscreen button, and double click for fullscreen: the
+          engine has no fullscreen path (nothing in shell, IPC, tab
+          or platform; no Fullscreen API).
+        - The look of the controls is ours: Chrome's and Firefox's
+          differ from each other and from this. No overflow menu
+          (speed, download, picture in picture), no spinner while
+          waiting, no error mark, no hover highlight or tooltip.
+        - Keyboard on the controls (space, arrows): a media element
+          cannot take focus here.
+        - No context menu on a media element.
+        - A drag on the seek bar seeks at each batch of moves while
+          playing goes on; whether browsers pause meanwhile was not
+          checked.
+        - A page that cancels `click` stops the controls' action for
+          that click, and a press on the controls starts no text
+          selection: chosen, not checked against a browser.
+        - Autoplay is always allowed (block 1's decision); Chrome and
+          Firefox block autoplay with sound without a user gesture.
+        - `getComputedStyle(video).display` is `inline-block` (the UA
+          sheet's rule for every replaced element, from before); a
+          browser says `inline`.
+        - `object-fit`: as before, the engine has none; picture and
+          poster are drawn as `contain`.
+        - A `blob:` poster is not shown: the tab's image fetch takes
+          `http`, `https` and `data` only (as for `<img>`).
+        - With `preload=metadata` the element reaches
+          `HAVE_FUTURE_DATA` and holds 0.13 to 0.33 s; how much a
+          browser loads there is its own choice, not compared.
+        - On the wire: a seek cancels the request and asks a new
+          range; `seekable` is `[0, duration]` also when the server
+          has no ranges (then the file is read again from 0).
+        - Bytes that are no box after the last box end the file with
+          no error; a broken fragment gives `MEDIA_ERR_DECODE` when
+          it is read. A file whose first frame is late plays from 0
+          (first picture held, silence). Not checked against a
+          browser.
+        - `mp4a` version 2 sample entries and a track with more than
+          one sample description are not handled apart.
+        - Raw AAC (ADTS), MP3, WAV, Ogg, WebM files: not played
+          (`MEDIA_ERR_SRC_NOT_SUPPORTED`); browsers play them. Only
+          MP4 with H.264 and AAC was this piece.
+        - Text tracks (`<track>`), `audioTracks`/`videoTracks`: not
+          built.
+        - Still open from before: an element removed from the
+          document is not paused.
+        Tests: media 31; tab 12 new
+        (`a_video_loads_its_file_from_src`,
+        `source_children_are_tried_in_turn`,
+        `media_that_cannot_play_says_so`,
+        `preload_says_how_much_is_fetched`,
+        `a_seek_fetches_the_range_it_needs`,
+        `media_errors_after_the_metadata`,
+        `a_silent_fetch_stalls_and_cross_origin_media`,
+        `a_server_without_ranges_still_plays`,
+        `autoplay_loop_and_the_end`,
+        `a_blob_url_plays_and_a_new_load_drops_the_old`,
+        `a_video_shows_its_poster_until_it_plays`,
+        `media_controls_are_drawn_and_work`); layout 3 (`media`).
+        The tab tests have no decodable picture (made-up frames); the
+        picture path was seen in the release probe only. Pass: dom
+        27, media 31, script 61, style 96, layout 128, paint 26, tab
+        133. Paint snapshot `01-text-and-boxes` fails as before (526
+        pixels).
+        Timing: watch page load 28.9, 23.9, 23.4 s in three release
+        probes (24.5 to 28.6 s before); live network. The local video
+        page loads in 75 to 79 ms.
+
         SKIPPED after block 3:
         - CSS nesting: the engine has none, so a nested rule is not
           kept and `CSSStyleRule.cssRules` is always empty

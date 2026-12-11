@@ -233,7 +233,9 @@ impl Player {
     /// The picture to show now, when it is not the one taken last.
     pub fn take_frame(&self) -> Option<Arc<VideoFrame>> {
         let mut state = locked(&self.shared);
-        let now = time(&state, &self.shared.audio);
+        // Before the track's first picture is due, it stands in.
+        let lead = state.readers.iter().find(|r| r.kind == TrackKind::Video).map_or(0.0, TrackReader::lead);
+        let now = time(&state, &self.shared.audio).max(lead);
         let mut popped = false;
         while state.video.front().is_some_and(|f| f.pts <= now + 0.001) {
             state.shown = state.video.pop_front();
@@ -298,6 +300,9 @@ struct Cursor {
     need_key: bool,
     /// The last frame fed did not decode (said once per run of them).
     failing: bool,
+    /// Seconds of silence queued since the seek, before the track's
+    /// first frame.
+    silence: f64,
 }
 
 fn run(shared: &Arc<Shared>) {
@@ -396,7 +401,8 @@ fn run(shared: &Arc<Shared>) {
 /// `target` after a seek, else the one after the last.
 fn next_frame(reader: &TrackReader, cursor: &Cursor, target: f64) -> Option<Frame> {
     match cursor.at {
-        None => reader.keyframe_for(target),
+        // (Before the track's first frame, that frame.)
+        None => reader.keyframe_for(target.max(reader.lead())),
         Some(at) => reader.next(at),
     }
 }
@@ -531,6 +537,23 @@ fn step_audio(shared: &Arc<Shared>, reader: &TrackReader, audio: &mut Option<Aud
         return false;
     };
     let first = cursor.at.is_none();
+    // Where the sound queued since the seek ends.
+    let from = target + cursor.silence;
+    if first && frame.pts - from > 1e-3 {
+        // The track starts after the position: silence up to its first
+        // frame, a stretch at a time.
+        let state = locked(shared);
+        let Some((rate, out_channels)) = state.device else { return false };
+        if state.epoch != epoch {
+            return true;
+        }
+        let frames = ((frame.pts - from).min(0.25) * rate as f64).round().max(1.0) as usize;
+        let mut queue = audio::locked(&shared.audio);
+        queue.samples.extend(std::iter::repeat_n(0.0, frames * out_channels));
+        queue.free_run = false;
+        cursor.silence += frames as f64 / rate as f64;
+        return true;
+    }
     cursor.at = Some(frame.dts);
     let decoded = catch_unwind(AssertUnwindSafe(|| {
         if audio.as_ref().is_none_or(|a| !Arc::ptr_eq(&a.config, &frame.config)) {
@@ -557,7 +580,7 @@ fn step_audio(shared: &Arc<Shared>, reader: &TrackReader, audio: &mut Option<Aud
         .collect();
     if first {
         // The frame starts before the position: its start is cut off.
-        let skip = ((target - frame.pts).max(0.0) * sound.sample_rate as f64) as usize;
+        let skip = ((from - frame.pts).max(0.0) * sound.sample_rate as f64) as usize;
         stereo.drain(..skip.min(stereo.len()));
     }
     let state = locked(shared);
