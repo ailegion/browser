@@ -264,6 +264,7 @@ pub struct KeyMap<T> {
     ids: HashMap<String, Vec<T>>,
     classes: HashMap<String, Vec<T>>,
     tags: HashMap<LocalName, Vec<T>>,
+    attrs: HashMap<LocalName, Vec<T>>,
     universal: Vec<T>,
 }
 
@@ -273,6 +274,7 @@ impl<T> Default for KeyMap<T> {
             ids: HashMap::new(),
             classes: HashMap::new(),
             tags: HashMap::new(),
+            attrs: HashMap::new(),
             universal: Vec::new(),
         }
     }
@@ -284,6 +286,7 @@ impl<T: PartialEq> KeyMap<T> {
             SubjectKey::Id(id) => self.ids.entry(id.clone()).or_default(),
             SubjectKey::Class(class) => self.classes.entry(class.clone()).or_default(),
             SubjectKey::Tag(tag) => self.tags.entry(tag.clone()).or_default(),
+            SubjectKey::Attr(name) => self.attrs.entry(name.clone()).or_default(),
             SubjectKey::Universal => &mut self.universal,
         };
         if !list.contains(&value) {
@@ -294,7 +297,7 @@ impl<T: PartialEq> KeyMap<T> {
 
 impl<T> KeyMap<T> {
     pub fn is_empty(&self) -> bool {
-        self.universal.is_empty() && self.ids.is_empty() && self.classes.is_empty() && self.tags.is_empty()
+        self.universal.is_empty() && self.ids.is_empty() && self.classes.is_empty() && self.tags.is_empty() && self.attrs.is_empty()
     }
 
     /// The values whose key matches `element`.
@@ -302,7 +305,8 @@ impl<T> KeyMap<T> {
         let id = element.id().filter(|_| !self.ids.is_empty()).and_then(|id| self.ids.get(id));
         let tag = self.tags.get(&element.name.local);
         let classes = (!self.classes.is_empty()).then(|| element.classes().filter_map(|c| self.classes.get(c)));
-        let keyed = id.into_iter().chain(tag).chain(classes.into_iter().flatten());
+        let attrs = (!self.attrs.is_empty()).then(|| element.attrs.iter().filter_map(|a| self.attrs.get(&a.name.local)));
+        let keyed = id.into_iter().chain(tag).chain(classes.into_iter().flatten()).chain(attrs.into_iter().flatten());
         self.universal.iter().chain(keyed.flatten())
     }
 }
@@ -332,13 +336,16 @@ impl InteractionDeps {
 }
 
 /// The key of one compound selector: its id if it has one, else its
-/// first class, else its tag, else universal. An element matching the
-/// compound matches its key, so the key is a cheap superset test.
+/// first class, else its tag, else the first attribute it asks for, else
+/// universal. An element matching the compound matches its key, so the key
+/// is a cheap superset test.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubjectKey {
     Id(String),
     Class(String),
     Tag(LocalName),
+    /// An element with this attribute, whatever its value.
+    Attr(LocalName),
     Universal,
 }
 
@@ -348,6 +355,7 @@ impl SubjectKey {
             SubjectKey::Id(id) => element.id() == Some(id.as_str()),
             SubjectKey::Class(class) => element.classes().any(|c| c == class),
             SubjectKey::Tag(tag) => element.name.local == *tag,
+            SubjectKey::Attr(name) => element.attr_local(name).is_some(),
             SubjectKey::Universal => true,
         }
     }
@@ -365,6 +373,9 @@ impl SubjectKeys {
             SubjectKey::Tag(tag) => {
                 self.tags.insert(tag);
             }
+            SubjectKey::Attr(name) => {
+                self.attrs.insert(name);
+            }
             SubjectKey::Universal => self.universal = true,
         }
     }
@@ -373,12 +384,13 @@ impl SubjectKeys {
 /// A set of subject keys: the elements to recompute in one subtree walk.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubjectKeys {
-    /// Some subject has no id, class or tag (`.menu:hover *`), so every
+    /// Some subject has no id, class, tag or attribute (`.menu:hover *`), so every
     /// element is a candidate.
     pub universal: bool,
     pub ids: HashSet<String>,
     pub classes: HashSet<String>,
     pub tags: HashSet<LocalName>,
+    pub attrs: HashSet<LocalName>,
 }
 
 impl SubjectKeys {
@@ -388,10 +400,11 @@ impl SubjectKeys {
             || self.tags.contains(&element.name.local)
             || element.id().is_some_and(|id| self.ids.contains(id))
             || element.classes().any(|c| self.classes.contains(c))
+            || (!self.attrs.is_empty() && element.attrs.iter().any(|a| self.attrs.contains(&a.name.local)))
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.universal && self.ids.is_empty() && self.classes.is_empty() && self.tags.is_empty()
+        !self.universal && self.ids.is_empty() && self.classes.is_empty() && self.tags.is_empty() && self.attrs.is_empty()
     }
 
     /// Every element: what a newly inserted subtree needs.
@@ -407,6 +420,7 @@ impl SubjectKeys {
         self.ids.extend(other.ids.iter().cloned());
         self.classes.extend(other.classes.iter().cloned());
         self.tags.extend(other.tags.iter().cloned());
+        self.attrs.extend(other.attrs.iter().cloned());
     }
 }
 

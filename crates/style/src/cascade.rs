@@ -405,10 +405,11 @@ impl<'a> Plan<'a> {
         let Some(e) = self.doc.element(element) else { return };
         self.must.insert(element);
         // A key naming a changed feature counts as matching: the element
-        // may have just lost that class or id.
+        // may have just lost that class, id or attribute.
         let changed_key = |key: &SubjectKey| match key {
             SubjectKey::Class(n) => features.iter().any(|f| matches!(f, Feature::Class(x) if x == n)),
             SubjectKey::Id(n) => features.iter().any(|f| matches!(f, Feature::Id(x) if x == n)),
+            SubjectKey::Attr(n) => features.iter().any(|f| matches!(f, Feature::Attr(x) if **x == **n)),
             _ => false,
         };
         let found = features
@@ -1587,16 +1588,26 @@ fn sibling_scopes(ctx: &ScanCtx, reach: Reach, outside: Option<Reach>) -> Vec<Op
     other_scopes(ctx, reach, outside).into_iter().map(Some).collect()
 }
 
-/// The key of one compound: id, else first class, else tag, else universal.
+/// The key of one compound: id, else first class, else tag, else the first
+/// attribute it asks for, else universal.
 fn compound_key(compound: &[&Component<BrowserSelectors>]) -> SubjectKey {
     let mut id = None;
     let mut class = None;
     let mut tag = None;
+    let mut attr = None;
     for c in compound {
         match c {
             Component::ID(i) => id = Some(i.0.to_string()),
             Component::Class(c) if class.is_none() => class = Some(c.0.to_string()),
             Component::LocalName(ln) => tag = Some(ln.lower_name.0.clone()),
+            // A name with capitals is another one on HTML elements than on
+            // the rest: no key from it (nor from a namespaced one).
+            Component::AttributeInNoNamespaceExists { local_name, local_name_lower } if attr.is_none() && local_name.0 == local_name_lower.0 => {
+                attr = Some(local_name.0.clone());
+            }
+            Component::AttributeInNoNamespace { local_name, .. } if attr.is_none() && !local_name.0.bytes().any(|b| b.is_ascii_uppercase()) => {
+                attr = Some(local_name.0.clone());
+            }
             _ => {}
         }
     }
@@ -1606,6 +1617,8 @@ fn compound_key(compound: &[&Component<BrowserSelectors>]) -> SubjectKey {
         SubjectKey::Class(class)
     } else if let Some(tag) = tag {
         SubjectKey::Tag(tag)
+    } else if let Some(attr) = attr {
+        SubjectKey::Attr(attr)
     } else {
         SubjectKey::Universal
     }
@@ -2456,6 +2469,8 @@ mod tests {
             "p:has(:is(.a + .b .c))", ".b:has(+ :is(.a ~ .c))", "p:has(:not(.a .b))", "i:has(:is(p:first-child .b)) + .c",
             ":has(:nth-child(1 of .a .b)) > .c", "div:has(:is(.a:nth-child(2 of .b) i))", ".c:has(:is(p:empty ~ * .b))", ".a:has(:where(:last-child > .b)) .c",
             "p:has(~ :is(.a .b))", "p:has(:is(.a:not(.b ~ .c) > i))",
+            ":has(> .a [data-k]) [id]:not(:has(.b))", "[data-k]:has(.b) i", "[data-k]:first-child .c", "[data-k]:empty + *", ".a [data-k]",
+            "[data-k=v][id] ~ [class]", ":is([data-k], .a) > [id=x]", ":has([data-k] + .b) > [dir]", "[id]:nth-child(1 of [data-k]) i", "[DATA-K] .b",
         ];
         const TAGS: &[&str] = &["div", "p", "i", "div", "p", "fieldset", "legend", "input", "bdi"];
         struct Rng(u64);
@@ -2702,6 +2717,43 @@ mod tests {
         doc.insert_before(l2, l1);
         assert_eq!(step(&doc, TreeChange { parent: f, inserted: vec![l1], removed: vec![] }), disabled, "and no longer");
     }
+    /// A rule whose compounds name only attributes (YouTube has this one)
+    /// restyles the elements with those, not the page, when something its
+    /// `:has()` looks at changes.
+    #[test]
+    fn attribute_only_compounds_restyle_only_elements_with_the_attribute() {
+        let rows: String = (0..500).map(|i| format!("<p><b>{i}</b></p>")).collect();
+        let mut doc = parse_html(
+            format!("<div id=d dialog>box</div><div id=h><div id=r role=dialog aria-hidden=true data-wide><div><i class=m></i></div></div><u dialog></u>{rows}</div>").as_bytes(),
+        );
+        let mut stylist = Stylist::new();
+        stylist.add_sheet(ua_stylesheet());
+        stylist.add_sheet(Arc::new(Stylesheet::parse(
+            ":has(> [role=\"dialog\"]:not([aria-hidden=\"true\"]) .m) [dialog]:not(:has(.m)) { color: red } \
+             [data-wide] + u { width: 30px }",
+            Origin::Author,
+        )));
+        let vp = Viewport::default();
+        let deps = stylist.interaction_deps();
+        let r = doc.descendants(doc.root()).find(|&n| doc.element(n).is_some_and(|e| e.id() == Some("r"))).expect("r");
+        let u = find(&doc, "u");
+        let mut styles = compute_styles(&doc, &stylist, &vp);
+        let before = styles[u].color;
+        doc.get_mut(r).as_element_mut().expect("r").set_attr("aria-hidden", "false");
+        let change = FeatureChange { element: r, features: vec![Feature::Attr("aria-hidden".to_owned())] };
+        let result = restyle_mutations(&doc, &stylist, &vp, &NO_STATES, &mut styles, &deps, &[change], &[]);
+        assert!(result.styled <= 4, "{} elements restyled", result.styled);
+        assert_ne!(styles[u].color, before, "the rule matches now");
+        // An element that just lost the attribute had it a moment ago.
+        doc.get_mut(r).as_element_mut().expect("r").remove_attr("data-wide");
+        let change = FeatureChange { element: r, features: vec![Feature::Attr("data-wide".to_owned())] };
+        let result = restyle_mutations(&doc, &stylist, &vp, &NO_STATES, &mut styles, &deps, &[change], &[]);
+        assert!(result.moved && result.styled <= 4, "{} elements restyled", result.styled);
+        for (id, s) in compute_styles(&doc, &stylist, &vp).iter() {
+            assert_eq!(**s, *styles[id]);
+        }
+    }
+
     /// `rem` lengths follow the root's font size wherever they are, also
     /// below elements whose own style stays the same; another change of
     /// the root's style recomputes nothing for that.
