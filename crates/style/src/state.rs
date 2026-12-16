@@ -2,7 +2,7 @@
 //! `:focus-within`), and how far a change in it can reach through the
 //! stylesheets, so the tab restyles only what the change can affect.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use browser_dom::{Document, NodeId};
@@ -149,6 +149,14 @@ pub enum Scope {
     /// A `:has()` element as above, but left of a combinator
     /// (`.menu:has(:hover) .item`): the subjects are in its subtree.
     AboveSubtree { has: SubjectKey, subject: SubjectKey },
+    /// A `:has()` element as above, but left of a sibling combinator
+    /// (`.menu:has(:hover) + .item`): the subjects are its later siblings
+    /// and in their subtrees, or in its own.
+    AboveSiblings { has: SubjectKey, subject: SubjectKey },
+    /// The change is to what the `of S` of an `:nth-child()` counts: the
+    /// scope holds as from any of the changed element's siblings, before
+    /// it or after it.
+    Widened(Box<Scope>),
 }
 
 /// One way a state change can alter the style of an element other than
@@ -195,18 +203,108 @@ pub struct InteractionDeps {
     /// For each class, id and attribute a selector tests outside its
     /// subject compound (or inside a `:has()`), what changing it on an
     /// element can affect beyond that element (DOM-change invalidation).
-    pub mutation: std::collections::HashMap<Feature, Vec<MutationRule>>,
-    /// The subjects of selectors that look at an element's siblings or
-    /// its place among them (`+`, `~`, `:first-child`, `:nth-*`,
-    /// `:*-of-type`, …): what inserting or removing a child can restyle
-    /// in the parent's subtree.
-    pub structural: SubjectKeys,
-    /// The subjects of selectors with `:empty`: what a parent gaining its
-    /// first child or losing its last can restyle around it.
+    pub mutation: HashMap<Feature, Vec<MutationRule>>,
+    /// What inserting or removing an element can restyle among its
+    /// siblings and below them.
+    pub structural: StructuralRules,
+    /// The keys of subject compounds with `:empty`: an element that gained
+    /// its first child or lost its last is recomputed when one matches it.
+    /// What its emptiness reaches beyond it is in `mutation`, under
+    /// `EMPTY_FEATURE`.
     pub empty: SubjectKeys,
-    /// Every `:has()`'s scope: a tree change below the element carrying
+    /// Every `:has()`: a tree change below or beside the element carrying
     /// one can change what it matches.
-    pub has: Vec<Scope>,
+    pub has: Vec<HasRule>,
+}
+
+/// The name `:empty` goes by among the features a change can alter (no
+/// attribute has it).
+pub const EMPTY_FEATURE: &str = ":empty";
+
+/// The compounds that look at an element's siblings or its place among
+/// them, by the key of that element, and by which siblings they look at.
+/// The value is what the element's matching differently affects beyond
+/// the element itself (`None`: the compound is the subject's own).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StructuralRules {
+    /// The element just before it (`a + b`'s `b`, `:first-child`).
+    pub next: KeyMap<Option<Scope>>,
+    /// Any element before it (`a ~ b`'s `b`, `:nth-child()`,
+    /// `:first-of-type`).
+    pub later: KeyMap<Option<Scope>>,
+    /// The element just after it (`:last-child`).
+    pub prev: KeyMap<Option<Scope>>,
+    /// Any element after it (`:nth-last-child()`, `:last-of-type`).
+    pub earlier: KeyMap<Option<Scope>>,
+}
+
+impl StructuralRules {
+    pub fn is_empty(&self) -> bool {
+        self.next.is_empty() && self.later.is_empty() && self.prev.is_empty() && self.earlier.is_empty()
+    }
+}
+
+/// One argument of a `:has()`, for tree changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HasRule {
+    pub scope: Scope,
+    /// The argument's rightmost compound, when only descendant and child
+    /// combinators and tests of an element's own are in it: an insertion
+    /// then matters only if it brings an element with this key. `None`
+    /// when any tree change may matter.
+    pub needs: Option<SubjectKey>,
+    /// A sibling combinator is in the argument: the element carrying the
+    /// `:has()` may be a sibling of the inserted or removed one.
+    pub sideways: bool,
+}
+
+/// Values by subject key, found by the element that may match them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyMap<T> {
+    ids: HashMap<String, Vec<T>>,
+    classes: HashMap<String, Vec<T>>,
+    tags: HashMap<LocalName, Vec<T>>,
+    universal: Vec<T>,
+}
+
+impl<T> Default for KeyMap<T> {
+    fn default() -> Self {
+        Self {
+            ids: HashMap::new(),
+            classes: HashMap::new(),
+            tags: HashMap::new(),
+            universal: Vec::new(),
+        }
+    }
+}
+
+impl<T: PartialEq> KeyMap<T> {
+    pub fn insert(&mut self, key: &SubjectKey, value: T) {
+        let list = match key {
+            SubjectKey::Id(id) => self.ids.entry(id.clone()).or_default(),
+            SubjectKey::Class(class) => self.classes.entry(class.clone()).or_default(),
+            SubjectKey::Tag(tag) => self.tags.entry(tag.clone()).or_default(),
+            SubjectKey::Universal => &mut self.universal,
+        };
+        if !list.contains(&value) {
+            list.push(value);
+        }
+    }
+}
+
+impl<T> KeyMap<T> {
+    pub fn is_empty(&self) -> bool {
+        self.universal.is_empty() && self.ids.is_empty() && self.classes.is_empty() && self.tags.is_empty()
+    }
+
+    /// The values whose key matches `element`.
+    pub fn matching<'a>(&'a self, element: &'a browser_dom::Element) -> impl Iterator<Item = &'a T> {
+        let id = element.id().filter(|_| !self.ids.is_empty()).and_then(|id| self.ids.get(id));
+        let tag = self.tags.get(&element.name.local);
+        let classes = (!self.classes.is_empty()).then(|| element.classes().filter_map(|c| self.classes.get(c)));
+        let keyed = id.into_iter().chain(tag).chain(classes.into_iter().flatten());
+        self.universal.iter().chain(keyed.flatten())
+    }
 }
 
 impl InteractionDeps {

@@ -1883,6 +1883,7 @@ impl TabState {
                             browser_script::DomChange::Children {
                                 parent: c,
                                 inserted: doc.children(c).collect(),
+                                removed: vec![browser_style::SiblingGap::default()],
                                 generation: 0,
                             }
                         });

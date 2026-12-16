@@ -1,7 +1,8 @@
 //! The cascade: collect matching declarations per element, order them, and
 //! compute styles for the whole document.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use browser_dom::{Document, NodeId};
@@ -11,7 +12,7 @@ use selectors::context::{
     SelectorCaches,
 };
 use selectors::matching::matches_selector;
-use selectors::parser::{Combinator, Component};
+use selectors::parser::{Combinator, Component, NthSelectorData, NthType, Selector};
 use slotmap::SecondaryMap;
 
 use crate::computed::{ComputedStyle, DeclaredValues, PseudoStyles, Viewport, compute};
@@ -20,7 +21,8 @@ use crate::custom::{expand_pending, resolve_customs};
 use crate::properties::{CustomValue, Declaration, DeclaredValue};
 use crate::selector_impl::{BrowserSelectors, ElementRef, PseudoClass, PseudoElement};
 use crate::state::{
-    ElementStates, Feature, InteractionDeps, MutationRule, NO_STATES, Reach, Scope, StateKind, StateRule, SubjectKey, SubjectKeys,
+    EMPTY_FEATURE, ElementStates, Feature, HasRule, InteractionDeps, MutationRule, NO_STATES, Reach, Scope, StateKind, StateRule,
+    StructuralRules, SubjectKey, SubjectKeys,
 };
 use crate::stylesheet::{Origin, Rule, StyleRule, Stylesheet, parse_declaration_block};
 
@@ -235,8 +237,8 @@ pub fn compute_styles_with(
     let Some(root) = doc.document_element() else {
         return styles;
     };
-    let mut restyler = Restyler::new(doc, stylist, viewport, states, &[]);
-    restyler.restyle_all(root, &mut styles);
+    let mut restyler = Restyler::new(doc, stylist, viewport, states);
+    restyler.walk(root, &mut styles, None);
     styles
 }
 
@@ -281,15 +283,14 @@ pub fn restyle(
     if changed.is_empty() || deps.reach(state) == Reach::None {
         return Restyled::default();
     }
-    let scopes = changed.iter().map(|&e| {
-        let found: Vec<&Scope> = match doc.element(e) {
-            Some(element) => deps.rules_for(state).filter(|r| r.trigger.matches(element)).map(|r| &r.scope).collect(),
-            None => Vec::new(),
-        };
-        (e, found)
-    });
-    let jobs = plan_jobs(doc, scopes.collect(), changed);
-    run_jobs(doc, stylist, viewport, states, styles, changed, &jobs)
+    let mut plan = Plan::new(doc);
+    for &e in changed {
+        plan.must.insert(e);
+        if let Some(element) = doc.element(e) {
+            plan.scopes(e, deps.rules_for(state).filter(|r| r.trigger.matches(element)).map(|r| &r.scope));
+        }
+    }
+    plan.run(stylist, viewport, states, styles)
 }
 
 /// One element's DOM change: the classes, id and attributes that changed
@@ -301,22 +302,50 @@ pub struct FeatureChange {
 }
 
 /// A change to `parent`'s children: some removed, the `inserted` roots
-/// placed (new or moved), or a child's text changed.
+/// placed (new or moved), or a child's text changed (both lists empty).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeChange {
     pub parent: NodeId,
     pub inserted: Vec<NodeId>,
+    /// Where each removed element was. When every child was replaced, one
+    /// empty gap says so: no sibling is left to notice.
+    pub removed: Vec<SiblingGap>,
+}
+
+/// Where an element was taken out: the elements next to it just before.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SiblingGap {
+    pub prev: Option<NodeId>,
+    pub next: Option<NodeId>,
+}
+
+/// The gap `node` leaves when it is taken out of its parent now; `None`
+/// for a node that is no element (no selector counts it) or has no parent.
+pub fn sibling_gap(doc: &Document, node: NodeId) -> Option<SiblingGap> {
+    doc.element(node)?;
+    doc.parent(node)?;
+    let find = |step: &dyn Fn(NodeId) -> Option<NodeId>| {
+        let mut cur = step(node);
+        while let Some(n) = cur.filter(|&n| !doc.get(n).is_element()) {
+            cur = step(n);
+        }
+        cur
+    };
+    Some(SiblingGap {
+        prev: find(&|n| doc.prev_sibling(n)),
+        next: find(&|n| doc.next_sibling(n)),
+    })
 }
 
 /// Recompute, in place, the styles DOM changes to classes, ids and
-/// attributes can affect (Blink's and Gecko's invalidation sets, in their
-/// simplest form): each changed element; for each rule of a changed
-/// feature whose trigger matches the element, the elements its scope
-/// names; and the descendants of any element whose computed style did
-/// change. A `style` attribute change is a change of the element itself.
-/// Tree changes restyle the inserted subtrees whole; in the parent's
-/// subtree the subjects of sibling and position selectors; around the
-/// parent the subjects of `:empty`; and the `:has()` elements above.
+/// attributes can affect: each changed element; for each rule of a
+/// changed feature whose trigger matches the element, the elements its
+/// scope names; and the descendants of any element whose computed style
+/// did change. A `style` attribute change is a change of the element
+/// itself. Tree changes restyle the inserted subtrees whole; the siblings
+/// whose place or neighbours changed, as far as a selector looks at that,
+/// and what those reach; what a parent's emptiness reaches; and the
+/// `:has()` elements above and beside.
 #[allow(clippy::too_many_arguments)]
 pub fn restyle_mutations(
     doc: &Document,
@@ -328,158 +357,346 @@ pub fn restyle_mutations(
     changes: &[FeatureChange],
     trees: &[TreeChange],
 ) -> Restyled {
-    let mut changed: Vec<NodeId> = changes.iter().map(|c| c.element).filter(|&e| doc.element(e).is_some()).collect();
-    let connected = |n: NodeId| doc.contains(n) && doc.is_connected(n);
-    // Walks the tree changes call for, by root.
-    let mut walks: HashMap<NodeId, SubjectKeys> = HashMap::new();
-    let mut has_scopes: Vec<(NodeId, Vec<&Scope>)> = Vec::new();
-    for t in trees.iter().filter(|t| connected(t.parent)) {
-        for &n in &t.inserted {
-            if doc.element(n).is_some() && connected(n) {
-                walks.entry(n).or_default().extend(&SubjectKeys::all());
-                changed.push(n);
-            }
-        }
-        if !deps.structural.is_empty() {
-            walks.entry(t.parent).or_default().extend(&deps.structural);
-        }
-        if !deps.empty.is_empty() {
-            let around = doc.parent(t.parent).filter(|&g| doc.get(g).is_element()).unwrap_or(t.parent);
-            walks.entry(around).or_default().extend(&deps.empty);
-        }
-        if !deps.has.is_empty() && doc.get(t.parent).is_element() {
-            has_scopes.push((t.parent, deps.has.iter().collect()));
+    let mut plan = Plan::new(doc);
+    for c in changes {
+        plan.features(c.element, &c.features, deps);
+        // An element with a `dir` is left out of what an enclosing
+        // `dir=auto` reads: gaining or losing one changes that.
+        if doc.contains(c.element) && c.features.iter().any(|f| matches!(f, Feature::Attr(a) if a == "dir")) {
+            plan.auto_direction(doc.parent(c.element), deps);
         }
     }
-    if changed.is_empty() && walks.is_empty() && has_scopes.is_empty() {
-        return Restyled::default();
+    for t in trees.iter().filter(|t| doc.contains(t.parent) && doc.is_connected(t.parent)) {
+        plan.tree(t, deps);
     }
-    let scopes = changes.iter().filter_map(|c| {
-        let element = doc.element(c.element)?;
+    plan.run(stylist, viewport, states, styles)
+}
+
+/// What an incremental restyle looks at, gathered from the changes first
+/// and then done in one pass that visits no element twice.
+struct Plan<'a> {
+    doc: &'a Document,
+    /// Elements to recompute whatever their key.
+    must: HashSet<NodeId>,
+    /// Elements whose subtree (they included) holds elements to recompute,
+    /// with the keys of those.
+    walks: HashMap<NodeId, SubjectKeys>,
+    /// The same for an element's subtree and its later siblings'.
+    later: HashMap<NodeId, SubjectKeys>,
+}
+
+impl<'a> Plan<'a> {
+    fn new(doc: &'a Document) -> Self {
+        Self {
+            doc,
+            must: HashSet::new(),
+            walks: HashMap::new(),
+            later: HashMap::new(),
+        }
+    }
+
+    /// The parent element, or `n` itself for the root element.
+    fn parent_of(&self, n: NodeId) -> NodeId {
+        self.doc.parent(n).filter(|&p| self.doc.get(p).is_element()).unwrap_or(n)
+    }
+
+    /// `element` changed in `features`: it, and what their rules name.
+    fn features(&mut self, element: NodeId, features: &[Feature], deps: &InteractionDeps) {
+        let Some(e) = self.doc.element(element) else { return };
+        self.must.insert(element);
         // A key naming a changed feature counts as matching: the element
         // may have just lost that class or id.
         let changed_key = |key: &SubjectKey| match key {
-            SubjectKey::Class(n) => c.features.iter().any(|f| matches!(f, Feature::Class(x) if x == n)),
-            SubjectKey::Id(n) => c.features.iter().any(|f| matches!(f, Feature::Id(x) if x == n)),
+            SubjectKey::Class(n) => features.iter().any(|f| matches!(f, Feature::Class(x) if x == n)),
+            SubjectKey::Id(n) => features.iter().any(|f| matches!(f, Feature::Id(x) if x == n)),
             _ => false,
         };
-        let found: Vec<&Scope> = c
-            .features
+        let found = features
             .iter()
             .filter_map(|f| deps.mutation.get(f))
             .flatten()
-            .filter(|r| r.trigger.matches(element) || changed_key(&r.trigger))
-            .map(|r| &r.scope)
-            .collect();
-        Some((c.element, found))
-    });
-    let mut scopes: Vec<(NodeId, Vec<&Scope>)> = scopes.collect();
-    scopes.extend(has_scopes);
-    changed.sort();
-    changed.dedup();
-    let planned = plan_jobs(doc, scopes, &changed);
-    // The tree changes' walks join the planned ones, one walk per root.
-    let mut singles = Vec::new();
-    for (root, keys) in planned {
-        match keys {
-            Some(k) => walks.entry(root).or_default().extend(&k),
-            None => singles.push(root),
+            .filter(|r| r.trigger.matches(e) || changed_key(&r.trigger))
+            .map(|r| &r.scope);
+        self.scopes(element, found);
+    }
+
+    /// The elements `scopes` name, as seen from `e`.
+    fn scopes<'s>(&mut self, e: NodeId, scopes: impl Iterator<Item = &'s Scope>) {
+        // Where the element of a `:has()` with `e` inside can be, found
+        // once for all the scopes that ask.
+        let mut above: Option<Vec<NodeId>> = None;
+        for scope in scopes {
+            match scope {
+                Scope::Subtree(key) => self.walks.entry(e).or_default().insert(key.clone()),
+                Scope::Siblings(key) => self.later.entry(e).or_default().insert(key.clone()),
+                Scope::Above(_) | Scope::AboveSubtree { .. } | Scope::AboveSiblings { .. } => {
+                    let candidates = above.get_or_insert_with(|| ancestors_and_earlier_siblings(self.doc, e));
+                    self.above(candidates, scope, false);
+                }
+                Scope::Widened(inner) => match &**inner {
+                    Scope::Subtree(key) | Scope::Siblings(key) => {
+                        let parent = self.parent_of(e);
+                        self.walks.entry(parent).or_default().insert(key.clone());
+                    }
+                    inner => {
+                        let mut last = e;
+                        while let Some(n) = self.doc.next_sibling(last) {
+                            last = n;
+                        }
+                        let candidates = ancestors_and_earlier_siblings(self.doc, last);
+                        self.above(&candidates, inner, true);
+                    }
+                },
+            }
         }
     }
-    let mut jobs: Vec<(NodeId, Option<SubjectKeys>)> = walks.into_iter().map(|(n, k)| (n, Some(k))).collect();
-    jobs.extend(singles.into_iter().map(|n| (n, None)));
-    jobs.sort_by_key(|(n, _)| depth(doc, *n));
-    run_jobs(doc, stylist, viewport, states, styles, &changed, &jobs)
-}
 
-/// The restyle jobs for changed elements and, per element, the scopes of
-/// the rules it triggers: subtree walks keyed by root (with the keys of
-/// the elements to recompute below it) and elements recomputed on their
-/// own, parents before children.
-fn plan_jobs(doc: &Document, scopes: Vec<(NodeId, Vec<&Scope>)>, changed: &[NodeId]) -> Vec<(NodeId, Option<SubjectKeys>)> {
-    // Subtree walks, keyed by root, with the keys of the elements to
-    // recompute below it; and elements to recompute on their own.
-    let mut walks: HashMap<NodeId, SubjectKeys> = HashMap::new();
-    let mut singles: Vec<NodeId> = Vec::new();
-    let parent_of = |n: NodeId| doc.parent(n).filter(|&p| doc.get(p).is_element()).unwrap_or(n);
-    for (e, found) in scopes {
-        // Where the element of a `:has()` with `e` inside can be: an
-        // ancestor of `e`, or an earlier sibling of `e` or of an ancestor.
-        let mut above: Option<Vec<NodeId>> = None;
-        for scope in found {
+    /// What a `:has()` scope names when its element is among `candidates`;
+    /// `wide` when the subjects are on either side of it.
+    fn above(&mut self, candidates: &[NodeId], scope: &Scope, wide: bool) {
+        let (Scope::Above(has) | Scope::AboveSubtree { has, .. } | Scope::AboveSiblings { has, .. }) = scope else { return };
+        for &c in candidates {
+            if !self.doc.element(c).is_some_and(|e| has.matches(e)) {
+                continue;
+            }
             match scope {
-                Scope::Subtree(key) => walks.entry(e).or_default().insert(key.clone()),
-                Scope::Siblings(key) => walks.entry(parent_of(e)).or_default().insert(key.clone()),
-                Scope::Above(has) | Scope::AboveSubtree { has, .. } => {
-                    let candidates = above.get_or_insert_with(|| ancestors_and_earlier_siblings(doc, e));
-                    for &c in candidates.iter() {
-                        if !doc.element(c).is_some_and(|el| has.matches(el)) {
-                            continue;
-                        }
-                        match scope {
-                            Scope::Above(_) => singles.push(c),
-                            Scope::AboveSubtree { subject, .. } => {
-                                walks.entry(c).or_default().insert(subject.clone());
-                            }
-                            _ => {}
-                        }
-                    }
+                Scope::AboveSubtree { subject, .. } => self.walks.entry(c).or_default().insert(subject.clone()),
+                Scope::AboveSiblings { subject, .. } if wide => {
+                    let parent = self.parent_of(c);
+                    self.walks.entry(parent).or_default().insert(subject.clone());
+                }
+                Scope::AboveSiblings { subject, .. } => self.later.entry(c).or_default().insert(subject.clone()),
+                _ => {
+                    self.must.insert(c);
                 }
             }
         }
     }
-    // A changed element inside a walk is recomputed there (it is in
-    // `must`); the rest are recomputed on their own.
-    for &e in changed {
-        if !walks.keys().any(|&r| r == e || is_inside(doc, e, r)) {
-            singles.push(e);
+
+    /// A change to the children of `t.parent`, which is connected.
+    fn tree(&mut self, t: &TreeChange, deps: &InteractionDeps) {
+        let doc = self.doc;
+        // Inserted subtrees: new to the page, or under another parent.
+        let mut inserted: HashSet<NodeId> = HashSet::new();
+        for &n in &t.inserted {
+            if doc.contains(n) && doc.element(n).is_some() && doc.is_connected(n) {
+                self.walks.entry(n).or_default().universal = true;
+                if doc.parent(n) == Some(t.parent) {
+                    inserted.insert(n);
+                }
+            }
+        }
+        if !deps.structural.is_empty() && (!inserted.is_empty() || !t.removed.is_empty()) {
+            self.siblings(t, &inserted, &deps.structural);
+        }
+        let Some(parent) = doc.element(t.parent) else { return };
+        // `:empty`: it may have changed unless an element that was there
+        // all along keeps the parent non-empty.
+        if !doc.children(t.parent).any(|c| doc.get(c).is_element() && !inserted.contains(&c)) {
+            let feature = Feature::Attr(EMPTY_FEATURE.to_owned());
+            if let Some(rules) = deps.mutation.get(&feature) {
+                self.scopes(t.parent, rules.iter().filter(|r| r.trigger.matches(parent)).map(|r| &r.scope));
+            }
+            if deps.empty.matches(parent) {
+                self.must.insert(t.parent);
+            }
+        }
+        self.has(t, &inserted, deps);
+        // What an element takes from its text or its children without a
+        // selector naming them: the direction of `dir=auto`, and which
+        // legend of a disabled fieldset is the first.
+        self.auto_direction(Some(t.parent), deps);
+        if parent.is_html() && &*parent.name.local == "fieldset" && parent.attr("disabled").is_some() {
+            self.features(t.parent, &[Feature::Attr("disabled".to_owned())], deps);
         }
     }
 
-    // Parents before children, so inherited values are current when a
-    // child is recomputed.
-    let mut jobs: Vec<(NodeId, Option<SubjectKeys>)> = walks.into_iter().map(|(n, k)| (n, Some(k))).collect();
-    singles.sort();
-    singles.dedup();
-    jobs.extend(singles.into_iter().map(|n| (n, None)));
-    jobs.sort_by_key(|(n, _)| depth(doc, *n));
-    jobs
-}
-
-/// Run restyle jobs; the `changed` elements are always recomputed.
-fn run_jobs(
-    doc: &Document,
-    stylist: &Stylist,
-    viewport: &Viewport,
-    states: &ElementStates,
-    styles: &mut StyleMap,
-    changed: &[NodeId],
-    jobs: &[(NodeId, Option<SubjectKeys>)],
-) -> Restyled {
-    let mut must = changed.to_vec();
-    must.sort();
-    must.dedup();
-    let mut restyler = Restyler::new(doc, stylist, viewport, states, &must);
-    let mut result = Restyled::default();
-    for (root, keys) in jobs {
-        let (changed, moved) = restyler.restyle_subtree(*root, styles, keys.as_ref());
-        result.repaint |= changed;
-        result.moved |= moved;
-    }
-    result.styled = restyler.styled;
-    result.changed = std::mem::take(&mut restyler.changed);
-    result
-}
-
-fn is_inside(doc: &Document, node: NodeId, ancestor: NodeId) -> bool {
-    let mut cur = doc.parent(node);
-    while let Some(n) = cur {
-        if n == ancestor {
-            return true;
+    /// The text below `from` changed for the element that takes its
+    /// direction from it, if one does: the nearest from `from` up with a
+    /// `dir` (or a `bdi`), when that is automatic.
+    fn auto_direction(&mut self, from: Option<NodeId>, deps: &InteractionDeps) {
+        let doc = self.doc;
+        let mut cur = from;
+        while let Some(n) = cur
+            && let Some(e) = doc.element(n)
+        {
+            let dir = e.attr("dir");
+            let bdi = e.is_html() && &*e.name.local == "bdi";
+            if dir.is_some() || bdi {
+                if dir.map_or(bdi, |d| d.eq_ignore_ascii_case("auto")) {
+                    self.features(n, &[Feature::Attr("dir".to_owned())], deps);
+                }
+                return;
+            }
+            cur = doc.parent(n);
         }
-        cur = doc.parent(n);
     }
-    false
+
+    /// The children of `t.parent` that were there before and have another
+    /// neighbour or place now, as far as a selector looks at it. An
+    /// element has another one before it exactly when something was
+    /// inserted or taken out right before it, and any change before it
+    /// when one was made anywhere before it; a gap whose neighbour is gone
+    /// too goes on in that neighbour's own gap.
+    fn siblings(&mut self, t: &TreeChange, inserted: &HashSet<NodeId>, rules: &StructuralRules) {
+        let doc = self.doc;
+        let children: Vec<NodeId> = doc.children(t.parent).filter(|&c| doc.get(c).is_element()).collect();
+        let mut pass = |gaps: HashSet<NodeId>, order: &mut dyn Iterator<Item = NodeId>, near: &crate::state::KeyMap<Option<Scope>>, far: &crate::state::KeyMap<Option<Scope>>| {
+            if near.is_empty() && far.is_empty() {
+                return;
+            }
+            let (mut adjacent, mut any) = (false, false);
+            for c in order {
+                if gaps.contains(&c) {
+                    (adjacent, any) = (true, true);
+                }
+                if inserted.contains(&c) {
+                    (adjacent, any) = (true, true);
+                    continue;
+                }
+                let Some(element) = doc.element(c) else { continue };
+                let near = adjacent.then(|| near.matching(element)).into_iter().flatten();
+                let far = any.then(|| far.matching(element)).into_iter().flatten();
+                let mut found: Vec<&Scope> = Vec::new();
+                for scope in near.chain(far) {
+                    match scope {
+                        Some(s) => found.push(s),
+                        None => {
+                            self.must.insert(c);
+                        }
+                    }
+                }
+                self.scopes(c, found.into_iter());
+                adjacent = false;
+            }
+        };
+        let next = t.removed.iter().filter_map(|g| g.next).collect();
+        pass(next, &mut children.iter().copied(), &rules.next, &rules.later);
+        let prev = t.removed.iter().filter_map(|g| g.prev).collect();
+        pass(prev, &mut children.iter().rev().copied(), &rules.prev, &rules.earlier);
+    }
+
+    /// The `:has()` elements a change to the children of `t.parent` can
+    /// make match or not: above it, and among the children for an argument
+    /// with a sibling combinator.
+    fn has(&mut self, t: &TreeChange, inserted: &HashSet<NodeId>, deps: &InteractionDeps) {
+        if deps.has.is_empty() {
+            return;
+        }
+        let doc = self.doc;
+        let brought = |key: &SubjectKey| {
+            inserted.iter().any(|&n| {
+                std::iter::once(n).chain(doc.descendants(n)).any(|d| doc.element(d).is_some_and(|e| key.matches(e)))
+            })
+        };
+        let mut known: Vec<(&SubjectKey, bool)> = Vec::new();
+        let mut above: Option<Vec<NodeId>> = None;
+        let mut beside: Option<Vec<NodeId>> = None;
+        for rule in &deps.has {
+            let matters = !t.removed.is_empty()
+                || match &rule.needs {
+                    None => true,
+                    Some(key) => match known.iter().find(|(k, _)| *k == key) {
+                        Some(&(_, brings)) => brings,
+                        None => {
+                            let brings = brought(key);
+                            known.push((key, brings));
+                            brings
+                        }
+                    },
+                };
+            if !matters {
+                continue;
+            }
+            let (scope, wide) = match &rule.scope {
+                Scope::Widened(inner) => (&**inner, true),
+                scope => (scope, false),
+            };
+            let above = above.get_or_insert_with(|| ancestors_and_earlier_siblings(doc, t.parent));
+            self.above(above, scope, wide);
+            if wide {
+                // The scope may start at any sibling of the parent.
+                let mut last = t.parent;
+                while let Some(n) = doc.next_sibling(last) {
+                    last = n;
+                }
+                let all = ancestors_and_earlier_siblings(doc, last);
+                self.above(&all, scope, true);
+            }
+            if rule.sideways || wide {
+                let beside = beside.get_or_insert_with(|| doc.children(t.parent).filter(|&c| doc.get(c).is_element()).collect());
+                self.above(beside, scope, wide);
+            }
+        }
+    }
+
+    /// Recompute what was gathered: from the top down, each element once.
+    /// Below a walked element the elements with its keys are recomputed;
+    /// below an element whose style changed, every child, since it may
+    /// inherit from it.
+    fn run(self, stylist: &Stylist, viewport: &Viewport, states: &ElementStates, styles: &mut StyleMap) -> Restyled {
+        let doc = self.doc;
+        let mut marks: HashMap<NodeId, Mark> = HashMap::new();
+        for e in self.must {
+            if doc.contains(e) {
+                marks.entry(e).or_default().must = true;
+            }
+        }
+        for (n, keys) in self.walks {
+            marks.entry(n).or_default().keys.push(Rc::new(keys));
+        }
+        // One walk from the earliest of the siblings that asked on, for
+        // all that asked under one parent.
+        let mut later: HashMap<Option<NodeId>, (HashSet<NodeId>, SubjectKeys)> = HashMap::new();
+        for (e, keys) in self.later {
+            let group = later.entry(doc.parent(e)).or_default();
+            group.0.insert(e);
+            group.1.extend(&keys);
+        }
+        for (parent, (from, keys)) in later {
+            let keys = Rc::new(keys);
+            match parent {
+                Some(p) => {
+                    for c in doc.children(p).skip_while(|c| !from.contains(c)).filter(|&c| doc.get(c).is_element()) {
+                        marks.entry(c).or_default().keys.push(keys.clone());
+                    }
+                }
+                None => {
+                    for e in from {
+                        marks.entry(e).or_default().keys.push(keys.clone());
+                    }
+                }
+            }
+        }
+        if marks.is_empty() {
+            return Restyled::default();
+        }
+        let mut tops: Vec<(usize, NodeId)> = marks.keys().map(|&n| (depth(doc, n), n)).collect();
+        tops.sort_unstable();
+        let mut restyler = Restyler::new(doc, stylist, viewport, states);
+        let mut result = Restyled::default();
+        for (_, top) in tops {
+            if marks.get(&top).is_some_and(|m| m.done) {
+                continue;
+            }
+            let (changed, moved) = restyler.walk(top, styles, Some(&mut marks));
+            result.repaint |= changed;
+            result.moved |= moved;
+        }
+        result.styled = restyler.styled;
+        result.changed = std::mem::take(&mut restyler.changed);
+        result
+    }
+}
+
+/// What a `Plan` asks of one element.
+#[derive(Default)]
+struct Mark {
+    must: bool,
+    /// The keys to look for in its subtree (itself included).
+    keys: Vec<Rc<SubjectKeys>>,
+    /// The pass came by.
+    done: bool,
 }
 
 fn depth(doc: &Document, mut n: NodeId) -> usize {
@@ -523,8 +740,6 @@ struct Restyler<'a> {
     viewport: &'a Viewport,
     states: &'a ElementStates,
     initial: Arc<ComputedStyle>,
-    /// Elements whose own state changed: always recomputed. Sorted.
-    must: &'a [NodeId],
     styled: usize,
     /// The elements whose computed style changed.
     changed: Vec<NodeId>,
@@ -536,7 +751,6 @@ impl<'a> Restyler<'a> {
         stylist: &'a Stylist,
         viewport: &'a Viewport,
         states: &'a ElementStates,
-        must: &'a [NodeId],
     ) -> Self {
         let rules = stylist.active_rules(viewport);
         Self {
@@ -557,51 +771,50 @@ impl<'a> Restyler<'a> {
             viewport,
             states,
             initial: Arc::new(ComputedStyle::initial()),
-            must,
             styled: 0,
             changed: Vec::new(),
         }
     }
 
-    /// Style everything under `root`, in pre-order so parents are computed
-    /// before children.
-    fn restyle_all(&mut self, root: NodeId, styles: &mut StyleMap) -> bool {
-        self.walk(root, styles, true, None).0
-    }
-
-    /// Style `root`; below it, recompute the elements whose key is in
-    /// `keys` (none if `keys` is `None`), the elements whose own state
-    /// changed, and every descendant of an element whose style changed
-    /// (it may inherit from it). Returns whether any style changed, and
-    /// whether a layout-affecting value did.
-    fn restyle_subtree(&mut self, root: NodeId, styles: &mut StyleMap, keys: Option<&SubjectKeys>) -> (bool, bool) {
-        match keys {
-            Some(keys) => {
-                let keep = |e: &browser_dom::Element| keys.matches(e);
-                self.walk(root, styles, true, Some(&keep))
-            }
-            None => self.walk(root, styles, false, Some(&|_: &browser_dom::Element| false)),
-        }
-    }
-
-    fn walk(
-        &mut self,
-        root: NodeId,
-        styles: &mut StyleMap,
-        descendants: bool,
-        filter: Option<&dyn Fn(&browser_dom::Element) -> bool>,
-    ) -> (bool, bool) {
+    /// Style `root` and below it, in pre-order so parents are computed
+    /// before children: every element without `marks`; with them, the
+    /// marked elements, those whose key a marked element above them asks
+    /// for, those with no style yet, and every child of an element whose
+    /// style changed. Returns whether any style changed, and whether a
+    /// layout-affecting value did.
+    fn walk(&mut self, root: NodeId, styles: &mut StyleMap, mut marks: Option<&mut HashMap<NodeId, Mark>>) -> (bool, bool) {
         let doc = self.doc;
         let doc_root = doc.document_element();
         let mut changed = false;
         let mut moved = false;
-        // (element, parent's style changed)
-        let mut stack = vec![(root, true)];
-        while let Some((id, forced)) = stack.pop() {
+        // The key sets in force, each linked to the ones above it; 0 is
+        // none.
+        let mut sets: Vec<(Rc<SubjectKeys>, usize)> = Vec::new();
+        // (element, parent's style changed, key sets)
+        let mut stack = vec![(root, false, 0usize)];
+        while let Some((id, forced, mut set)) = stack.pop() {
             let Some(element) = doc.element(id) else { continue };
-            let recompute = forced
-                || self.must.binary_search(&id).is_ok()
-                || filter.is_none_or(|keep| keep(element));
+            let recompute = match &mut marks {
+                None => true,
+                Some(marks) => {
+                    let mut must = forced;
+                    if let Some(mark) = marks.get_mut(&id) {
+                        mark.done = true;
+                        must |= mark.must;
+                        for keys in &mark.keys {
+                            sets.push((keys.clone(), set));
+                            set = sets.len();
+                        }
+                    }
+                    let mut at = set;
+                    while !must && at != 0 {
+                        let (keys, above) = &sets[at - 1];
+                        must = keys.matches(element);
+                        at = *above;
+                    }
+                    must || !styles.contains_key(id)
+                }
+            };
             let mut changed_here = false;
             if recompute {
                 let is_root = Some(id) == doc_root;
@@ -626,12 +839,12 @@ impl<'a> Restyler<'a> {
                     self.changed.push(id);
                 }
             }
-            if descendants || changed_here {
+            if marks.is_none() || set != 0 || changed_here {
                 // `display: none` subtrees still get styles (cheap, and
                 // needed if a later change shows them).
                 let kids: Vec<NodeId> = doc.children(id).filter(|&c| doc.get(c).is_element()).collect();
                 for c in kids.into_iter().rev() {
-                    stack.push((c, changed_here));
+                    stack.push((c, changed_here, set));
                 }
             }
         }
@@ -939,7 +1152,7 @@ pub fn pseudo_element_style(
     let element = doc.element(id)?;
     let style = styles.get(id)?.clone();
     let root_font_size = doc.document_element().filter(|&r| r != id).and_then(|r| styles.get(r)).map(|s| s.font_size);
-    let mut restyler = Restyler::new(doc, stylist, viewport, states, &[]);
+    let mut restyler = Restyler::new(doc, stylist, viewport, states);
     let slot = match which {
         GeneratedPseudo::Marker => 0,
         GeneratedPseudo::Before => 1,
@@ -979,6 +1192,9 @@ impl Stylist {
                             let ctx = ScanCtx {
                                 subject: compound_key(&subject),
                                 has: None,
+                                nth_of: false,
+                                nested: false,
+                                outside: None,
                             };
                             scan_selector(selector.iter_raw_match_order(), Reach::Element, deps, &ctx, None);
                         }
@@ -1014,10 +1230,33 @@ fn is_tree_combinator(c: &Component<BrowserSelectors>) -> bool {
 struct ScanCtx {
     /// Key of the whole selector's subject.
     subject: SubjectKey,
-    /// Inside a `:has()`: the key of the element carrying it, and whether
-    /// that element is the subject (the `:has()` is in the subject
-    /// compound) rather than left of a combinator.
-    has: Option<(SubjectKey, bool)>,
+    /// Inside a `:has()`: the key of the element carrying it, and that
+    /// element's own reach (it is the subject, or left of a combinator).
+    has: Option<(SubjectKey, Reach)>,
+    /// Inside the `of S` of an `:nth-child()`: what matches is counted
+    /// from either side.
+    nth_of: bool,
+    /// In a selector list nested in a `:has()` argument (`:is()`, `:not()`,
+    /// `of S`): its combinators, unlike the argument's own, may lead out of
+    /// the element carrying the `:has()`.
+    nested: bool,
+    /// How they led out so far: the element a compound is about may be
+    /// above that element (`Subtree`), or before it or one above it too
+    /// (`Parent`). `None` while it is surely within.
+    outside: Option<Reach>,
+}
+
+impl ScanCtx {
+    /// For a selector list nested in a compound.
+    fn nest(&self, nth_of: bool, outside: Option<Reach>) -> Self {
+        Self {
+            subject: self.subject.clone(),
+            has: self.has.clone(),
+            nth_of: self.nth_of || nth_of,
+            nested: self.has.is_some(),
+            outside,
+        }
+    }
 }
 
 /// Scan a selector's components in match order (right to left). `reach` is
@@ -1035,6 +1274,7 @@ fn scan_selector<'a>(
     outer: Option<&SubjectKey>,
 ) {
     let components: Vec<&Component<BrowserSelectors>> = components.collect();
+    let mut outside = ctx.outside;
     for (i, compound) in components.split_inclusive(|c| is_tree_combinator(c)).enumerate() {
         let (compound, combinator) = match compound.split_last() {
             Some((last, rest)) if is_tree_combinator(last) => (rest, Some(*last)),
@@ -1087,7 +1327,7 @@ fn scan_selector<'a>(
                                 scope: Scope::Subtree(ctx.subject.clone()),
                             });
                         }
-                        if let Some(scope) = other_scope(ctx, reach) {
+                        for scope in other_scopes(ctx, reach, outside) {
                             add(MutationRule {
                                 trigger: if from_ancestor { SubjectKey::Universal } else { trigger.clone() },
                                 scope,
@@ -1097,12 +1337,13 @@ fn scan_selector<'a>(
                     let Some(state) = state else { continue };
                     let r = deps.reach_mut(state);
                     *r = (*r).max(reach);
-                    let Some(scope) = other_scope(ctx, reach) else { continue };
-                    deps.rules.push(StateRule {
-                        state,
-                        trigger: trigger.clone(),
-                        scope,
-                    });
+                    for scope in other_scopes(ctx, reach, outside) {
+                        deps.rules.push(StateRule {
+                            state,
+                            trigger: trigger.clone(),
+                            scope,
+                        });
+                    }
                 }
                 // Classes, ids and attributes a DOM change can alter.
                 Component::Class(_)
@@ -1120,33 +1361,52 @@ fn scan_selector<'a>(
                         Component::AttributeOther(a) => Feature::Attr(a.local_name_lower.0.to_string()),
                         _ => continue,
                     };
-                    let Some(scope) = other_scope(ctx, reach) else { continue };
-                    let rules = deps.mutation.entry(feature).or_default();
-                    let rule = MutationRule {
-                        trigger: trigger.clone(),
-                        scope,
-                    };
-                    if !rules.contains(&rule) {
-                        rules.push(rule);
+                    for scope in other_scopes(ctx, reach, outside) {
+                        let rules = deps.mutation.entry(feature.clone()).or_default();
+                        let rule = MutationRule {
+                            trigger: trigger.clone(),
+                            scope,
+                        };
+                        if !rules.contains(&rule) {
+                            rules.push(rule);
+                        }
                     }
                 }
                 Component::Is(list) | Component::Where(list) | Component::Negation(list) => {
+                    let inner = ctx.nest(false, outside);
                     for s in list.slice() {
-                        scan_selector(s.iter_raw_match_order(), reach, deps, ctx, Some(&trigger));
+                        scan_selector(s.iter_raw_match_order(), reach, deps, &inner, Some(&trigger));
                     }
                 }
                 // An element's place among its siblings: inserting or
                 // removing a sibling changes it.
-                Component::Nth(_) => deps.structural.insert(ctx.subject.clone()),
+                Component::Nth(data) => structural_rule(deps, data, false, &trigger, ctx, reach, outside),
                 // `:nth-child(… of S)` also counts siblings matching `S`: a
-                // feature `S` tests changing on a sibling counts too.
+                // feature `S` tests changing on a sibling counts too (any
+                // sibling, whatever the compound around asks).
                 Component::NthOf(data) => {
-                    deps.structural.insert(ctx.subject.clone());
+                    structural_rule(deps, data.nth_data(), true, &trigger, ctx, reach, outside);
+                    let inner = ctx.nest(true, outside.map(|r| r.max(Reach::Parent)));
                     for s in data.selectors() {
-                        scan_selector(s.iter_raw_match_order(), reach.max(Reach::Parent), deps, ctx, Some(&trigger));
+                        scan_selector(s.iter_raw_match_order(), reach.max(Reach::Parent), deps, &inner, None);
                     }
                 }
-                Component::Empty => deps.empty.insert(ctx.subject.clone()),
+                Component::Empty => {
+                    let scopes = other_scopes(ctx, reach, outside);
+                    if scopes.is_empty() {
+                        deps.empty.insert(trigger.clone());
+                    }
+                    for scope in scopes {
+                        let rules = deps.mutation.entry(Feature::Attr(EMPTY_FEATURE.to_owned())).or_default();
+                        let rule = MutationRule {
+                            trigger: trigger.clone(),
+                            scope,
+                        };
+                        if !rules.contains(&rule) {
+                            rules.push(rule);
+                        }
+                    }
+                }
                 // `:has()` looks down and sideways from its element, so a
                 // state inside it is on an element below or after that
                 // one. The outermost `:has()` is the one whose element
@@ -1158,21 +1418,27 @@ fn scan_selector<'a>(
                         None => {
                             // A tree change below the `:has()` element can
                             // change what it matches.
-                            let scope = if in_subject {
-                                Scope::Above(trigger.clone())
-                            } else {
-                                Scope::AboveSubtree {
-                                    has: trigger.clone(),
-                                    subject: ctx.subject.clone(),
-                                }
-                            };
-                            if !deps.has.contains(&scope) {
-                                deps.has.push(scope);
-                            }
-                            Some(ScanCtx {
+                            let inner = ScanCtx {
                                 subject: ctx.subject.clone(),
-                                has: Some((trigger.clone(), in_subject)),
-                            })
+                                has: Some((trigger.clone(), reach)),
+                                nth_of: ctx.nth_of,
+                                nested: false,
+                                outside: None,
+                            };
+                            if let Some(scope) = other_scope(&inner, reach) {
+                                for rs in list.iter() {
+                                    let (needs, sideways) = has_argument(&rs.selector);
+                                    let rule = HasRule {
+                                        scope: scope.clone(),
+                                        needs,
+                                        sideways,
+                                    };
+                                    if !deps.has.contains(&rule) {
+                                        deps.has.push(rule);
+                                    }
+                                }
+                            }
+                            Some(inner)
                         }
                     };
                     let inside = if in_subject { Reach::Ancestors } else { Reach::Document };
@@ -1191,35 +1457,128 @@ fn scan_selector<'a>(
         }
         if let Some(Component::Combinator(comb)) = combinator {
             // A sibling combinator: inserting or removing a sibling changes
-            // which elements are adjacent.
-            if matches!(comb, Combinator::NextSibling | Combinator::LaterSibling) {
-                deps.structural.insert(ctx.subject.clone());
+            // which elements are before this one.
+            for scope in sibling_scopes(ctx, reach, outside) {
+                match comb {
+                    Combinator::NextSibling => deps.structural.next.insert(&trigger, scope),
+                    Combinator::LaterSibling => deps.structural.later.insert(&trigger, scope),
+                    _ => {}
+                }
             }
-            reach = reach.max(match comb {
+            let crossed = match comb {
                 Combinator::Child | Combinator::Descendant => Reach::Subtree,
                 Combinator::NextSibling | Combinator::LaterSibling => Reach::Parent,
-                _ => reach,
-            });
+                _ => Reach::None,
+            };
+            reach = reach.max(crossed);
+            if ctx.nested {
+                outside = outside.max(Some(crossed));
+            }
         }
     }
+}
+
+/// Record a compound with a position pseudo-class (`:first-child`,
+/// `:nth-last-of-type()`, …): which siblings it looks at, and what its
+/// element's matching differently affects. With `of_selector` even the first
+/// one counted may be far away.
+fn structural_rule(deps: &mut InteractionDeps, data: &NthSelectorData, of_selector: bool, trigger: &SubjectKey, ctx: &ScanCtx, reach: Reach, outside: Option<Reach>) {
+    let rules = &mut deps.structural;
+    let first = !of_selector && (data.an_plus_b.0, data.an_plus_b.1) == (0, 1);
+    for scope in sibling_scopes(ctx, reach, outside) {
+        match data.ty {
+            NthType::Child if first => rules.next.insert(trigger, scope),
+            NthType::LastChild if first => rules.prev.insert(trigger, scope),
+            NthType::OnlyChild => {
+                rules.next.insert(trigger, scope.clone());
+                rules.prev.insert(trigger, scope);
+            }
+            NthType::Child | NthType::OfType => rules.later.insert(trigger, scope),
+            NthType::LastChild | NthType::LastOfType => rules.earlier.insert(trigger, scope),
+            NthType::OnlyOfType => {
+                rules.later.insert(trigger, scope.clone());
+                rules.earlier.insert(trigger, scope);
+            }
+        }
+    }
+}
+/// What a `:has()` argument needs an insertion to bring for it to matter
+/// (`HasRule::needs`), and whether a sibling combinator is in it.
+fn has_argument(selector: &Selector<BrowserSelectors>) -> (Option<SubjectKey>, bool) {
+    // Whether every test is of the element's own or of its ancestors.
+    fn plain(selector: &Selector<BrowserSelectors>) -> bool {
+        selector.iter_raw_match_order().all(|c| match c {
+            Component::Combinator(Combinator::NextSibling | Combinator::LaterSibling)
+            | Component::Nth(_)
+            | Component::NthOf(_)
+            | Component::Empty
+            | Component::Has(_)
+            | Component::NonTSPseudoClass(PseudoClass::Dir(_) | PseudoClass::Disabled | PseudoClass::Enabled) => false,
+            Component::Is(list) | Component::Where(list) | Component::Negation(list) => list.slice().iter().all(plain),
+            _ => true,
+        })
+    }
+    let sideways = selector
+        .iter_raw_match_order()
+        .any(|c| matches!(c, Component::Combinator(Combinator::NextSibling | Combinator::LaterSibling)));
+    let needs = plain(selector).then(|| {
+        let subject: Vec<&Component<BrowserSelectors>> =
+            selector.iter_raw_match_order().take_while(|c| !is_tree_combinator(c)).collect();
+        compound_key(&subject)
+    });
+    (needs, sideways)
 }
 
 /// Which other elements a change tested by a compound at `reach` can
 /// affect: none when the compound is the subject's own (the changed
 /// element is recomputed anyway), its descendants, its later siblings, or
-/// for one inside a `:has()` the element carrying it (and that element's
-/// subtree when the `:has()` is left of a combinator).
+/// for one inside a `:has()` the element carrying it (and what that
+/// element reaches when the `:has()` is left of a combinator).
 fn other_scope(ctx: &ScanCtx, reach: Reach) -> Option<Scope> {
-    Some(match (&ctx.has, reach) {
-        (Some((has, true)), _) => Scope::Above(has.clone()),
-        (Some((has, false)), _) => Scope::AboveSubtree {
+    let scope = match &ctx.has {
+        Some((has, Reach::None | Reach::Element)) => Scope::Above(has.clone()),
+        Some((has, Reach::Subtree)) => Scope::AboveSubtree {
             has: has.clone(),
             subject: ctx.subject.clone(),
         },
-        (None, Reach::None | Reach::Element) => return None,
-        (None, Reach::Subtree) => Scope::Subtree(ctx.subject.clone()),
-        (None, Reach::Parent | Reach::Ancestors | Reach::Document) => Scope::Siblings(ctx.subject.clone()),
-    })
+        Some((has, _)) => Scope::AboveSiblings {
+            has: has.clone(),
+            subject: ctx.subject.clone(),
+        },
+        None => match reach {
+            Reach::None | Reach::Element => return None,
+            Reach::Subtree => Scope::Subtree(ctx.subject.clone()),
+            Reach::Parent | Reach::Ancestors | Reach::Document => Scope::Siblings(ctx.subject.clone()),
+        },
+    };
+    Some(if ctx.nth_of { Scope::Widened(Box::new(scope)) } else { scope })
+}
+
+/// `other_scope`, and when the compound's element may be outside the one
+/// carrying the `:has()`, what lies that way: that one is below the changed
+/// element or below or among its later siblings, and so is the subject.
+fn other_scopes(ctx: &ScanCtx, reach: Reach, outside: Option<Reach>) -> Vec<Scope> {
+    let down = outside.filter(|&r| r > Reach::Element).map(|r| {
+        let scope = match r {
+            Reach::Subtree => Scope::Subtree(ctx.subject.clone()),
+            _ => Scope::Siblings(ctx.subject.clone()),
+        };
+        if ctx.nth_of { Scope::Widened(Box::new(scope)) } else { scope }
+    });
+    other_scope(ctx, reach).into_iter().chain(down).collect()
+}
+
+/// What an element with other siblings affects, for a compound that looks
+/// at those (`None`: only itself). Within a `:has()` the rule of that
+/// covers it, except for an element that may be outside.
+fn sibling_scopes(ctx: &ScanCtx, reach: Reach, outside: Option<Reach>) -> Vec<Option<Scope>> {
+    if ctx.has.is_none() {
+        return vec![other_scope(ctx, reach)];
+    }
+    if outside.is_none_or(|r| r <= Reach::Element) {
+        return Vec::new();
+    }
+    other_scopes(ctx, reach, outside).into_iter().map(Some).collect()
 }
 
 /// The key of one compound: id, else first class, else tag, else universal.
@@ -1983,8 +2342,14 @@ mod tests {
         let by_id = |doc: &Document, id: &str| doc.descendants(doc.root()).find(|&n| doc.element(n).is_some_and(|e| e.id() == Some(id))).expect(id);
         // One change: apply `f`, report the parent and the inserted roots.
         let mut step = |doc: &mut Document, what: &str, f: &dyn Fn(&mut Document) -> (NodeId, Vec<NodeId>)| {
+            // Where every element is before: a removed one leaves a gap.
+            let gaps: Vec<(NodeId, NodeId, SiblingGap)> = doc
+                .descendants(doc.root())
+                .filter_map(|n| Some((n, doc.parent(n)?, sibling_gap(doc, n)?)))
+                .collect();
             let (parent, inserted) = f(doc);
-            let r = restyle_mutations(doc, &stylist, &vp, &states, &mut styles, &deps, &[], &[TreeChange { parent, inserted }]);
+            let removed = gaps.iter().filter(|(n, p, _)| *p == parent && doc.parent(*n) != Some(parent)).map(|g| g.2).collect();
+            let r = restyle_mutations(doc, &stylist, &vp, &states, &mut styles, &deps, &[], &[TreeChange { parent, inserted, removed }]);
             let full = compute_styles(doc, &stylist, &vp);
             for (id, s) in full.iter() {
                 assert_eq!(**s, *styles[id], "{what}: element {id:?}");
@@ -2042,6 +2407,7 @@ mod tests {
         });
         // A move is a removal from one parent and an insertion under another.
         let (red, blue, mover) = (by_id(&doc, "red"), by_id(&doc, "blue"), by_id(&doc, "mover"));
+        let gap = sibling_gap(&doc, mover).expect("gap");
         doc.detach(mover);
         doc.append_child(blue, mover);
         let r = restyle_mutations(
@@ -2052,13 +2418,332 @@ mod tests {
             &mut styles,
             &deps,
             &[],
-            &[TreeChange { parent: red, inserted: vec![] }, TreeChange { parent: blue, inserted: vec![mover] }],
+            &[
+                TreeChange { parent: red, inserted: vec![], removed: vec![gap] },
+                TreeChange { parent: blue, inserted: vec![mover], removed: vec![] },
+            ],
         );
         let full = compute_styles(&doc, &stylist, &vp);
         for (id, s) in full.iter() {
             assert_eq!(**s, *styles[id], "move: element {id:?}");
         }
         assert!(r.repaint);
+    }
+
+    /// Random DOM changes, one to four per restyle, under selectors of
+    /// every kind that looks at siblings, places, emptiness, descendants
+    /// and inherited state: every element ends with the style a full
+    /// restyle gives it.
+    #[test]
+    fn random_changes_restyle_as_a_full_restyle_does() {
+        const SELECTORS: &[&str] = &[
+            ".a + .b", ".a ~ .c", "* + p", "p + p + p", ".a + * .b", ".b ~ p > i", "p:first-child", "*:last-child", ".c:only-child",
+            "i:first-of-type", "p:last-of-type", ".a:only-of-type", "*:nth-child(2n+1)", ".b:nth-child(3)", "p:nth-last-child(2)",
+            "i:nth-last-of-type(2n)", ":nth-child(2 of .a)", "p:nth-last-child(1 of .b)", ":nth-child(1 of .a + .b) i",
+            ":nth-child(1 of :has(i)) .c", "p:empty", ".a:empty + *", "div:empty ~ .c i", ":not(:empty) > .b", "p:first-child .c",
+            "div:last-child + p", "p:nth-child(2) ~ i", ":is(.a, p):first-child > *", ":not(:first-child) > .a", ":is(.a + .b) .c",
+            "div:has(.a)", "div:has(> .b)", "p:has(+ .c)", ".a:has(~ i)", "div:has(> p:first-child) .c", "p:has(i:empty)",
+            ".c:has(.a + .b)", "div:has(.a) .b", ".a:has(.b) + .c", ".b:has(i) ~ p .a", "div:not(:has(p))", "p:has(+ p:last-child)",
+            ".a:has(~ :nth-child(3))", "div:has(:not(.a))", "p:has(:is(.a .b))", ":has(> :nth-child(1 of .c)) > i", "#x + *", "#y .a",
+            "[data-k] ~ p", "p[data-k=v] .b", "div:dir(rtl) > p", "input:disabled + i", "fieldset :enabled", ":where(.a) .b:first-child",
+            "div > :nth-child(n+2)", ".c:nth-of-type(2) .a", ":has(> .a):has(> .b)", ".a:not(.b ~ .a)", "i::before",
+            "p:has(:is(.a + .b .c))", ".b:has(+ :is(.a ~ .c))", "p:has(:not(.a .b))", "i:has(:is(p:first-child .b)) + .c",
+            ":has(:nth-child(1 of .a .b)) > .c", "div:has(:is(.a:nth-child(2 of .b) i))", ".c:has(:is(p:empty ~ * .b))", ".a:has(:where(:last-child > .b)) .c",
+            "p:has(~ :is(.a .b))", "p:has(:is(.a:not(.b ~ .c) > i))",
+        ];
+        const TAGS: &[&str] = &["div", "p", "i", "div", "p", "fieldset", "legend", "input", "bdi"];
+        struct Rng(u64);
+        impl Rng {
+            fn below(&mut self, n: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 >> 11) as usize % n
+            }
+        }
+        fn attrs(doc: &mut Document, id: NodeId, rng: &mut Rng) {
+            let e = doc.get_mut(id).as_element_mut().expect("element");
+            let classes: Vec<&str> = ["a", "b", "c"].into_iter().filter(|_| rng.below(3) == 0).collect();
+            e.set_attr("class", &classes.join(" "));
+            if rng.below(8) == 0 {
+                e.set_attr("dir", ["auto", "rtl", "ltr"][rng.below(3)]);
+            }
+            if &*e.name.local == "fieldset" && rng.below(2) == 0 {
+                e.set_attr("disabled", "");
+            }
+        }
+        fn grow(doc: &mut Document, rng: &mut Rng, depth: usize) -> NodeId {
+            let el = doc.create_html_element(TAGS[rng.below(TAGS.len())]);
+            attrs(doc, el, rng);
+            if depth > 0 && doc.element(el).is_some_and(|e| &*e.name.local != "input") {
+                for _ in 0..rng.below(4) {
+                    let child = if rng.below(4) == 0 {
+                        doc.create_text(["x", "\u{5d0}", ""][rng.below(3)])
+                    } else {
+                        grow(doc, rng, depth - 1)
+                    };
+                    doc.append_child(el, child);
+                }
+            }
+            el
+        }
+        // Each selector sets a property of its own kind: a value that is
+        // inherited for some, so a miss shows below too.
+        for s in SELECTORS {
+            assert!(crate::selector_impl::parse_selector_list(s).is_some(), "{s} does not parse");
+        }
+        let vp = Viewport::default();
+        let states = ElementStates::default();
+        let mut restyled = 0;
+        let mut elements = 0;
+        for seed in 1..=240u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            // All the selectors in some rounds, a few in others: many at
+            // once would cover for one another's misses.
+            let mut css = String::new();
+            for (i, s) in SELECTORS.iter().enumerate() {
+                if seed % 4 == 0 || rng.below(8) == 0 {
+                    css += &format!("{s} {{ --v{i}: {i}; {}: {}px }} ", ["margin-top", "letter-spacing", "padding-left"][i % 3], i + 1);
+                }
+            }
+            let mut stylist = Stylist::new();
+            stylist.add_sheet(ua_stylesheet());
+            stylist.add_sheet(Arc::new(Stylesheet::parse(&css, Origin::Author)));
+            let deps = stylist.interaction_deps();
+            let mut doc = parse_html(b"<body></body>");
+            let body = doc.body().expect("body");
+            for _ in 0..4 {
+                let n = grow(&mut doc, &mut rng, 3);
+                doc.append_child(body, n);
+            }
+            let mut styles = compute_styles(&doc, &stylist, &vp);
+            for round in 0..25 {
+                let mut changes: Vec<FeatureChange> = Vec::new();
+                let mut trees: Vec<TreeChange> = Vec::new();
+                let mut log = String::new();
+                for _ in 0..1 + rng.below(4) {
+                    let live: Vec<NodeId> = doc.descendants(body).filter(|&n| doc.element(n).is_some()).collect();
+                    let pick = |rng: &mut Rng| if live.is_empty() { body } else { live[rng.below(live.len())] };
+                    let target = pick(&mut rng);
+                    let op = rng.below(10);
+                    log += &format!("{op} ");
+                    match op {
+                        // Insert a new subtree, at any place.
+                        0 | 1 => {
+                            let n = grow(&mut doc, &mut rng, 2);
+                            let parent = if rng.below(4) == 0 { body } else { target };
+                            match doc.children(parent).nth(rng.below(4)) {
+                                Some(before) => doc.insert_before(before, n),
+                                None => doc.append_child(parent, n),
+                            }
+                            trees.push(TreeChange { parent, inserted: vec![n], removed: vec![] });
+                        }
+                        // Remove.
+                        2 | 3 if target != body => {
+                            let parent = doc.parent(target).expect("parent");
+                            let gap = sibling_gap(&doc, target).expect("gap");
+                            doc.detach(target);
+                            trees.push(TreeChange { parent, inserted: vec![], removed: vec![gap] });
+                        }
+                        // Move, perhaps within its parent.
+                        4 if target != body => {
+                            let to = if rng.below(2) == 0 { doc.parent(target).expect("parent") } else { pick(&mut rng) };
+                            if to == target || doc.ancestors(to).any(|a| a == target) {
+                                continue;
+                            }
+                            let from = doc.parent(target).expect("parent");
+                            let gap = sibling_gap(&doc, target).expect("gap");
+                            doc.detach(target);
+                            match doc.children(to).nth(rng.below(4)) {
+                                Some(before) => doc.insert_before(before, target),
+                                None => doc.append_child(to, target),
+                            }
+                            trees.push(TreeChange { parent: from, inserted: vec![], removed: vec![gap] });
+                            trees.push(TreeChange { parent: to, inserted: vec![target], removed: vec![] });
+                        }
+                        // Replace every child.
+                        5 => {
+                            for c in doc.children(target).collect::<Vec<_>>() {
+                                doc.detach(c);
+                            }
+                            let mut inserted = Vec::new();
+                            for _ in 0..rng.below(3) {
+                                let n = if rng.below(2) == 0 { doc.create_text("t") } else { grow(&mut doc, &mut rng, 1) };
+                                doc.append_child(target, n);
+                                inserted.push(n);
+                            }
+                            trees.push(TreeChange { parent: target, inserted, removed: vec![SiblingGap::default()] });
+                        }
+                        // Text: put in, or changed where it is.
+                        6 => {
+                            let text = ["", "y", "\u{5d0}"][rng.below(3)];
+                            let old = doc.children(target).find(|&c| doc.get(c).as_text().is_some());
+                            match old {
+                                Some(n) => {
+                                    if let browser_dom::NodeKind::Text(t) = &mut doc.get_mut(n).kind {
+                                        *t = text.into();
+                                    }
+                                    trees.push(TreeChange { parent: target, inserted: vec![], removed: vec![] });
+                                }
+                                None => {
+                                    let n = doc.create_text(text);
+                                    doc.append_child(target, n);
+                                    trees.push(TreeChange { parent: target, inserted: vec![n], removed: vec![] });
+                                }
+                            }
+                        }
+                        // An attribute.
+                        _ => {
+                            let name = ["class", "class", "class", "id", "data-k", "disabled", "dir"][rng.below(7)];
+                            let value = match name {
+                                "class" => ["a", "b", "c", "a b", "", "b c"][rng.below(6)],
+                                "id" => ["x", "y", "z"][rng.below(3)],
+                                "dir" => ["rtl", "auto", "ltr"][rng.below(3)],
+                                _ => "v",
+                            };
+                            let e = doc.get_mut(target).as_element_mut().expect("element");
+                            let old = e.attr(name).unwrap_or("").to_owned();
+                            if rng.below(3) == 0 { e.remove_attr(name) } else { e.set_attr(name, value) }
+                            let new = doc.element(target).and_then(|e| e.attr(name)).unwrap_or("").to_owned();
+                            let mut features = vec![Feature::Attr(name.to_owned())];
+                            for v in [&old, &new] {
+                                match name {
+                                    "class" => features.extend(v.split_ascii_whitespace().map(|c| Feature::Class(c.to_owned()))),
+                                    "id" => features.push(Feature::Id(v.clone())),
+                                    _ => {}
+                                }
+                            }
+                            changes.push(FeatureChange { element: target, features });
+                        }
+                    }
+                }
+                // As the change log hands them over: one entry a parent.
+                let mut merged: Vec<TreeChange> = Vec::new();
+                for t in trees {
+                    match merged.iter_mut().find(|m| m.parent == t.parent) {
+                        Some(m) => {
+                            m.inserted.extend(t.inserted);
+                            m.removed.extend(t.removed);
+                        }
+                        None => merged.push(t),
+                    }
+                }
+                let before = styles.clone();
+                let r = restyle_mutations(&doc, &stylist, &vp, &states, &mut styles, &deps, &changes, &merged);
+                let full = compute_styles(&doc, &stylist, &vp);
+                // All the selectors at once leave little on so small a page
+                // untouched: what a change costs shows with a few.
+                if seed % 4 != 0 {
+                    restyled += r.styled;
+                    elements += full.len();
+                }
+                for (id, s) in full.iter() {
+                    let mine = styles.get(id);
+                    let wrong: Vec<&str> = SELECTORS
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| {
+                            let key = format!("--v{i}");
+                            mine.map(|m| format!("{:?}", m.custom.0.get(key.as_str()))) != Some(format!("{:?}", s.custom.0.get(key.as_str())))
+                        })
+                        .map(|(_, s)| *s)
+                        .collect();
+                    assert!(
+                        mine.is_some_and(|m| **m == **s),
+                        "seed {seed} round {round} ops {log}: {:?} differs from a full restyle; selectors {wrong:?}\n{css}",
+                        doc.element(id).map(|e| (&*e.name.local, e.attr("class"))),
+                    );
+                    // What changed is told, for the boxes and the paint.
+                    if before.get(id).is_none_or(|b| **b != **s) {
+                        assert!(r.repaint && r.changed.contains(&id), "seed {seed} round {round}: a change not reported");
+                        assert!(r.moved || before.get(id).is_some_and(|b| !b.layout_differs(s)), "seed {seed} round {round}: a move not reported");
+                    }
+                }
+                let mut seen = r.changed.clone();
+                seen.sort();
+                seen.dedup();
+                assert_eq!(seen.len(), r.changed.len(), "seed {seed} round {round}: an element restyled twice");
+            }
+        }
+        assert!(restyled * 2 < elements, "{restyled} of {elements} recomputed: hardly incremental");
+    }
+
+    /// Controls in the first legend of a disabled fieldset stay enabled:
+    /// taking that legend out, or putting one before it, changes which.
+    #[test]
+    fn a_disabled_fieldset_gaining_or_losing_its_first_legend_restyles_the_controls() {
+        let mut doc = parse_html(b"<fieldset id=f disabled><legend id=l1><input id=a></legend><legend id=l2><input id=b></legend></fieldset>");
+        let mut stylist = Stylist::new();
+        stylist.add_sheet(ua_stylesheet());
+        stylist.add_sheet(Arc::new(Stylesheet::parse("input { color: green } input:disabled { color: red }", Origin::Author)));
+        let vp = Viewport::default();
+        let states = ElementStates::default();
+        let deps = stylist.interaction_deps();
+        let by_id = |doc: &Document, id: &str| doc.descendants(doc.root()).find(|&n| doc.element(n).is_some_and(|e| e.id() == Some(id))).expect(id);
+        let (f, l1, l2, b) = (by_id(&doc, "f"), by_id(&doc, "l1"), by_id(&doc, "l2"), by_id(&doc, "b"));
+        let mut styles = compute_styles(&doc, &stylist, &vp);
+        let disabled = styles[b].color;
+        let mut step = |doc: &Document, t: TreeChange| {
+            restyle_mutations(doc, &stylist, &vp, &states, &mut styles, &deps, &[], &[t]);
+            for (id, s) in compute_styles(doc, &stylist, &vp).iter() {
+                assert_eq!(**s, *styles[id]);
+            }
+            styles[b].color
+        };
+        let gap = sibling_gap(&doc, l1).expect("gap");
+        doc.detach(l1);
+        assert_ne!(step(&doc, TreeChange { parent: f, inserted: vec![], removed: vec![gap] }), disabled, "b is in the first legend now");
+        doc.insert_before(l2, l1);
+        assert_eq!(step(&doc, TreeChange { parent: f, inserted: vec![l1], removed: vec![] }), disabled, "and no longer");
+    }
+    /// One line added to a large page restyles that line and what can
+    /// notice it, not the page, whatever position selectors are about.
+    #[test]
+    fn a_change_in_a_large_page_restyles_few_elements() {
+        let rows: String = (0..1000).map(|i| format!("<div class=r><b>{i}</b><i></i></div>")).collect();
+        let mut doc = parse_html(format!("<div id=page><div id=list>{rows}</div><div id=slot><p>first</p></div></div>").as_bytes());
+        let mut stylist = Stylist::new();
+        stylist.add_sheet(ua_stylesheet());
+        stylist.add_sheet(Arc::new(Stylesheet::parse(
+            "*:empty { min-width: 1px } .r > * + * { margin-top: 1px } *:first-child { min-height: 1px } *:last-child { color: red } \
+             #page:has(.never) * { color: blue }",
+            Origin::Author,
+        )));
+        let vp = Viewport::default();
+        let states = ElementStates::default();
+        let deps = stylist.interaction_deps();
+        let mut styles = compute_styles(&doc, &stylist, &vp);
+        let by_id = |doc: &Document, id: &str| doc.descendants(doc.root()).find(|&n| doc.element(n).is_some_and(|e| e.id() == Some(id))).expect(id);
+        let mut step = |doc: &Document, t: TreeChange, most: usize| {
+            let r = restyle_mutations(doc, &stylist, &vp, &states, &mut styles, &deps, &[], &[t]);
+            for (id, s) in compute_styles(doc, &stylist, &vp).iter() {
+                assert_eq!(**s, *styles[id]);
+            }
+            assert!(r.styled <= most, "recomputed {} elements", r.styled);
+        };
+        for parent in ["slot", "page", "list"] {
+            let parent = by_id(&doc, parent);
+            let n = doc.create_html_element("p");
+            doc.append_child(parent, n);
+            // The new one, the last child before it, and what inherits
+            // from that (a row's two).
+            let most = if doc.element(parent).and_then(|e| e.id()) == Some("page") { 4 } else { 5 };
+            step(&doc, TreeChange { parent, inserted: vec![n], removed: vec![] }, most);
+            let gap = sibling_gap(&doc, n).expect("gap");
+            doc.detach(n);
+            // A removal may have taken the `:has()`'s element along: its
+            // rule is asked again only for the page's own subtree.
+            let r = restyle_mutations(&doc, &stylist, &vp, &states, &mut compute_styles(&doc, &stylist, &vp), &InteractionDeps { has: vec![], ..deps.clone() }, &[], &[TreeChange {
+                parent,
+                inserted: vec![],
+                removed: vec![gap],
+            }]);
+            assert!(r.styled <= 4, "recomputed {} elements", r.styled);
+            step(&doc, TreeChange { parent, inserted: vec![], removed: vec![gap] }, usize::MAX);
+        }
+        // A text change is no sibling's business.
+        let slot = by_id(&doc, "slot");
+        step(&doc, TreeChange { parent: slot, inserted: vec![], removed: vec![] }, 0);
     }
 
     #[test]

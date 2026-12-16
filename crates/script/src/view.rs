@@ -142,7 +142,7 @@ pub fn feature_changes(doc: &Document, changes: &[DomChange], since: Option<u64>
                 }
                 continue;
             }
-            DomChange::Children { parent, inserted, .. } => {
+            DomChange::Children { parent, inserted, removed, .. } => {
                 if !doc.contains(*parent) {
                     continue;
                 }
@@ -154,8 +154,15 @@ pub fn feature_changes(doc: &Document, changes: &[DomChange], since: Option<u64>
                 }
                 delta.layout = true;
                 match delta.trees.iter_mut().find(|t| t.parent == *parent) {
-                    Some(t) => t.inserted.extend(inserted),
-                    None => delta.trees.push(TreeChange { parent: *parent, inserted }),
+                    Some(t) => {
+                        t.inserted.extend(inserted);
+                        t.removed.extend(removed);
+                    }
+                    None => delta.trees.push(TreeChange {
+                        parent: *parent,
+                        inserted,
+                        removed: removed.clone(),
+                    }),
                 }
                 continue;
             }

@@ -35,7 +35,7 @@ use boa_engine::{
 };
 use boa_gc::{Finalize, Trace};
 use browser_dom::{Document, NodeId, NodeKind, TreeMutation};
-use browser_style::ElementStates;
+use browser_style::{ElementStates, SiblingGap, sibling_gap};
 use browser_style::selector_impl::{Selectors, element_matches, parse_selector_list, query_selector};
 
 use crate::{
@@ -196,8 +196,9 @@ pub enum DomChange {
     Attr { element: NodeId, name: String, old: Option<String>, generation: u64 },
     /// `parent`'s children changed: nodes removed, the `inserted` ones
     /// placed (new or moved here, fragments already unpacked), or the text
-    /// of a child text node changed.
-    Children { parent: NodeId, inserted: Vec<NodeId>, generation: u64 },
+    /// of a child text node changed. `removed` is where the elements taken
+    /// out were (one empty gap when every child was replaced).
+    Children { parent: NodeId, inserted: Vec<NodeId>, removed: Vec<SiblingGap>, generation: u64 },
     /// Any other change to the tree.
     Tree { generation: u64 },
     /// `parent`'s children changed and a `<style>`, `<link>` or `<base>`
@@ -268,8 +269,9 @@ impl Dom {
     }
 
     /// A script changed the children of `parent` (which is connected):
-    /// removed some, placed `inserted`, or changed a child's text.
-    pub(crate) fn note_children(&mut self, parent: NodeId, inserted: Vec<NodeId>) {
+    /// removed some, placed `inserted`, or changed a child's text;
+    /// `removed` as in `DomChange::Children`.
+    pub(crate) fn note_children(&mut self, parent: NodeId, inserted: Vec<NodeId>, removed: Vec<SiblingGap>) {
         self.mutated = true;
         if self.changes.len() >= CHANGE_LOG_LIMIT {
             self.note_tree();
@@ -278,6 +280,7 @@ impl Dom {
         self.changes.push(DomChange::Children {
             parent,
             inserted,
+            removed,
             generation: self.generation,
         });
     }
@@ -2107,7 +2110,7 @@ pub(crate) fn string_replace_all(dom: &mut Dom, id: NodeId, text: &str) {
             dom.note_sheet_children(id);
         } else {
             let inserted = dom.doc.children(id).collect();
-            dom.note_children(id, inserted);
+            dom.note_children(id, inserted, vec![SiblingGap::default()]);
         }
     }
 }
@@ -2217,19 +2220,21 @@ fn set_prop(this: &JsValue, args: &[JsValue], prop: &SetProp, context: &mut Cont
     let connected = dom.doc.is_connected(id);
     let is_element = dom.doc.get(id).is_element();
     let mut attr_change = None;
-    let mut children_change: Option<(NodeId, Vec<NodeId>)> = None;
+    let mut children_change: Option<TreeEdit> = None;
     match prop {
         SetProp::TextContent if is_element => {
             let held = holds_sheet(&dom.doc, &dom.doc.children(id).collect::<Vec<_>>());
             replace_children_with_text(&mut dom, id, &text);
-            children_change = (!held).then(|| (id, dom.doc.children(id).collect()));
+            children_change = (!held).then(|| (id, dom.doc.children(id).collect(), vec![SiblingGap::default()]));
         }
         SetProp::InnerHtml if is_element => {
             let held = holds_sheet(&dom.doc, &dom.doc.children(id).collect::<Vec<_>>());
             replace_children_with_html(&mut dom, id, &text);
             // A template's contents are not in the tree.
             let template = dom.doc.get(id).as_element().is_some_and(|e| e.template_contents.is_some());
-            children_change = (!held).then(|| (id, if template { Vec::new() } else { dom.doc.children(id).collect() }));
+            children_change = (!held).then(|| {
+                if template { (id, Vec::new(), Vec::new()) } else { (id, dom.doc.children(id).collect(), vec![SiblingGap::default()]) }
+            });
         }
         SetProp::InnerHtml => return Ok(JsValue::undefined()),
         SetProp::TextContent | SetProp::NodeValue | SetProp::Data => {
@@ -2244,7 +2249,7 @@ fn set_prop(this: &JsValue, args: &[JsValue], prop: &SetProp, context: &mut Cont
                 dom.doc.log_mutation(TreeMutation::CharacterData { node: id, old });
             }
             set_data(&mut dom.doc, id, text);
-            children_change = dom.doc.parent(id).map(|p| (p, Vec::new()));
+            children_change = dom.doc.parent(id).map(|p| (p, Vec::new(), Vec::new()));
         }
         SetProp::Id | SetProp::ClassName => {
             let name = if matches!(prop, SetProp::Id) { "id" } else { "class" };
@@ -2259,7 +2264,7 @@ fn set_prop(this: &JsValue, args: &[JsValue], prop: &SetProp, context: &mut Cont
     if connected {
         match (attr_change, children_change) {
             (Some((name, old)), _) => dom.note_attr(id, name, old),
-            (None, Some((parent, inserted))) => dom.note_children(parent, inserted),
+            (None, Some((parent, inserted, removed))) => dom.note_children(parent, inserted, removed),
             // A sheet among the children replaced.
             (None, None) if is_element && matches!(prop, SetProp::TextContent | SetProp::InnerHtml) => dom.note_sheet_children(id),
             (None, None) => dom.note_tree(),
@@ -2642,10 +2647,18 @@ fn holds_sheet(doc: &Document, nodes: &[NodeId]) -> bool {
     })
 }
 
+/// A parent whose children changed, what was placed under it, and where
+/// the elements that left it were.
+type TreeEdit = (NodeId, Vec<NodeId>, Vec<SiblingGap>);
+
+/// The roots an insertion places, and the parents they leave with where
+/// they were there.
+type Placing = (Vec<NodeId>, Vec<(NodeId, Vec<SiblingGap>)>);
+
 /// What inserting `nodes` will place, read before the insertion: the
 /// roots (a fragment's children instead of the fragment) and the parents
 /// they leave (moved nodes), for the change log.
-fn placing(doc: &Document, nodes: &[NodeId]) -> (Vec<NodeId>, Vec<NodeId>) {
+fn placing(doc: &Document, nodes: &[NodeId]) -> Placing {
     let mut roots = Vec::new();
     for &n in nodes {
         if matches!(doc.get(n).kind, NodeKind::DocumentFragment) {
@@ -2654,17 +2667,18 @@ fn placing(doc: &Document, nodes: &[NodeId]) -> (Vec<NodeId>, Vec<NodeId>) {
             roots.push(n);
         }
     }
-    let mut olds: Vec<NodeId> = Vec::new();
+    let mut olds: Vec<(NodeId, Vec<SiblingGap>)> = Vec::new();
     for &r in &roots {
-        if let Some(p) = doc.parent(r)
-            && !olds.contains(&p)
-        {
-            olds.push(p);
+        if let Some(p) = doc.parent(r) {
+            let gap = sibling_gap(doc, r);
+            match olds.iter_mut().find(|(q, _)| *q == p) {
+                Some((_, gaps)) => gaps.extend(gap),
+                None => olds.push((p, gap.into_iter().collect())),
+            }
         }
     }
     (roots, olds)
 }
-
 /// The first sibling after `id` (or before, when `backwards`) that is
 /// not among `nodes`: where `after`/`before` insert so a node listed
 /// among its own arguments does not anchor the insertion.
@@ -2858,11 +2872,12 @@ fn mutate(
     let mut attr_record: Option<(String, Option<String>)> = None;
     // The parents whose children changed and what was placed under each;
     // a removed stylesheet makes it a plain tree change.
-    let mut tree_changes: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
+    let mut tree_changes: Vec<TreeEdit> = Vec::new();
     let mut sheet_removed = false;
-    let placed = |tree_changes: &mut Vec<(NodeId, Vec<NodeId>)>, parent: NodeId, (roots, olds): (Vec<NodeId>, Vec<NodeId>)| {
-        tree_changes.extend(olds.into_iter().map(|p| (p, Vec::new())));
-        tree_changes.push((parent, roots));
+    // `gone`: where the elements the insertion replaces were.
+    let placed = |tree_changes: &mut Vec<TreeEdit>, parent: NodeId, (roots, olds): Placing, gone: Vec<SiblingGap>| {
+        tree_changes.extend(olds.into_iter().map(|(p, gaps)| (p, Vec::new(), gaps)));
+        tree_changes.push((parent, roots, gone));
     };
     let out = match method {
         AppendChild | InsertBefore => {
@@ -2873,7 +2888,7 @@ fn mutate(
             };
             let placing = placing(&dom.doc, &[child]);
             connected |= insert_node(&mut dom.doc, id, child, reference)?;
-            placed(&mut tree_changes, id, placing);
+            placed(&mut tree_changes, id, placing, Vec::new());
             Out::Node(Some(child))
         }
         ReplaceChild => {
@@ -2888,8 +2903,9 @@ fn mutate(
             let reference = viable_sibling(&dom.doc, old, &[new], false);
             let placing = placing(&dom.doc, &[new]);
             sheet_removed |= holds_sheet(&dom.doc, &[old]);
+            let gone = sibling_gap(&dom.doc, old).into_iter().collect();
             connected |= replace_node(&mut dom.doc, id, old, &[new], reference)?;
-            placed(&mut tree_changes, id, placing);
+            placed(&mut tree_changes, id, placing, gone);
             Out::Node(Some(old))
         }
         RemoveChild => {
@@ -2899,15 +2915,17 @@ fn mutate(
             }
             // Returned to the caller, so it is held and stays in the arena.
             sheet_removed |= holds_sheet(&dom.doc, &[child]);
+            let gone = sibling_gap(&dom.doc, child).into_iter().collect();
             dom.doc.detach(child);
-            tree_changes.push((id, Vec::new()));
+            tree_changes.push((id, Vec::new(), gone));
             Out::Node(Some(child))
         }
         Remove => {
             let parent = dom.doc.parent(id);
             sheet_removed |= holds_sheet(&dom.doc, &[id]);
+            let gone = sibling_gap(&dom.doc, id).into_iter().collect();
             dom.doc.detach(id);
-            tree_changes.extend(parent.map(|p| (p, Vec::new())));
+            tree_changes.extend(parent.map(|p| (p, Vec::new(), gone)));
             Out::Value(JsValue::undefined())
         }
         CloneNode => {
@@ -2928,7 +2946,7 @@ fn mutate(
             let reference = if matches!(method, Prepend) { dom.doc.first_child(id) } else { None };
             let placing = placing(&dom.doc, &nodes);
             connected |= insert_all(&mut dom.doc, id, &nodes, reference)?;
-            placed(&mut tree_changes, id, placing);
+            placed(&mut tree_changes, id, placing, Vec::new());
             Out::Value(JsValue::undefined())
         }
         ReplaceChildren => {
@@ -2970,7 +2988,7 @@ fn mutate(
             }
             insert_quietly(&mut dom.doc, id, &flat, None);
             log_replace_all(&mut dom.doc, id, flat, children);
-            placed(&mut tree_changes, id, placing);
+            placed(&mut tree_changes, id, placing, vec![SiblingGap::default()]);
             Out::Value(JsValue::undefined())
         }
         Before | After | ReplaceWith => {
@@ -2984,7 +3002,9 @@ fn mutate(
                 _ => viable_sibling(&dom.doc, id, &nodes, false),
             };
             let placing = placing(&dom.doc, &nodes);
+            let mut gone = Vec::new();
             if matches!(method, ReplaceWith) {
+                gone.extend(sibling_gap(&dom.doc, id));
                 sheet_removed |= !nodes.contains(&id) && holds_sheet(&dom.doc, &[id]);
                 if nodes.is_empty() {
                     // Replaced by nothing: a removal.
@@ -2995,7 +3015,7 @@ fn mutate(
             } else {
                 connected |= insert_all(&mut dom.doc, parent, &nodes, reference)?;
             }
-            placed(&mut tree_changes, parent, placing);
+            placed(&mut tree_changes, parent, placing, gone);
             Out::Value(JsValue::undefined())
         }
         InsertAdjacentElement | InsertAdjacentText | InsertAdjacentHtml => {
@@ -3024,7 +3044,7 @@ fn mutate(
             };
             let placing = placing(&dom.doc, &nodes);
             connected |= insert_all(&mut dom.doc, parent, &nodes, reference)?;
-            placed(&mut tree_changes, parent, placing);
+            placed(&mut tree_changes, parent, placing, Vec::new());
             match method {
                 InsertAdjacentElement => Out::Node(nodes.first().copied()),
                 _ => Out::Value(JsValue::undefined()),
@@ -3137,15 +3157,15 @@ fn mutate(
         match attr_change {
             Some((name, old)) => dom.note_attr(id, &name, old),
             None if !tree_changes.is_empty() && !sheet_removed => {
-                for (parent, inserted) in tree_changes {
+                for (parent, inserted, removed) in tree_changes {
                     if dom.doc.is_connected(parent) {
-                        dom.note_children(parent, inserted);
+                        dom.note_children(parent, inserted, removed);
                     }
                 }
             }
             // A removal that took a sheet with it: the parents it changed.
             None if !tree_changes.is_empty() => {
-                for (parent, _) in tree_changes {
+                for (parent, ..) in tree_changes {
                     if dom.doc.is_connected(parent) {
                         dom.note_sheet_children(parent);
                     }

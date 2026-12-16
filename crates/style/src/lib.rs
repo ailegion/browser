@@ -33,13 +33,13 @@ pub mod ua;
 pub mod values;
 
 pub use cascade::{
-    FeatureChange, GeneratedPseudo, Restyled, StateChange, StyleMap, Stylist, TreeChange, changed_styles, compute_styles, compute_styles_with,
-    generates_pseudo_elements, pseudo_element_style, restyle, restyle_mutations, sync_pseudo_elements,
+    FeatureChange, GeneratedPseudo, Restyled, SiblingGap, StateChange, StyleMap, Stylist, TreeChange, changed_styles, compute_styles, compute_styles_with,
+    generates_pseudo_elements, pseudo_element_style, restyle, restyle_mutations, sibling_gap, sync_pseudo_elements,
 };
 pub use content::{
     ComputedContent, CounterEntry, CounterList, CounterStyle, GeneratedItem, Quotes, auto_quotes,
 };
-pub use state::{ElementStates, Feature, InteractionDeps, MutationRule, Reach, Scope, StateKind, StateRule, SubjectKey, SubjectKeys};
+pub use state::{ElementStates, Feature, HasRule, InteractionDeps, KeyMap, StructuralRules, MutationRule, Reach, Scope, StateKind, StateRule, SubjectKey, SubjectKeys};
 pub use computed::{
     AppliedDecoration, ComputedBackgroundSize, ComputedPosition, ComputedStyle, ComputedVerticalAlign, DecorationFont,
     DecorationThickness, LetterSpacing, LineHeight, PositionOffset, PseudoStyles, UnderlineOffset, Viewport, ViewportOverflow,
