@@ -832,6 +832,12 @@ impl<'a> Restyler<'a> {
                 self.styled += 1;
                 let old = styles.get(id);
                 if old.is_none_or(|old| **old != computed) {
+                    // `rem` lengths anywhere in the document follow the
+                    // root's font size: every element is recomputed.
+                    if is_root && marks.is_some() && old.is_none_or(|old| old.font_size != computed.font_size) {
+                        sets.push((Rc::new(SubjectKeys::all()), set));
+                        set = sets.len();
+                    }
                     moved |= old.is_none_or(|old| old.layout_differs(&computed));
                     styles.insert(id, Arc::new(computed));
                     changed = true;
@@ -2696,6 +2702,50 @@ mod tests {
         doc.insert_before(l2, l1);
         assert_eq!(step(&doc, TreeChange { parent: f, inserted: vec![l1], removed: vec![] }), disabled, "and no longer");
     }
+    /// `rem` lengths follow the root's font size wherever they are, also
+    /// below elements whose own style stays the same; another change of
+    /// the root's style recomputes nothing for that.
+    #[test]
+    fn a_new_root_font_size_restyles_every_rem_length() {
+        let mut doc = parse_html(b"<html><body><div><section><p>x</p></section></div></body></html>");
+        let mut stylist = Stylist::new();
+        stylist.add_sheet(ua_stylesheet());
+        stylist.add_sheet(Arc::new(Stylesheet::parse(
+            "html { font-size: 10px } html.big { font-size: 20px } html:hover { font-size: 30px } html.wide { padding-left: 1px } \
+             body { font-size: 16px } p { width: 10rem; text-indent: 1px } p::before { content: 'a'; padding-left: 2rem }",
+            Origin::Author,
+        )));
+        let vp = Viewport::default();
+        let mut states = ElementStates::default();
+        let deps = stylist.interaction_deps();
+        let (html, p) = (find(&doc, "html"), find(&doc, "p"));
+        let mut styles = compute_styles(&doc, &stylist, &vp);
+        let check = |doc: &Document, states: &ElementStates, styles: &StyleMap| {
+            for (id, s) in compute_styles_with(doc, &stylist, &vp, states).iter() {
+                assert_eq!(**s, *styles[id], "{:?}", doc.element(id).map(|e| &*e.name.local));
+            }
+        };
+        let set_class = |doc: &mut Document, styles: &mut StyleMap, class: &str| {
+            let old = doc.element(html).and_then(|e| e.attr("class")).unwrap_or("").to_owned();
+            doc.get_mut(html).as_element_mut().expect("html").set_attr("class", class);
+            let features = vec![Feature::Attr("class".to_owned()), Feature::Class(old), Feature::Class(class.to_owned())];
+            restyle_mutations(doc, &stylist, &vp, &NO_STATES, styles, &deps, &[FeatureChange { element: html, features }], &[])
+        };
+        let before = styles[p].clone();
+        let r = set_class(&mut doc, &mut styles, "big");
+        assert!(r.moved && *before != *styles[p], "10rem is twice as wide");
+        check(&doc, &NO_STATES, &styles);
+        set_class(&mut doc, &mut styles, "");
+        check(&doc, &NO_STATES, &styles);
+        let r = set_class(&mut doc, &mut styles, "wide");
+        assert!(r.styled < compute_styles(&doc, &stylist, &vp).len(), "no font size changed: {} restyled", r.styled);
+        check(&doc, &NO_STATES, &styles);
+        // By a state too.
+        let changed = states.set_chain(&doc, Some(html), ElementStates::HOVER);
+        restyle(&doc, &stylist, &vp, &states, &mut styles, StateChange { changed: &changed, state: StateKind::Hover, deps: &deps });
+        check(&doc, &states, &styles);
+    }
+
     /// One line added to a large page restyles that line and what can
     /// notice it, not the page, whatever position selectors are about.
     #[test]
