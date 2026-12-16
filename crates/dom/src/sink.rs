@@ -455,7 +455,7 @@ mod probe {
     use super::*;
 
     /// Where parsing time goes on a real page:
-    /// `BROWSER_PROBE_HTML=<file> cargo test -p browser-dom --release probe_parse -- --ignored --nocapture`.
+    /// `BROWSER_PROBE_HTML=<file> cargo test -p browser-dom --profile probe probe_parse -- --ignored --nocapture`.
     /// Times the whole parse into the arena, html5ever's tokenizer alone
     /// (a counting sink), and html5ever's tree builder with a sink that
     /// stores nothing.

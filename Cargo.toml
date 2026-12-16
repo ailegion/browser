@@ -175,9 +175,20 @@ opt-level = 2
 [profile.dev.package.icu_provider]
 debug-assertions = false
 
+# What users get: no debug information and no symbols. A panic still says
+# its file and line. `crates/shell/tests/profiles.rs` keeps it that way.
 [profile.release]
 panic = "unwind"
 opt-level = 3
 codegen-units = 1
 lto = "thin"
+debug = false
+strip = true
+
+# The same code as release, with the line tables a backtrace needs to name
+# functions, files and lines: timing probes and hunting crashes
+# (`cargo test -p browser-tab --profile probe ...`, built in target/probe).
+[profile.probe]
+inherits = "release"
 debug = 1
+strip = false

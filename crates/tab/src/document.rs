@@ -13149,7 +13149,7 @@ mod tests {
     }
 
     /// Where the time goes on a real page, served over loopback from a
-    /// file: `BROWSER_PROBE_HTML=<file> cargo test -p browser-tab --release
+    /// file: `BROWSER_PROBE_HTML=<file> cargo test -p browser-tab --profile probe
     /// probe_page_timings -- --ignored --nocapture`. Prints the tab's debug
     /// logs (parse, style, layout, paint) and the wall time of a load, two
     /// pointer moves and a scroll.

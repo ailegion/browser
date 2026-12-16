@@ -6196,7 +6196,7 @@ mod tests {
     }
 
     /// A layout timing for the owner's rule (release build, real-world
-    /// shapes): `cargo test -p browser-layout --release -- --ignored
+    /// shapes): `cargo test -p browser-layout --profile probe -- --ignored
     /// --nocapture timing`. Prints milliseconds per layout.
     #[test]
     #[ignore]
@@ -8160,7 +8160,7 @@ mod generated_content {
     }
 
     /// The shortcuts on real pages saved with their stylesheets inlined:
-    /// `LAYOUT_PAGES=<dir of .html> cargo test -p browser-layout --release
+    /// `LAYOUT_PAGES=<dir of .html> cargo test -p browser-layout --profile probe
     /// shortcuts_on_saved_pages -- --ignored --nocapture`. Each page laid
     /// out at 1024 and 800 wide with and without them: every fragment
     /// equal, and the time of each.

@@ -197,7 +197,7 @@ navigation truth lives in the tab and is mirrored up with
 
 ```
 browser/
-  Cargo.toml            workspace, [profile] with panic = "unwind"
+  Cargo.toml            workspace, [profile] with panic = "unwind"; release for users, probe = release + line tables
   deny.toml             cargo-deny bans
   crates/
     ipc-types/          serde message enums between shell, tab, net
