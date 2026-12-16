@@ -87,6 +87,11 @@ pub fn dom_box_changes(changes: &[DomChange], since: Option<u64>) -> Option<(Vec
 /// `<style>`, `<link>` or `<base>` (the sheets or the base URL), or of a
 /// `<table>` whose attributes style its cells (`border`, `cellpadding`,
 /// `rules`, `frame`).
+///
+/// A node the log names may be freed by now: the same run took it out
+/// again and nothing refers to it (`Dom::discard`). It has no style or
+/// box to bring up to date, and the parent it left has a change of its
+/// own, so it is passed over; the delta names only nodes that exist.
 pub fn feature_changes(doc: &Document, changes: &[DomChange], since: Option<u64>) -> Option<FeatureDelta> {
     use browser_style::Feature;
     let mut delta = FeatureDelta::default();
@@ -114,6 +119,9 @@ pub fn feature_changes(doc: &Document, changes: &[DomChange], since: Option<u64>
             // A control's state: what `:checked` reads (the attribute
             // features its invalidation records) and its box.
             DomChange::Control { element, .. } => {
+                if !doc.contains(*element) {
+                    continue;
+                }
                 delta.layout = true;
                 let features = vec![Feature::Attr("checked".to_owned()), Feature::Attr("selected".to_owned())];
                 match delta.changes.iter_mut().find(|c| c.element == *element) {
@@ -125,6 +133,9 @@ pub fn feature_changes(doc: &Document, changes: &[DomChange], since: Option<u64>
             // The `<img>` itself is restyled (its `width`/`height` hints
             // may come from another element now) and laid out again.
             DomChange::Image { element, .. } => {
+                if !doc.contains(*element) {
+                    continue;
+                }
                 delta.layout = true;
                 if !delta.changes.iter().any(|c| c.element == *element) {
                     delta.changes.push(FeatureChange { element: *element, features: Vec::new() });
@@ -132,6 +143,10 @@ pub fn feature_changes(doc: &Document, changes: &[DomChange], since: Option<u64>
                 continue;
             }
             DomChange::Children { parent, inserted, .. } => {
+                if !doc.contains(*parent) {
+                    continue;
+                }
+                let inserted: Vec<NodeId> = inserted.iter().copied().filter(|&r| doc.contains(r)).collect();
                 if sheet_element(*parent)
                     || inserted.iter().any(|&r| std::iter::once(r).chain(doc.descendants(r)).any(sheet_element))
                 {
@@ -139,13 +154,16 @@ pub fn feature_changes(doc: &Document, changes: &[DomChange], since: Option<u64>
                 }
                 delta.layout = true;
                 match delta.trees.iter_mut().find(|t| t.parent == *parent) {
-                    Some(t) => t.inserted.extend(inserted.iter().copied()),
-                    None => delta.trees.push(TreeChange { parent: *parent, inserted: inserted.clone() }),
+                    Some(t) => t.inserted.extend(inserted),
+                    None => delta.trees.push(TreeChange { parent: *parent, inserted }),
                 }
                 continue;
             }
             DomChange::Attr { element, name, old, .. } => (*element, name.as_str(), old.as_deref()),
         };
+        if !doc.contains(element) {
+            continue;
+        }
         let Some(e) = doc.element(element) else { continue };
         if e.name.ns == ns!(html) {
             let tag = &e.name.local;

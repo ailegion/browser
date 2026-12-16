@@ -1679,7 +1679,11 @@ impl TabState {
             let mut best: Option<(usize, Rect, f32)> = None;
             tree.root.walk(&mut |frag| {
                 let browser_layout::FragmentContent::Text(t) = &frag.content else { return };
-                let mine = frag.node.is_some_and(|n| n == f || (doc.parent(n) == Some(f) && doc.get(n).pseudo_kind().is_none()));
+                // The layout may still name nodes the script that moved
+                // the focus or the caret freed.
+                let mine = frag
+                    .node
+                    .is_some_and(|n| n == f || (doc.contains(n) && doc.parent(n) == Some(f) && doc.get(n).pseudo_kind().is_none()));
                 if !mine || t.range.start > display || best.is_some_and(|(s, _, _)| s > t.range.start) {
                     return;
                 }
@@ -1947,7 +1951,8 @@ impl TabState {
             return out;
         };
         tree.root.walk(&mut |f| {
-            let mut cur = f.node;
+            // The layout may still name nodes the key's listener freed.
+            let mut cur = f.node.filter(|&n| doc.contains(n));
             while let Some(n) = cur {
                 if !out.insert(n) {
                     break;
@@ -2067,7 +2072,8 @@ impl TabState {
         let mut last = None;
         tree.root.walk(&mut |f| {
             let (browser_layout::FragmentContent::Text(t), Some(n)) = (&f.content, f.node) else { return };
-            if !t.selectable {
+            // (The layout may still name nodes a listener freed.)
+            if !t.selectable || !doc.contains(n) {
                 return;
             }
             let mut cur = Some(n);
@@ -2896,7 +2902,10 @@ impl TabState {
             // of the viewport, its `scroll-margin` counted.
             Some(t) => self.reveal(
                 t,
-                &|tree, doc| tree.first_shown_rect(|n| n == t || (doc.parent(n) == Some(t) && doc.get(n).pseudo_kind().is_none())),
+                // The layout may still name nodes a hover listener freed.
+                &|tree, doc| {
+                    tree.first_shown_rect(|n| n == t || (doc.contains(n) && doc.parent(n) == Some(t) && doc.get(n).pseudo_kind().is_none()))
+                },
                 Reveal::Start,
                 true,
                 true,
@@ -3045,8 +3054,10 @@ impl TabState {
             .hit_test(x + self.scroll_x, y + self.scroll_y)
     }
 
+    /// The element a node the layout or the selection names is, or is in;
+    /// none for a node a script has freed since.
     fn element_of(&self, node: NodeId) -> Option<NodeId> {
-        let doc = self.doc.as_ref()?;
+        let doc = self.doc.as_ref().filter(|d| d.contains(node))?;
         if doc.get(node).is_element() {
             Some(node)
         } else {
@@ -11848,6 +11859,237 @@ mod tests {
         h.pump();
         assert!(h.state.layouts > layouts, "an insertion lays out again");
         assert_eq!(width(&h), Some(200.0));
+    }
+
+    /// The page the tests of freed nodes in the change log share, loaded
+    /// and laid out, so that a script's changes restyle only what they
+    /// reach.
+    fn freed_nodes_page() -> Harness {
+        let mut h = Harness::load(
+            "<!DOCTYPE html><style>body { margin: 0 } b { color: red } i { display: block; height: 30px }</style>\
+             <body><form id=f></form><div id=box>start</div>\
+             <script>var box = document.getElementById('box'), f = document.getElementById('f');</script>",
+        );
+        h.pump_until(|h| h.state.layout.is_some() && h.state.lifecycle == Lifecycle::Complete);
+        assert!(!h.state.needs_style, "the styles are current before the script runs");
+        h
+    }
+
+    /// What `box` ends up with is styled and laid out: the red `<b>` and
+    /// the 30px high `<i>`.
+    fn assert_box_shows_the_last_content(h: &mut Harness) {
+        assert_eq!(h.style("b").color.to_rgba8(), [255, 0, 0, 255]);
+        assert_eq!(run_js(h, "box.offsetHeight >= 30 && box.textContent"), "\"new\"");
+    }
+
+    /// Content a script sets and replaces in the same run is freed before
+    /// the tab reads the change log, which still names it.
+    #[test]
+    fn content_replaced_twice_in_one_script_run() {
+        let mut h = freed_nodes_page();
+        run_js(&mut h, "box.textContent = 'one'; box.textContent = 'two'; box.innerHTML = '<u>three</u>'; box.innerHTML = '<b>new</b><i></i>'; 0");
+        assert_box_shows_the_last_content(&mut h);
+    }
+
+    /// The same while a `MutationObserver` watches: the nodes are freed
+    /// once their records are made, still before the tab reads the log.
+    #[test]
+    fn content_replaced_twice_under_a_mutation_observer() {
+        let mut h = freed_nodes_page();
+        run_js(&mut h, "var seen = 0; new MutationObserver(r => { seen += r.length }).observe(document.body, { attributes: true, subtree: true }); 0");
+        run_js(&mut h, "box.textContent = 'one'; box.innerHTML = '<u>two</u>'; box.innerHTML = '<b>new</b><i></i>'; 0");
+        assert_box_shows_the_last_content(&mut h);
+    }
+
+    /// The same when the script reads a layout after it: the view reads
+    /// the log there.
+    #[test]
+    fn content_replaced_twice_then_a_layout_read() {
+        let mut h = freed_nodes_page();
+        assert_eq!(run_js(&mut h, "box.innerHTML = '<u>one</u>'; box.innerHTML = '<b>new</b><i></i>'; box.offsetHeight >= 30"), "true");
+        assert_box_shows_the_last_content(&mut h);
+    }
+
+    /// The log names an element by its own change, not as an inserted
+    /// node: an `<output>` a form's reset gave new children, freed by the
+    /// same run.
+    #[test]
+    fn a_changed_element_freed_in_the_same_script_run() {
+        let mut h = freed_nodes_page();
+        run_js(&mut h, "box.innerHTML = '<output form=f>x</output><input form=f type=radio name=r checked><input form=f type=radio name=r checked>'; 0");
+        run_js(&mut h, "f.reset(); box.innerHTML = '<b>new</b><i></i>'; 0");
+        assert_box_shows_the_last_content(&mut h);
+    }
+
+    /// A page whose listener for `first` empties `box`, above the link, so
+    /// that the event after it finds the layout still naming freed nodes.
+    /// `log` gets where the `second` event says it is: `fields` of it.
+    fn freed_before_the_next_event_page(first: &str, second: &str, fields: &str) -> Harness {
+        let mut h = Harness::load(&format!(
+            "<!DOCTYPE html><style>body {{ margin: 0 }} #box {{ height: 40px }} a {{ display: block; width: 100px; height: 20px }}</style>\
+             <body><div id=box><u>one</u><u>two</u></div><a id=link href='#x'>link</a>\
+             <script>var log = [], link = document.getElementById('link'); \
+               link.addEventListener('{first}', () => {{ document.getElementById('box').innerHTML = ''; log.push('freed') }}); \
+               link.addEventListener('{second}', e => log.push([{fields}].join()));</script>"
+        ));
+        h.pump_until(|h| h.state.layout.is_some() && h.state.lifecycle == Lifecycle::Complete);
+        h
+    }
+
+    /// The pointer comes over a link whose `pointerover` listener frees
+    /// nodes laid out before it: `mouseover` follows with the offset in
+    /// the link's box.
+    #[test]
+    fn a_pointer_listener_frees_nodes_before_the_next_event() {
+        let mut h = freed_before_the_next_event_page("pointerover", "mouseover", "e.offsetX, e.offsetY");
+        h.send(ShellToTab::MouseMove { x: 10.0, y: 45.0 });
+        assert_eq!(run_js(&mut h, "log.join(' ')"), "\"freed 10,5\"");
+    }
+
+    /// The context-menu key's `keydown` listener frees nodes laid out
+    /// before the focused link: `contextmenu` follows at the link's box.
+    #[test]
+    fn a_key_listener_frees_nodes_before_the_context_menu() {
+        let mut h = freed_before_the_next_event_page("keydown", "contextmenu", "e.clientX, e.clientY");
+        h.key(Key::Tab, false);
+        assert_eq!(h.state.focus, Some(h.by_id("link")));
+        h.key(Key::ContextMenu, false);
+        assert_eq!(run_js(&mut h, "log.join(' ')"), "\"freed 0,40\"");
+    }
+
+    /// A script focuses a text control and frees nodes laid out before it
+    /// in the same run: the caret is placed in the control.
+    #[test]
+    fn a_script_focuses_a_text_control_then_frees_nodes() {
+        let mut h = freed_before_the_next_event_page("pointerover", "mouseover", "0");
+        run_js(&mut h, "var i = document.createElement('input'); i.value = 'abc'; document.body.append(i); 0");
+        run_js(&mut h, "i.focus(); document.getElementById('box').innerHTML = ''; 0");
+        let input = h.find("input");
+        assert_eq!(h.state.focus, Some(input));
+        let (caret, control) = (h.state.caret_rect.expect("a caret"), h.rect_of(input));
+        assert!(caret.y >= control.y && caret.bottom() <= control.bottom(), "{caret:?} in {control:?}");
+    }
+
+    /// The same with a link far down the page: it is scrolled into view.
+    #[test]
+    fn a_script_focuses_a_link_then_frees_nodes() {
+        let mut h = freed_before_the_next_event_page("pointerover", "mouseover", "0");
+        run_js(&mut h, "link.style.marginTop = '3000px'; 0");
+        run_js(&mut h, "link.focus(); document.getElementById('box').innerHTML = ''; 0");
+        assert_eq!(h.state.focus, Some(h.by_id("link")));
+        let r = h.rect_of(h.by_id("link"));
+        assert!(r.y >= h.state.scroll_y && r.bottom() <= h.state.scroll_y + h.state.viewport.height, "{r:?} at {}", h.state.scroll_y);
+    }
+
+    /// A layout brings a link under the pointer, its listener frees nodes,
+    /// and the fragment the URL was given is scrolled to right after.
+    #[test]
+    fn a_hover_listener_frees_nodes_before_the_fragment_scroll() {
+        let mut h = freed_before_the_next_event_page("mouseover", "mouseout", "0");
+        run_js(
+            &mut h,
+            "link.style.marginTop = '300px'; var far = document.createElement('p'); far.id = 'far'; far.textContent = 'far'; \
+             far.style.margin = '2000px 0'; document.body.append(far); 0",
+        );
+        h.send(ShellToTab::MouseMove { x: 10.0, y: 45.0 });
+        assert_eq!(run_js(&mut h, "log.length"), "0", "not over the link yet");
+        run_js(&mut h, "link.style.marginTop = '0'; location.hash = 'far'; 0");
+        assert_eq!(run_js(&mut h, "log[0]"), "\"freed\"");
+        let far = h.rect_of(h.by_id("far"));
+        assert!(h.state.scroll_y > 0.0 && far.y >= h.state.scroll_y, "{far:?} at {}", h.state.scroll_y);
+    }
+
+    /// Run a script and leave the layout as it was: what the tab has when
+    /// an input event follows a script's task in the same batch.
+    fn run_js_before_layout(h: &mut Harness, src: &str) {
+        h.state.sync_document_info();
+        h.state.with_script(|host| {
+            host.eval_to_string(src).expect("eval");
+        });
+        h.state.after_script();
+    }
+
+    /// Tab's `keydown` listener frees nodes: focus goes on to the next
+    /// element of the order.
+    #[test]
+    fn a_key_listener_frees_nodes_before_tab_moves_focus() {
+        let mut h = freed_before_the_next_event_page("keydown", "keyup", "0");
+        run_js(&mut h, "var i = document.createElement('input'); document.body.append(i); link.focus(); 0");
+        h.key(Key::Tab, false);
+        assert_eq!(run_js(&mut h, "log[0]"), "\"freed\"");
+        assert_eq!(h.state.focus, Some(h.find("input")));
+    }
+
+    /// The text pressed on is freed by the press's own listener.
+    #[test]
+    fn a_press_listener_frees_the_text_under_the_pointer() {
+        let mut h = freed_before_the_next_event_page("keydown", "keyup", "0");
+        // The box's own text: the event's target is the box, so nothing
+        // holds the text.
+        run_js(
+            &mut h,
+            "var box = document.getElementById('box'); box.textContent = 'old words'; \
+             box.addEventListener('mousedown', () => { box.innerHTML = '<b>new</b>' }); 0",
+        );
+        h.send(ShellToTab::MouseDown { x: 10.0, y: 10.0, button: MouseButton::Left });
+        h.send(ShellToTab::MouseUp { x: 10.0, y: 10.0, button: MouseButton::Left });
+        assert_eq!(run_js(&mut h, "box.textContent"), "\"new\"");
+    }
+
+    /// A script's task frees what is under the pointer, and a press comes
+    /// before the next layout.
+    #[test]
+    fn a_press_on_freed_nodes_before_the_next_layout() {
+        let mut h = freed_before_the_next_event_page("keydown", "keyup", "0");
+        run_js_before_layout(&mut h, "document.getElementById('box').innerHTML = ''");
+        h.send(ShellToTab::MouseDown { x: 10.0, y: 10.0, button: MouseButton::Left });
+        h.send(ShellToTab::MouseUp { x: 10.0, y: 10.0, button: MouseButton::Left });
+        assert_eq!(run_js(&mut h, "document.getElementById('box').childNodes.length"), "0");
+    }
+
+    /// The text a selection drag started in is freed during the drag.
+    #[test]
+    fn the_start_of_a_selection_drag_is_freed() {
+        let mut h = freed_before_the_next_event_page("keydown", "keyup", "0");
+        run_js(&mut h, "var p = document.createElement('p'); p.textContent = 'below'; document.body.append(p); 0");
+        h.send(ShellToTab::MouseDown { x: 10.0, y: 10.0, button: MouseButton::Left });
+        assert!(h.state.select_anchor.is_some());
+        run_js(&mut h, "document.getElementById('box').innerHTML = '<b>new</b>'; 0");
+        let r = h.rect_of(h.find("p"));
+        h.send(ShellToTab::MouseMove { x: r.x + 10.0, y: r.y + r.height / 2.0 });
+        h.send(ShellToTab::MouseUp { x: r.x + 10.0, y: r.y + r.height / 2.0, button: MouseButton::Left });
+        assert_eq!(run_js(&mut h, "p.textContent"), "\"below\"");
+    }
+
+    /// A press in a `user-select: all` element whose listener frees nodes
+    /// laid out before it: all of the element is selected.
+    #[test]
+    fn a_press_listener_frees_nodes_before_a_select_all_element() {
+        let mut h = freed_before_the_next_event_page("keydown", "keyup", "0");
+        run_js(
+            &mut h,
+            "var p = document.createElement('p'); p.textContent = 'all of it'; p.style.userSelect = 'all'; document.body.append(p); \
+             p.addEventListener('mousedown', () => { document.getElementById('box').innerHTML = '' }); 0",
+        );
+        let r = h.rect_of(h.find("p"));
+        h.state.handle_shell(ShellToTab::MouseDown { x: r.x + 5.0, y: r.y + r.height / 2.0, button: MouseButton::Left });
+        assert_eq!(h.state.selected_text().as_deref(), Some("all of it"));
+        h.pump();
+    }
+
+    /// A drag that started in a text field passes over text a script just
+    /// freed: the field's selection goes to its end, as over any text
+    /// outside it.
+    #[test]
+    fn a_drag_from_a_text_field_over_freed_text() {
+        let mut h = freed_before_the_next_event_page("keydown", "keyup", "0");
+        run_js(&mut h, "var i = document.createElement('input'); i.value = 'abc'; document.body.append(i); 0");
+        let r = h.rect_of(h.find("input"));
+        h.send(ShellToTab::MouseDown { x: r.x + 10.0, y: r.y + r.height / 2.0, button: MouseButton::Left });
+        assert!(h.state.control_drag);
+        run_js_before_layout(&mut h, "document.getElementById('box').innerHTML = ''");
+        h.send(ShellToTab::MouseMove { x: 10.0, y: 10.0 });
+        assert_eq!(h.state.caret, 3);
     }
 
     /// Part 3 of incremental layout B2: a full restyle (a stylesheet a

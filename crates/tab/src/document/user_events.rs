@@ -159,8 +159,13 @@ impl TabState {
         match (target, &self.layout, &self.doc) {
             (EventTargetRef::Node(t), Some(tree), Some(doc)) => {
                 // The element's own boxes or its text's, not its
-                // `::before`/`::after` boxes.
-                tree.offset_in_first(|n| n == t || (doc.parent(n) == Some(t) && doc.get(n).pseudo_kind().is_none()), page_x, page_y)
+                // `::before`/`::after` boxes. The layout may still name
+                // nodes a listener of the event before this one freed.
+                tree.offset_in_first(
+                    |n| n == t || (doc.contains(n) && doc.parent(n) == Some(t) && doc.get(n).pseudo_kind().is_none()),
+                    page_x,
+                    page_y,
+                )
             }
             _ => None,
         }
@@ -317,7 +322,10 @@ impl TabState {
         // it), in viewport coordinates.
         let origin = match (target, &self.layout, &self.doc) {
             (EventTargetRef::Node(t), Some(tree), Some(doc)) => {
-                tree.first_shown_rect(|n| n == t || (doc.parent(n) == Some(t) && doc.get(n).pseudo_kind().is_none())).map(|r| (r.x, r.y))
+                // The layout may still name nodes the `keydown` listener
+                // freed.
+                tree.first_shown_rect(|n| n == t || (doc.contains(n) && doc.parent(n) == Some(t) && doc.get(n).pseudo_kind().is_none()))
+                    .map(|r| (r.x, r.y))
             }
             _ => None,
         }

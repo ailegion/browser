@@ -363,7 +363,8 @@ impl TabState {
         let value = self.control_value(control);
         let Some(doc) = &self.doc else { return value.len() };
         match self.text_position_at(x, y) {
-            Some(p) if p.node == control || doc.parent(p.node) == Some(control) => {
+            // (The layout may still name text a script freed.)
+            Some(p) if p.node == control || (doc.contains(p.node) && doc.parent(p.node) == Some(control)) => {
                 self.value_offset(control, &value, p.offset)
             }
             _ => value.len(),

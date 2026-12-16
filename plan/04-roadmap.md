@@ -3207,6 +3207,48 @@ remaining lists as they stand.
         probes (24.5 to 28.6 s before); live network. The local video
         page loads in 75 to 79 ms.
 
+        CRASHES ON FREED NODES, FIXED (2026-12-16), found from a crash on
+        YouTube Shorts ("invalid SlotMap key used"). A script frees nodes
+        it takes out of the tree when nothing refers to them; the tab
+        then looked them up by ids it still had.
+        - The change log (`feature_changes`, `crates/script/src/
+          view.rs`): content set and replaced in one script run. Freed
+          nodes in the log are passed over.
+        - The layout tree, which names freed nodes until the next
+          layout: mouse event offsets and the context-menu key
+          (`user_events.rs`), the caret, the fragment scroll, the Tab
+          order, hover, press and selection (`document.rs`), focus
+          scrolled into view (`scrolling.rs`), a drag from a text field
+          (`editing.rs`).
+        - Tests: 15 new in tab, each seen to crash before its fix. Tab
+          148 pass; script 61 and style 96 passed after the `view.rs`
+          fix (neither crate changed since).
+        - Shorts: the reported crash (`view.rs:136`) did not come back
+          in the runs there, the unfixed build's included; it was
+          reproduced in tests only. The unfixed build did crash there
+          once in the mouse event code. Two 90 s runs with the
+          change log and mouse/context-menu fixes did not crash (8 s
+          and 54 s of video); the later fixes were not run on Shorts.
+        - Timing (release, a silent local page of 1500 rows, mean of 4
+          runs, before and after): load 238 and 222 ms, restyle 35.4
+          and 35.2, Tab key 25.1 and 25.2, mouse move 131.3 and 132.1.
+        SKIPPED:
+        - A selection drag whose start a script frees loses the
+          selection; by the DOM standard its start moves to the parent.
+        - Tab after a `keydown` listener that adds a field: the field is
+          not reached until the next layout (read in the code, no test).
+        Seen, not worked on:
+        - A press on a text field's padding does nothing: it is taken
+          for a scrollbar (`over_scrollbar_area`; seen 3px in from the
+          left edge).
+        - One Shorts run started its video about 53 s after the click
+          (about 10 s in others); the log does not show why.
+        - One of five YouTube logs had "RuntimeLimitError: reached the
+          maximum stack size" during the home page's load, the error
+          text of the 19b regression above; cause not known.
+        - The page probe scrolls after its clicks, and on Shorts each
+          scroll plays another video: kill it before that.
+
         SKIPPED after block 3:
         - CSS nesting: the engine has none, so a nested rule is not
           kept and `CSSStyleRule.cssRules` is always empty

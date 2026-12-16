@@ -295,7 +295,8 @@ pub(super) fn element_rect(tree: &LayoutTree, doc: &Document, node: NodeId) -> O
     let spaces = tree.spaces();
     let mut out: Option<Rect> = None;
     tree.root.walk(&mut |f| {
-        let Some(n) = f.node else { return };
+        // The layout may still name nodes a script freed.
+        let Some(n) = f.node.filter(|&n| doc.contains(n)) else { return };
         let mut cur = Some(n);
         let inside = loop {
             match cur {
